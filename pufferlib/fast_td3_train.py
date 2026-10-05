@@ -472,7 +472,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             playground_mode=env_type == "mujoco_playground",
             n_steps=args.num_steps,
             gamma=args.gamma,
-            device=device,
+            device="cpu",
             valid_device="cpu",
         )
         for _ in range(num_workers)
@@ -480,6 +480,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
     samples_per_agent = max(1, args.batch_size // args.num_envs)
     replay_batch = None
+    replay_batch_cpu = None
     if args.num_steps == 1 and not envs.asymmetric_obs:
         capacity = args.num_envs * samples_per_agent
         replay_batch = TensorDict({
@@ -493,6 +494,12 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 "effective_n_steps": torch.empty(capacity, device=device, dtype=torch.long),
             },
         }, batch_size=[capacity], device=device)
+        # Pin only the sampled batch, not the entire replay history.
+        replay_batch_cpu = replay_batch if device.type == "cpu" else replay_batch.apply(
+            lambda tensor: torch.empty_like(
+                tensor, device="cpu", pin_memory=device.type == "cuda"
+            ), device="cpu"
+        )
 
     use_cuda_graphs = (
         args.compile and args.compile_mode == "reduce-overhead" and device.type == "cuda"
@@ -902,17 +909,19 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     for rb in ready_buffers:
                         end = offset + rb.n_env * samples_per_agent
                         sampled = rb.sample(
-                            samples_per_agent, out=replay_batch[offset:end]
+                            samples_per_agent, out=replay_batch_cpu[offset:end]
                         )
                         offset += sampled.numel()
                     data = replay_batch[:offset]
+                    # Blocking copy makes reuse of the pinned CPU batch safe.
+                    data.copy_(replay_batch_cpu[:offset])
                 else:
                     data = torch.cat([
                         rb.sample(samples_per_agent) for rb in ready_buffers
                     ], dim=0)
                     sample_valid = data.pop("_valid")
                     sample_indices = sample_valid.nonzero(as_tuple=True)[0]
-                    data = data[sample_indices.to(device, non_blocking=True)]
+                    data = data[sample_indices].to(device)
                 if data.numel() == 0:
                     continue
                 data["observations"] = normalize_obs(data["observations"])
