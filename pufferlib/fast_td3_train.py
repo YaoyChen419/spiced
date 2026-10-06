@@ -101,21 +101,22 @@ class PufferDriveEnv:
         self.pending.clear()
         self.agent_dead.fill(False)
         self.has_dones = False
-        self.observations = torch.as_tensor(observations.copy(), device=self.device, dtype=torch.float)
+        self.observations_cpu = torch.as_tensor(observations, dtype=torch.float, device="cpu").clone()
+        self.observations = self.observations_cpu.to(self.device)
         return self.observations
 
     def step(self, actions):
-        actions = torch.clamp(actions.float(), -1.0, 1.0)
+        actions_cpu = torch.clamp(actions.float(), -1.0, 1.0).detach().cpu()
         for start in range(0, self.num_envs, self.agents_per_worker):
             end = start + self.agents_per_worker
             self.pending[int(self.agent_ids[start])] = (
-                self.agent_ids[start:end], self.observations[start:end], actions[start:end]
+                self.agent_ids[start:end], self.observations_cpu[start:end], actions_cpu[start:end]
             )
-        self.vecenv.send(actions.detach().cpu().numpy())
+        self.vecenv.send(actions_cpu.numpy())
         observations, rewards, terminals, truncations, infos, agent_ids, masks = self.vecenv.recv()
 
-        previous_obs = torch.zeros_like(self.observations)
-        previous_actions = torch.zeros_like(actions)
+        previous_obs = torch.zeros_like(self.observations_cpu)
+        previous_actions = torch.zeros_like(actions_cpu)
         transition_ready = np.zeros(self.num_envs, dtype=bool)
         for start in range(0, self.num_envs, self.agents_per_worker):
             end = start + self.agents_per_worker
@@ -137,7 +138,7 @@ class PufferDriveEnv:
         received_mask = torch.as_tensor(
             received_mask, device=self.device, dtype=torch.bool
         )
-        valid = torch.as_tensor(valid_cpu, device=self.device, dtype=torch.bool)
+        valid = torch.as_tensor(valid_cpu, device="cpu", dtype=torch.bool)
 
         final_rows, final_observations = [], []
         transition_terminals = terminals.copy()
@@ -166,35 +167,37 @@ class PufferDriveEnv:
         # Keep validity on the host, where the environment already produces done flags.
         self.agent_dead[agent_ids] |= terminals & ~truncations
         self.agent_dead[agent_ids] &= ~truncations
-        # recv buffers stay unchanged until the next send; CUDA conversion is blocking.
-        observations = torch.as_tensor(observations, device=self.device, dtype=torch.float)
-        if observations.device.type == "cpu":
-            observations = observations.clone()
-        raw_observations = observations
+        # Own the CPU observations before the next send overwrites recv buffers.
+        self.observations_cpu = torch.as_tensor(observations, dtype=torch.float, device="cpu").clone()
+        observations = self.observations_cpu.to(self.device)
+        raw_observations = self.observations_cpu
         if final_rows:
-            raw_observations = observations.clone()
+            raw_observations = raw_observations.clone()
             raw_observations.index_copy_(
                 0,
-                torch.as_tensor(np.concatenate(final_rows), device=self.device),
+                torch.as_tensor(np.concatenate(final_rows), device="cpu"),
                 torch.as_tensor(
-                    np.concatenate(final_observations), device=self.device, dtype=torch.float
+                    np.concatenate(final_observations), device="cpu", dtype=torch.float
                 ),
             )
-        rewards = torch.as_tensor(rewards.copy(), device=self.device, dtype=torch.float)
-        rewards = torch.clamp(rewards, -1, 1)
-        terminals = torch.as_tensor(transition_terminals, device=self.device, dtype=torch.bool)
-        truncations = torch.as_tensor(truncations.copy(), device=self.device, dtype=torch.bool)
-        dones = terminals | truncations
+        rewards_cpu = torch.as_tensor(rewards, device="cpu", dtype=torch.float).clamp(-1, 1)
+        terminals_cpu = torch.as_tensor(transition_terminals, device="cpu", dtype=torch.bool)
+        truncations_cpu = torch.as_tensor(truncations.copy(), device="cpu", dtype=torch.bool)
+        dones_cpu = terminals_cpu | truncations_cpu
+        rewards = rewards_cpu.to(self.device)
+        dones = dones_cpu.to(self.device)
         self.agent_ids = agent_ids.copy()
         self.observations = observations
         info = {
-            "time_outs": truncations & ~terminals,
+            "time_outs": truncations_cpu & ~terminals_cpu,
             "observations": {"raw": {"obs": raw_observations}},
             "transition": previous,
             "mask": received_mask,
             "received_count": received_count,
             "valid": valid,
             "valid_cpu": valid_cpu,
+            "replay_rewards": rewards_cpu,
+            "replay_dones": dones_cpu,
             "environment_infos": infos,
         }
         return observations, rewards, dones, info
@@ -861,15 +864,13 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 "valid": infos["valid"],
                 "next": {
                     "observations": true_next_obs,
-                    "rewards": torch.as_tensor(
-                        rewards, device=device, dtype=torch.float
-                    ),
+                    "rewards": infos["replay_rewards"],
                     "truncations": truncations.long(),
-                    "dones": dones.long(),
+                    "dones": infos["replay_dones"].long(),
                 },
             },
             batch_size=(envs.num_envs,),
-            device=device,
+            device="cpu",
         )
         if envs.asymmetric_obs:
             transition["critic_observations"] = critic_obs
