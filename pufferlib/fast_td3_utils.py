@@ -23,6 +23,7 @@ class SimpleReplayBuffer(nn.Module):
         gamma: float = 0.99,
         device=None,
         valid_device=None,
+        gpu_gather: bool = False,
     ):
         """
         A simple replay buffer that stores transitions in a circular buffer.
@@ -48,19 +49,28 @@ class SimpleReplayBuffer(nn.Module):
         self.device = device
 
         time_major = n_steps == 1 and not asymmetric_obs
+        self.gpu_gather = gpu_gather
+        if gpu_gather:
+            if not time_major or torch.device(device).type != "cpu":
+                raise ValueError("GPU gather requires one-step symmetric CPU replay")
+            import pufferlib._C  # Registers the GraphBolt-derived CUDA collector.
+            if not hasattr(torch.ops.pufferlib, "replay_sort"):
+                raise RuntimeError("Rebuild pufferlib with nvcc to enable CPU replay GPU gather")
 
-        def allocate(*shape, dtype=torch.float):
+        def allocate(*shape, dtype=torch.float, pinned=False):
             # SB3's [time, env, ...] layout makes each collected step contiguous.
             leading = (buffer_size, n_env) if time_major else (n_env, buffer_size)
-            storage = torch.zeros((*leading, *shape), device=device, dtype=dtype)
+            storage = torch.zeros(
+                (*leading, *shape), device=device, dtype=dtype, pin_memory=pinned
+            )
             return storage.transpose(0, 1) if time_major else storage
 
-        self.observations = allocate(n_obs)
+        self.observations = allocate(n_obs, pinned=gpu_gather)
         self.actions = allocate(n_act)
         self.rewards = allocate()
         self.dones = allocate(dtype=torch.long)
         self.truncations = allocate(dtype=torch.long)
-        self.next_observations = allocate(n_obs)
+        self.next_observations = allocate(n_obs, pinned=gpu_gather)
         if asymmetric_obs:
             if self.playground_mode:
                 # Only store the privileged part of observations (n_critic_obs - n_obs)
@@ -129,8 +139,11 @@ class SimpleReplayBuffer(nn.Module):
         self.ptr += 1
 
     @torch.no_grad()
-    def sample(self, batch_size: int, out: Optional[TensorDict] = None):
+    def sample(self, batch_size: int, out: Optional[TensorDict] = None,
+               gpu_out: Optional[TensorDict] = None):
         # we will sample n_env * batch_size transitions
+        if gpu_out is not None and (not self.gpu_gather or out is None):
+            raise ValueError("GPU output requires GPU-gather replay and a CPU output batch")
         if out is not None and (
             self.n_steps != 1 or self.asymmetric_obs or self.valid.device.type != "cpu"
         ):
@@ -151,6 +164,13 @@ class SimpleReplayBuffer(nn.Module):
                 out = out[:flat_indices.numel()]
                 if flat_indices.numel() == 0:
                     return out
+                if gpu_out is not None:
+                    # Share GraphBolt's sorted read order across both large fields.
+                    # The kernel restores original batch positions via permutation.
+                    gpu_indices, permutation = torch.ops.pufferlib.replay_sort(
+                        flat_indices.to(gpu_out.device, non_blocking=True),
+                        self.n_env * self.buffer_size,
+                    )
                 flat_indices = flat_indices.to(self.observations.device, non_blocking=True)
                 for key, storage in (
                     ("observations", self.observations),
@@ -160,9 +180,13 @@ class SimpleReplayBuffer(nn.Module):
                     (("next", "dones"), self.dones),
                     (("next", "truncations"), self.truncations),
                 ):
-                    torch.index_select(
-                        storage.transpose(0, 1).flatten(0, 1), 0, flat_indices, out=out[key]
-                    )
+                    flat_storage = storage.transpose(0, 1).flatten(0, 1)
+                    if gpu_out is not None and key in ("observations", ("next", "observations")):
+                        torch.ops.pufferlib.replay_gather(
+                            flat_storage, gpu_indices, permutation, gpu_out[key]
+                        )
+                    else:
+                        torch.index_select(flat_storage, 0, flat_indices, out=out[key])
                 out["next", "effective_n_steps"].fill_(1)
                 return out
             indices = valid_indices.to(self.observations.device, non_blocking=True)

@@ -464,6 +464,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     # Each PufferLib worker owns continuous trajectories for its agent IDs.
     num_workers = getattr(vecenv, "num_workers", 1)
     agents_per_worker = vecenv.num_agents // num_workers
+    gpu_gather = device.type == "cuda" and args.num_steps == 1 and not envs.asymmetric_obs
     replay_buffers = [
         SimpleReplayBuffer(
             n_env=agents_per_worker,
@@ -477,6 +478,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             gamma=args.gamma,
             device="cpu",
             valid_device="cpu",
+            gpu_gather=gpu_gather,
         )
         for _ in range(num_workers)
     ]
@@ -484,6 +486,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     samples_per_agent = max(1, args.batch_size // args.num_envs)
     replay_batch = None
     replay_batch_cpu = None
+    observation_keys = ("observations", ("next", "observations"))
     if args.num_steps == 1 and not envs.asymmetric_obs:
         capacity = args.num_envs * samples_per_agent
         replay_batch = TensorDict({
@@ -497,12 +500,49 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 "effective_n_steps": torch.empty(capacity, device=device, dtype=torch.long),
             },
         }, batch_size=[capacity], device=device)
-        # Pin only the sampled batch, not the entire replay history.
-        replay_batch_cpu = replay_batch if device.type == "cpu" else replay_batch.apply(
+        # Large fields are collected directly by GPU; stage only the small fields.
+        staged_batch = replay_batch.exclude(*observation_keys) if gpu_gather else replay_batch
+        replay_batch_cpu = replay_batch if device.type == "cpu" else staged_batch.apply(
             lambda tensor: torch.empty_like(
                 tensor, device="cpu", pin_memory=device.type == "cuda"
             ), device="cpu"
         )
+
+    if gpu_gather:
+        # GraphBolt read_async: a separate UVA stream and a completion event.
+        replay_stream = torch.cuda.Stream(device=device, priority=-1)
+        replay_stream.wait_stream(torch.cuda.current_stream(device))
+        replay_batches = [replay_batch, replay_batch.apply(torch.empty_like)]
+        for batch in replay_batches:
+            for tensor in batch.values(True, True):
+                tensor.record_stream(replay_stream)
+        replay_cpu_batches = [replay_batch_cpu, replay_batch_cpu.apply(
+            lambda tensor: torch.empty_like(tensor, pin_memory=True)
+        )]
+        replay_ready = [torch.cuda.Event() for _ in range(2)]
+        replay_consumed = [torch.cuda.Event() for _ in range(2)]
+
+        def prefetch_replay(buffers, update):
+            slot = update % 2
+            # The replay-write barrier already protects both slots at round start.
+            # Only a third or later batch reuses staging within the same round.
+            if update >= 2:
+                replay_ready[slot].synchronize()
+            with torch.cuda.stream(replay_stream):
+                # GPU output cannot be overwritten while training still uses it.
+                replay_stream.wait_event(replay_consumed[slot])
+                batch, cpu_batch = replay_batches[slot], replay_cpu_batches[slot]
+                offset = 0
+                for rb in buffers:
+                    end = offset + rb.n_env * samples_per_agent
+                    sampled = rb.sample(samples_per_agent, out=cpu_batch[offset:end],
+                                        gpu_out=batch[offset:end])
+                    offset += sampled.numel()
+                data = batch[:offset]
+                for key, tensor in cpu_batch.items(True, True):
+                    data[key].copy_(tensor[:offset], non_blocking=True)
+                replay_ready[slot].record(replay_stream)
+            return data
 
     use_cuda_graphs = (
         args.compile and args.compile_mode == "reduce-overhead" and device.type == "cuda"
@@ -885,6 +925,10 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         expected_ids = worker_ids[:, None] * agents_per_worker + np.arange(agents_per_worker)
         if not np.array_equal(grouped_ids, expected_ids):
             raise RuntimeError("Replay requires complete, ordered PufferLib worker agent IDs")
+        if gpu_gather:
+            # Both outstanding reads must finish before CPU history is overwritten.
+            for event in replay_ready:
+                event.synchronize()
         for worker_id, worker_transition, worker_valid in zip(
             worker_ids, transition.split(agents_per_worker),
             infos["valid_cpu"].reshape(-1, agents_per_worker),
@@ -902,15 +946,21 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 replay_buffers[worker_id] for worker_id in worker_ids
                 if replay_buffers[worker_id].ptr >= args.num_steps
             ]
+            if gpu_gather and ready_buffers and args.num_updates > 0:
+                prefetched = prefetch_replay(ready_buffers, 0)
             for i in range(args.num_updates):
                 if not ready_buffers:
                     break
-                if replay_batch is not None:
+                if gpu_gather:
+                    slot = i % 2
+                    torch.cuda.current_stream(device).wait_event(replay_ready[slot])
+                    data = prefetched
+                elif replay_batch is not None:
                     offset = 0
                     for rb in ready_buffers:
                         end = offset + rb.n_env * samples_per_agent
                         sampled = rb.sample(
-                            samples_per_agent, out=replay_batch_cpu[offset:end]
+                            samples_per_agent, out=replay_batch_cpu[offset:end],
                         )
                         offset += sampled.numel()
                     data = replay_batch[:offset]
@@ -924,6 +974,10 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     sample_indices = sample_valid.nonzero(as_tuple=True)[0]
                     data = data[sample_indices].to(device)
                 if data.numel() == 0:
+                    if gpu_gather:
+                        replay_consumed[slot].record(torch.cuda.current_stream(device))
+                        if i + 1 < args.num_updates:
+                            prefetched = prefetch_replay(ready_buffers, i + 1)
                     continue
                 data["observations"] = normalize_obs(data["observations"])
                 data["next"]["observations"] = normalize_obs(
@@ -974,6 +1028,11 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     qnet.requires_grad_(True)
 
                 soft_update(qnet, qnet_target, args.tau)
+                if gpu_gather:
+                    replay_consumed[slot].record(torch.cuda.current_stream(device))
+                    if i + 1 < args.num_updates:
+                        # Read the next batch while the queued update is computing.
+                        prefetched = prefetch_replay(ready_buffers, i + 1)
 
             if next_checkpoint_step is not None and agent_steps >= next_checkpoint_step:
                 print(f"Saving model at agent step {agent_steps}")

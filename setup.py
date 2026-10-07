@@ -283,7 +283,10 @@ if not NO_TRAIN:
     ]
     if shutil.which("nvcc"):
         extension = CUDAExtension
-        torch_sources.append("pufferlib/extensions/cuda/pufferlib.cu")
+        torch_sources.extend([
+            "pufferlib/extensions/cuda/pufferlib.cu",
+            "pufferlib/extensions/cuda/replay_gather.cu",
+        ])
     else:
         extension = CppExtension
 

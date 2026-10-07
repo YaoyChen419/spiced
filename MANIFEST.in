@@ -17,3 +17,4 @@ recursive-exclude raylib-5.5_webassembly *
 recursive-exclude pufferlib/ocean/impulse_wars/debug* *
 recursive-exclude pufferlib/ocean/impulse_wars/release* *
 recursive-exclude box2d* *
+include pufferlib/extensions/cuda/graphbolt_LICENSE
