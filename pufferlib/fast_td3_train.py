@@ -465,6 +465,12 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     num_workers = getattr(vecenv, "num_workers", 1)
     agents_per_worker = vecenv.num_agents // num_workers
     gpu_gather = device.type == "cuda" and args.num_steps == 1 and not envs.asymmetric_obs
+    replay_threads = (
+        getattr(args, "replay_gather_threads", 10240),
+        getattr(args, "replay_prefetch_threads", 10240),
+    )
+    if gpu_gather and any(value < 1024 or value % 1024 for value in replay_threads):
+        raise ValueError("Replay gather/prefetch thread limits must be positive multiples of 1024")
     replay_buffers = [
         SimpleReplayBuffer(
             n_env=agents_per_worker,
@@ -524,6 +530,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
         def prefetch_replay(buffers, update):
             slot = update % 2
+            threads = replay_threads[0] if update == 0 else replay_threads[1]
             # The replay-write barrier already protects both slots at round start.
             # Only a third or later batch reuses staging within the same round.
             if update >= 2:
@@ -536,7 +543,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 for rb in buffers:
                     end = offset + rb.n_env * samples_per_agent
                     sampled = rb.sample(samples_per_agent, out=cpu_batch[offset:end],
-                                        gpu_out=batch[offset:end])
+                                        gpu_out=batch[offset:end], gather_threads=threads)
                     offset += sampled.numel()
                 data = batch[:offset]
                 for key, tensor in cpu_batch.items(True, True):

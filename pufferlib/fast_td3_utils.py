@@ -140,7 +140,7 @@ class SimpleReplayBuffer(nn.Module):
 
     @torch.no_grad()
     def sample(self, batch_size: int, out: Optional[TensorDict] = None,
-               gpu_out: Optional[TensorDict] = None):
+               gpu_out: Optional[TensorDict] = None, gather_threads: int = 10240):
         # we will sample n_env * batch_size transitions
         if gpu_out is not None and (not self.gpu_gather or out is None):
             raise ValueError("GPU output requires GPU-gather replay and a CPU output batch")
@@ -183,7 +183,7 @@ class SimpleReplayBuffer(nn.Module):
                     flat_storage = storage.transpose(0, 1).flatten(0, 1)
                     if gpu_out is not None and key in ("observations", ("next", "observations")):
                         torch.ops.pufferlib.replay_gather(
-                            flat_storage, gpu_indices, permutation, gpu_out[key]
+                            flat_storage, gpu_indices, permutation, gpu_out[key], gather_threads
                         )
                     else:
                         torch.index_select(flat_storage, 0, flat_indices, out=out[key])

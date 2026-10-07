@@ -98,7 +98,7 @@ std::tuple<torch::Tensor, torch::Tensor> replay_sort(torch::Tensor indices, int6
 }
 
 void replay_gather(torch::Tensor src, torch::Tensor indices,
-                   torch::Tensor permutation, torch::Tensor dst) {
+                   torch::Tensor permutation, torch::Tensor dst, int64_t max_uva_threads) {
   TORCH_CHECK(indices.is_cuda() && dst.device() == indices.device() &&
               permutation.device() == indices.device(), "Indices, permutation and output must share a CUDA device");
   const c10::cuda::CUDAGuard guard(dst.device());
@@ -112,12 +112,13 @@ void replay_gather(torch::Tensor src, torch::Tensor indices,
               "Replay gather requires float32 data and int64 indices/permutation");
   TORCH_CHECK(src.size(1) > 0 && src.size(1) == dst.size(1) && dst.size(0) >= indices.numel() &&
               permutation.numel() == indices.numel(), "Replay output shape mismatch");
+  TORCH_CHECK(max_uva_threads >= 1024 && max_uva_threads % 1024 == 0,
+              "Replay gather thread limit must be a positive multiple of 1024");
   if (indices.numel() == 0) return;
   void *src_ptr;
   C10_CUDA_CHECK(cudaHostGetDevicePointer(&src_ptr, src.data_ptr(), 0));
-  // GraphBolt's overlap-enabled DataLoader limit reserves SMs for training.
+  // GraphBolt's configurable UVA thread limit controls the gather grid.
   constexpr int block_size = 1024;
-  constexpr int max_uva_threads = 10240;
   dim3 block(block_size, 1);
   while (static_cast<int64_t>(block.x) >= 2 * src.size(1)) {
     block.x >>= 1;
@@ -140,7 +141,7 @@ void replay_gather(torch::Tensor src, torch::Tensor indices,
 
 TORCH_LIBRARY_FRAGMENT(pufferlib, m) {
   m.def("replay_sort(Tensor indices, int rows) -> (Tensor, Tensor)");
-  m.def("replay_gather(Tensor src, Tensor indices, Tensor permutation, Tensor(a!) dst) -> ()");
+  m.def("replay_gather(Tensor src, Tensor indices, Tensor permutation, Tensor(a!) dst, int max_uva_threads=10240) -> ()");
 }
 TORCH_LIBRARY_IMPL(pufferlib, CUDA, m) {
   m.impl("replay_sort", &replay_sort);
