@@ -962,6 +962,9 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     slot = i % 2
                     torch.cuda.current_stream(device).wait_event(replay_ready[slot])
                     data = prefetched
+                    if i + 1 < args.num_updates:
+                        # Start the next read before current-batch normalization and training.
+                        prefetched = prefetch_replay(ready_buffers, i + 1)
                 elif replay_batch is not None:
                     offset = 0
                     for rb in ready_buffers:
@@ -983,8 +986,6 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 if data.numel() == 0:
                     if gpu_gather:
                         replay_consumed[slot].record(torch.cuda.current_stream(device))
-                        if i + 1 < args.num_updates:
-                            prefetched = prefetch_replay(ready_buffers, i + 1)
                     continue
                 data["observations"] = normalize_obs(data["observations"])
                 data["next"]["observations"] = normalize_obs(
@@ -1037,9 +1038,6 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 soft_update(qnet, qnet_target, args.tau)
                 if gpu_gather:
                     replay_consumed[slot].record(torch.cuda.current_stream(device))
-                    if i + 1 < args.num_updates:
-                        # Read the next batch while the queued update is computing.
-                        prefetched = prefetch_replay(ready_buffers, i + 1)
 
             if next_checkpoint_step is not None and agent_steps >= next_checkpoint_step:
                 print(f"Saving model at agent step {agent_steps}")
