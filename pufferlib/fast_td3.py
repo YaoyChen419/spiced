@@ -118,7 +118,6 @@ class DistributionalQNetwork(nn.Module):
         device: torch.device,
     ) -> torch.Tensor:
         delta_z = (self.v_max - self.v_min) / (self.num_atoms - 1)
-        batch_size = rewards.shape[0]
 
         target_z = (
             rewards.unsqueeze(1)
@@ -138,20 +137,9 @@ class DistributionalQNetwork(nn.Module):
 
         next_dist = F.softmax(self.forward(obs, actions), dim=1)
         proj_dist = torch.zeros_like(next_dist)
-        offset = (
-            torch.linspace(
-                0, (batch_size - 1) * self.num_atoms, batch_size, device=device
-            )
-            .unsqueeze(1)
-            .expand(batch_size, self.num_atoms)
-            .long()
-        )
-        proj_dist.view(-1).index_add_(
-            0, (l + offset).view(-1), (next_dist * (u.float() - b)).view(-1)
-        )
-        proj_dist.view(-1).index_add_(
-            0, (u + offset).view(-1), (next_dist * (b - l.float())).view(-1)
-        )
+        # Accumulate within each row without batch-dependent flattened offsets.
+        proj_dist.scatter_add_(1, l, next_dist * (u.float() - b))
+        proj_dist.scatter_add_(1, u, next_dist * (b - l.float()))
         return proj_dist
 
 

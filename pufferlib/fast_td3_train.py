@@ -725,12 +725,6 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         torch._foreach_add_(tgt_ps, src_ps, alpha=tau)
 
     if args.compile:
-        # Skip native projection frames while allowing target MLP forwards to compile.
-        for module in (qnet_target, qnet_target.qnet1, qnet_target.qnet2):
-            projection = torch.compiler.disable(
-                module.projection.__func__, recursive=False
-            )
-            module.projection = projection.__get__(module, type(module))
         # Native FastTD3 graphs apply only to unchanged, full replay batches.
         if use_cuda_graphs:
             graph_update_main = torch.compile(update_main, mode="reduce-overhead", dynamic=False)
