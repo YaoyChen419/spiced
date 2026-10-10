@@ -313,6 +313,7 @@ struct Entity {
     float goals_sampled_this_episode;
     int current_goal_reached;
     int active_agent;
+    int controlled_idx; // Row in policy buffers; -1 for background entities.
     int controller;
     int stopped;
     int removed;
@@ -599,6 +600,7 @@ struct Drive {
     IDMAgentState *idm_agent_states;
 };
 
+static void capture_final_observation(Drive *env, int i);
 static void idm_load_extension(FILE *file, Drive *env);
 static void idm_shift_map(Drive *env, float mean_x, float mean_y);
 static void idm_free(Drive *env);
@@ -731,6 +733,7 @@ Entity *load_map_binary(const char *filename, Drive *env) {
 
     for (int i = 0; i < env->num_entities; i++) {
         // Read base entity data
+        entities[i].controlled_idx = -1;
         fread(&entities[i].scenario_id, sizeof(int), 1, file);
         fread(&entities[i].type, sizeof(int), 1, file);
         fread(&entities[i].id, sizeof(int), 1, file);
@@ -1476,6 +1479,8 @@ void compute_agent_metrics(Drive *env, int agent_idx) {
             agent->vx = agent->vy = 0.0f;
         } else if (env->collision_behavior == REMOVE_AGENT && !agent->removed) {
             Entity *agent_collided = &env->entities[car_collided_with_index];
+            capture_final_observation(env, agent->controlled_idx);
+            capture_final_observation(env, agent_collided->controlled_idx);
             agent->removed = 1;
             agent_collided->removed = 1;
             agent->x = agent->y = -10000.0f;
@@ -1488,6 +1493,7 @@ void compute_agent_metrics(Drive *env, int agent_idx) {
             agent->stopped = 1;
             agent->vx = agent->vy = 0.0f;
         } else if (env->offroad_behavior == REMOVE_AGENT && !agent->removed) {
+            capture_final_observation(env, agent->controlled_idx);
             agent->removed = 1;
             agent->x = agent->y = -10000.0f;
         }
@@ -1676,6 +1682,7 @@ void set_active_agents(Drive *env) {
     env->expert_static_agent_indices = (int *)malloc(env->expert_static_agent_count * sizeof(int));
     for (int i = 0; i < env->active_agent_count; i++) {
         env->active_agent_indices[i] = active_agent_indices[i];
+        env->entities[active_agent_indices[i]].controlled_idx = i;
     };
     for (int i = 0; i < env->static_agent_count; i++) {
         env->static_agent_indices[i] = static_agent_indices[i];
@@ -2225,14 +2232,18 @@ void c_get_road_edge_polylines(Drive *env, float *x_out, float *y_out, int *leng
     }
 }
 
-void compute_observations(Drive *env) {
+static void compute_observations_range(Drive *env, int start, int end) {
     int ego_dim = (env->dynamics_model == JERK) ? EGO_FEATURES_JERK : EGO_FEATURES;
     int max_obs = ego_dim + PARTNER_FEATURES * (MAX_AGENTS - 1) + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS;
-    memset(env->observations, 0, max_obs * env->active_agent_count * sizeof(float));
+    memset(env->observations + start * max_obs, 0, max_obs * (end - start) * sizeof(float));
     float (*observations)[max_obs] = (float (*)[max_obs])env->observations;
-    for (int i = 0; i < env->active_agent_count; i++) {
+    for (int i = start; i < end; i++) {
         float *obs = &observations[i][0];
         Entity *ego_entity = &env->entities[env->active_agent_indices[i]];
+        if (env->final_observations && ego_entity->removed) {
+            memcpy(obs, env->final_observations + i * max_obs, max_obs * sizeof(float));
+            continue;
+        }
         if (ego_entity->type > 3)
             break;
 
@@ -2355,7 +2366,7 @@ void compute_observations(Drive *env) {
             Entity *entity = &env->entities[entity_idx];
 
             // Validate geometry_idx before accessing
-            if (geometry_idx < 0 || geometry_idx >= entity->array_size) {
+            if (geometry_idx < 0 || geometry_idx + 1 >= entity->array_size) {
                 printf("ERROR: Invalid geometry_idx %d for entity %d (max: %d)\n", geometry_idx, entity_idx,
                        entity->array_size - 1);
                 continue;
@@ -2398,6 +2409,21 @@ void compute_observations(Drive *env) {
         // Set the entire block to 0 at once
         memset(&obs[obs_idx], 0, remaining_obs * sizeof(float));
     }
+}
+
+void compute_observations(Drive *env) {
+    compute_observations_range(env, 0, env->active_agent_count);
+}
+
+static void capture_final_observation(Drive *env, int i) {
+    if (!env->final_observations || i < 0)
+        return;
+    compute_observations_range(env, i, i + 1);
+    int ego_dim = (env->dynamics_model == JERK) ? EGO_FEATURES_JERK : EGO_FEATURES;
+    int obs_dim = ego_dim + PARTNER_FEATURES * (MAX_AGENTS - 1) +
+                  ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS;
+    memcpy(env->final_observations + i * obs_dim, env->observations + i * obs_dim,
+           obs_dim * sizeof(float));
 }
 
 void sample_new_goal(Drive *env, int agent_idx) {
@@ -2758,6 +2784,17 @@ void c_step(Drive *env) {
             if (env->entities[agent_idx].rear_collision_state) {
                 env->logs[i].rear_collision_rate = 1.0f;
             }
+        }
+    }
+
+    // Finalize removal signals after rewards; capture goal observations before removal.
+    if (env->final_observations) {
+        for (int i = 0; i < env->active_agent_count; i++) {
+            Entity *agent = &env->entities[env->active_agent_indices[i]];
+            if (agent->removed)
+                env->terminals[i] = 1;
+            else if (env->goal_behavior == GOAL_REMOVE && agent->current_goal_reached)
+                capture_final_observation(env, i);
         }
     }
 

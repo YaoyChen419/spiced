@@ -86,6 +86,8 @@ class PufferDriveEnv:
         self.seed = seed
         self.num_envs = vecenv.observation_space.shape[0]
         self.num_obs = vecenv.single_observation_space.shape[0]
+        if vecenv.single_action_space.dtype != np.float32:
+            raise pufferlib.APIUsageError("FastTD3 requires a continuous float32 action space")
         self.num_actions = vecenv.single_action_space.shape[0]
         self.asymmetric_obs = False
         self.agents_per_worker = vecenv.num_agents // getattr(vecenv, "num_workers", 1)
@@ -137,6 +139,7 @@ class PufferDriveEnv:
         valid = torch.as_tensor(valid_cpu, device=self.device, dtype=torch.bool)
 
         final_rows, final_observations = [], []
+        transition_terminals = terminals.copy()
         offset = 0
         transitions = []
         for info in infos:
@@ -146,7 +149,9 @@ class PufferDriveEnv:
         transition_rows = np.flatnonzero(transition_ready)
         for transition in transitions:
             count = transition["count"]
-            indices = transition_rows[transition["indices"] + offset]
+            rows = transition_rows[offset:offset + count]
+            transition_terminals[rows] = transition["terminals"]
+            indices = rows[transition["indices"]]
             if indices.size:
                 final_rows.append(indices)
                 final_observations.append(transition["observations"])
@@ -180,13 +185,13 @@ class PufferDriveEnv:
                 ),
             )
         rewards = torch.as_tensor(rewards.copy(), device=self.device, dtype=torch.float)
-        terminals = torch.as_tensor(terminals.copy(), device=self.device, dtype=torch.bool)
+        terminals = torch.as_tensor(transition_terminals, device=self.device, dtype=torch.bool)
         truncations = torch.as_tensor(truncations.copy(), device=self.device, dtype=torch.bool)
         dones = terminals | truncations
         self.agent_ids = agent_ids.copy()
         self.observations = observations
         info = {
-            "time_outs": truncations,
+            "time_outs": truncations & ~terminals,
             "observations": {"raw": {"obs": raw_observations}},
             "transition": previous,
             "mask": received_mask,
@@ -306,6 +311,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 gamma=args.gamma,
                 device=device,
                 g_max=min(abs(args.v_min), abs(args.v_max)),
+                num_envs=vecenv.num_agents,
             )
     else:
         reward_normalizer = nn.Identity()
@@ -434,11 +440,13 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         list(qnet.parameters()),
         lr=torch.tensor(args.critic_learning_rate, device=device),
         weight_decay=args.weight_decay,
+        fused=device.type == "cuda",
     )
     actor_optimizer = optim.AdamW(
         list(actor.parameters()),
         lr=torch.tensor(args.actor_learning_rate, device=device),
         weight_decay=args.weight_decay,
+        fused=device.type == "cuda",
     )
 
     # Add learning rate schedulers
@@ -553,12 +561,11 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 -noise_clip, noise_clip
             )
 
-            next_state_actions = (actor(next_observations) + clipped_noise).clamp(
-                action_low, action_high
-            )
-            discount = args.gamma ** data["next"]["effective_n_steps"]
-
             with torch.no_grad():
+                next_state_actions = (actor(next_observations) + clipped_noise).clamp(
+                    action_low, action_high
+                )
+                discount = args.gamma ** data["next"]["effective_n_steps"]
                 qf1_next_target_projected, qf2_next_target_projected = (
                     qnet_target.projection(
                         next_critic_observations,
@@ -670,7 +677,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         normalize_obs = torch.compile(obs_normalizer.forward, mode=None, dynamic=True)
         normalize_critic_obs = torch.compile(critic_obs_normalizer.forward, mode=None, dynamic=True)
         if args.reward_normalization:
-            update_stats = torch.compile(reward_normalizer.update_stats, mode=None)
+            update_stats = torch.compile(reward_normalizer.update_stats, mode=None, dynamic=True)
         normalize_reward = torch.compile(reward_normalizer.forward, mode=None, dynamic=True)
     else:
         normalize_obs = obs_normalizer.forward
@@ -774,7 +781,9 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             current_ids = torch.as_tensor(envs.agent_ids, device=device, dtype=torch.long)
             if args.obs_normalization:
                 active_indices = np.flatnonzero(~envs.agent_dead[envs.agent_ids])
-                if active_indices.size:
+                if active_indices.size == obs.shape[0]:
+                    obs_normalizer.update(obs)
+                elif active_indices.size:
                     active_indices = torch.as_tensor(active_indices, device=device)
                     obs_normalizer.update(obs[active_indices])
                 norm_obs = normalize_obs(obs, update=False)
@@ -791,24 +800,29 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             continue
         truncations = infos["time_outs"]
         received = infos["received_count"]
-        valid = infos["valid"].sum()
+        valid = int(np.count_nonzero(infos["valid_cpu"]))
         agent_steps += received
         interval_received += received
         interval_valid += valid
         _collect_environment_stats(environment_stats, infos["environment_infos"])
 
-        if args.reward_normalization:
+        if args.reward_normalization and valid:
             if env_type == "mtbench":
                 task_ids_one_hot = obs[..., -envs.num_tasks :]
                 task_indices = torch.argmax(task_ids_one_hot, dim=1)
                 update_stats(rewards, dones.float(), task_ids=task_indices)
             else:
-                update_stats(rewards, dones.float())
+                reward_ids = torch.as_tensor(previous[0], device=device, dtype=torch.long)
+                if valid == args.num_envs:
+                    update_stats(rewards, dones.float(), env_ids=reward_ids)
+                else:
+                    rows = torch.as_tensor(np.flatnonzero(infos["valid_cpu"]), device=device)
+                    update_stats(rewards[rows], dones[rows].float(), env_ids=reward_ids[rows])
 
         if envs.asymmetric_obs:
             next_critic_obs = infos["observations"]["critic"]
         # Compute 'true' next_obs and next_critic_obs for saving
-        # raw differs from next_obs only at truncations, which are always done.
+        # raw preserves pre-removal/pre-reset observations for completed transitions.
         true_next_obs = infos["observations"]["raw"]["obs"]
         if envs.asymmetric_obs:
             true_next_critic_obs = torch.where(
@@ -921,6 +935,13 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
                 soft_update(qnet, qnet_target, args.tau)
 
+            if next_checkpoint_step is not None and agent_steps >= next_checkpoint_step:
+                print(f"Saving model at agent step {agent_steps}")
+                save_checkpoint()
+                next_checkpoint_step = (
+                    agent_steps // args.save_interval_agent_steps + 1
+                ) * args.save_interval_agent_steps
+
             eval_due = next_eval_step is not None and agent_steps >= next_eval_step
             if "actor_loss" in logs_dict and (
                 (global_step % 100 == 0 and start_time is not None) or eval_due
@@ -954,7 +975,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     "agent_steps": agent_steps,
                     "uptime": time.time() - run_start_time,
                     "environment/perc_transitions_used": (
-                        interval_valid.item() / interval_received if interval_received else 0.0
+                        interval_valid / interval_received if interval_received else 0.0
                     ),
                     "critic_lr": q_scheduler.get_last_lr()[0],
                     "actor_lr": actor_scheduler.get_last_lr()[0],
@@ -967,18 +988,12 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 last_log_time = now
                 last_log_agent_steps = agent_steps
 
-            if next_checkpoint_step is not None and agent_steps >= next_checkpoint_step:
-                print(f"Saving model at agent step {agent_steps}")
-                save_checkpoint()
-                next_checkpoint_step = (
-                    agent_steps // args.save_interval_agent_steps + 1
-                ) * args.save_interval_agent_steps
-
         global_step += 1
         actor_scheduler.step()
         q_scheduler.step()
         pbar.update(1)
 
+    final_path = save_checkpoint()
     final_logs = _mean_environment_stats(environment_stats)
     with torch.no_grad():
         if last_eval_agent_steps != agent_steps:
@@ -992,10 +1007,9 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         "actor_lr": actor_scheduler.get_last_lr()[0],
     })
     if interval_received:
-        final_logs["environment/perc_transitions_used"] = interval_valid.item() / interval_received
+        final_logs["environment/perc_transitions_used"] = interval_valid / interval_received
     logger.log(final_logs, step=agent_steps)
     all_logs.append(final_logs)
-    final_path = save_checkpoint()
     vecenv.close()
     logger.close(final_path)
     return all_logs

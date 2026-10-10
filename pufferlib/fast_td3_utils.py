@@ -47,22 +47,20 @@ class SimpleReplayBuffer(nn.Module):
         self.n_steps = n_steps
         self.device = device
 
-        self.observations = torch.zeros(
-            (n_env, buffer_size, n_obs), device=device, dtype=torch.float
-        )
-        self.actions = torch.zeros(
-            (n_env, buffer_size, n_act), device=device, dtype=torch.float
-        )
-        self.rewards = torch.zeros(
-            (n_env, buffer_size), device=device, dtype=torch.float
-        )
-        self.dones = torch.zeros((n_env, buffer_size), device=device, dtype=torch.long)
-        self.truncations = torch.zeros(
-            (n_env, buffer_size), device=device, dtype=torch.long
-        )
-        self.next_observations = torch.zeros(
-            (n_env, buffer_size, n_obs), device=device, dtype=torch.float
-        )
+        time_major = n_steps == 1 and not asymmetric_obs
+
+        def allocate(*shape, dtype=torch.float):
+            # SB3's [time, env, ...] layout makes each collected step contiguous.
+            leading = (buffer_size, n_env) if time_major else (n_env, buffer_size)
+            storage = torch.zeros((*leading, *shape), device=device, dtype=dtype)
+            return storage.transpose(0, 1) if time_major else storage
+
+        self.observations = allocate(n_obs)
+        self.actions = allocate(n_act)
+        self.rewards = allocate()
+        self.dones = allocate(dtype=torch.long)
+        self.truncations = allocate(dtype=torch.long)
+        self.next_observations = allocate(n_obs)
         if asymmetric_obs:
             if self.playground_mode:
                 # Only store the privileged part of observations (n_critic_obs - n_obs)
@@ -149,7 +147,7 @@ class SimpleReplayBuffer(nn.Module):
                 # Select valid slots before reading large tensors, as in SB3 replay.
                 valid = self.valid.gather(1, valid_indices)
                 rows = torch.arange(self.n_env, device=self.valid.device)[:, None]
-                flat_indices = (rows * self.buffer_size + valid_indices)[valid]
+                flat_indices = (valid_indices * self.n_env + rows)[valid]
                 out = out[:flat_indices.numel()]
                 if flat_indices.numel() == 0:
                     return out
@@ -163,7 +161,7 @@ class SimpleReplayBuffer(nn.Module):
                     (("next", "truncations"), self.truncations),
                 ):
                     torch.index_select(
-                        storage.flatten(0, 1), 0, flat_indices, out=out[key]
+                        storage.transpose(0, 1).flatten(0, 1), 0, flat_indices, out=out[key]
                     )
                 out["next", "effective_n_steps"].fill_(1)
                 return out
@@ -544,10 +542,11 @@ class RewardNormalizer(nn.Module):
         device: torch.device,
         g_max: float = 10.0,
         epsilon: float = 1e-8,
+        num_envs: Optional[int] = None,
     ):
         super().__init__()
         self.register_buffer(
-            "G", torch.zeros(1, device=device)
+            "G", torch.zeros(1 if num_envs is None else num_envs, device=device)
         )  # running estimate of the discounted return
         self.register_buffer("G_r_max", torch.zeros(1, device=device))  # running-max
         self.G_rms = EmpiricalNormalization(shape=1, device=device)
@@ -566,16 +565,22 @@ class RewardNormalizer(nn.Module):
         self,
         rewards: torch.Tensor,
         dones: torch.Tensor,
+        env_ids: Optional[torch.Tensor] = None,
     ):
-        self.G = self.gamma * (1 - dones) * self.G + rewards
-        self.G_rms.update(self.G.view(-1, 1))
+        previous = self.G if env_ids is None else self.G[env_ids]
+        returns = self.gamma * (1 - dones) * previous + rewards
+        if env_ids is None:
+            self.G = returns
+        else:
+            self.G.index_copy_(0, env_ids, returns)
+        self.G_rms.update(returns.view(-1, 1))
 
-        local_max = torch.max(torch.abs(self.G))
+        local_max = torch.max(torch.abs(returns))
 
         if dist.is_available() and dist.is_initialized():
             dist.all_reduce(local_max, op=dist.ReduceOp.MAX)
 
-        self.G_r_max = max(self.G_r_max, local_max)
+        self.G_r_max.copy_(torch.maximum(self.G_r_max, local_max))
 
     def forward(self, rewards: torch.Tensor) -> torch.Tensor:
         return self._scale_reward(rewards)
@@ -788,8 +793,8 @@ class PerTaskRewardNormalizer(nn.Module):
 
 
 def cpu_state(sd):
-    # detach & move to host without locking the compute stream
-    return {k: v.detach().to("cpu", non_blocking=True) for k, v in sd.items()}
+    # Serialization must wait until CUDA-to-host copies are complete.
+    return {k: v.detach().to("cpu") for k, v in sd.items()}
 
 
 def save_params(
