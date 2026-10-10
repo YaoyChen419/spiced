@@ -89,7 +89,7 @@ class PufferDriveEnv:
         self.num_actions = vecenv.single_action_space.shape[0]
         self.asymmetric_obs = False
         self.agents_per_worker = vecenv.num_agents // getattr(vecenv, "num_workers", 1)
-        self.agent_dead = torch.zeros(vecenv.num_agents, device=device, dtype=torch.bool)
+        self.agent_dead = np.zeros(vecenv.num_agents, dtype=bool)
         self.pending = {}
 
     def reset(self):
@@ -97,7 +97,7 @@ class PufferDriveEnv:
         observations, _, _, _, _, agent_ids, _ = self.vecenv.recv()
         self.agent_ids = agent_ids.copy()
         self.pending.clear()
-        self.agent_dead.zero_()
+        self.agent_dead.fill(False)
         self.observations = torch.as_tensor(observations.copy(), device=self.device, dtype=torch.float)
         return self.observations
 
@@ -128,13 +128,15 @@ class PufferDriveEnv:
             (agent_ids.copy(), previous_obs, previous_actions)
             if transition_ready.any() else None
         )
+        received_mask = masks & transition_ready
+        received_count = int(np.count_nonzero(received_mask))
+        valid_cpu = (~self.agent_dead[agent_ids]) & received_mask
         received_mask = torch.as_tensor(
-            masks & transition_ready, device=self.device, dtype=torch.bool
+            received_mask, device=self.device, dtype=torch.bool
         )
-        selected_ids = torch.as_tensor(agent_ids, device=self.device, dtype=torch.long)
-        valid = (~self.agent_dead[selected_ids]) & received_mask
+        valid = torch.as_tensor(valid_cpu, device=self.device, dtype=torch.bool)
 
-        raw_observations = observations.copy()
+        final_rows, final_observations = [], []
         offset = 0
         transitions = []
         for info in infos:
@@ -145,7 +147,9 @@ class PufferDriveEnv:
         for transition in transitions:
             count = transition["count"]
             indices = transition_rows[transition["indices"] + offset]
-            raw_observations[indices] = transition["observations"]
+            if indices.size:
+                final_rows.append(indices)
+                final_observations.append(transition["observations"])
             offset += count
 
         if transitions and offset != len(transition_rows):
@@ -158,14 +162,27 @@ class PufferDriveEnv:
                 "Drive truncated without providing FastTD3 final observations"
             )
 
-        observations = torch.as_tensor(observations.copy(), device=self.device, dtype=torch.float)
-        raw_observations = torch.as_tensor(raw_observations, device=self.device, dtype=torch.float)
+        # Keep validity on the host, where the environment already produces done flags.
+        self.agent_dead[agent_ids] |= terminals & ~truncations
+        self.agent_dead[agent_ids] &= ~truncations
+        # recv buffers stay unchanged until the next send; CUDA conversion is blocking.
+        observations = torch.as_tensor(observations, device=self.device, dtype=torch.float)
+        if observations.device.type == "cpu":
+            observations = observations.clone()
+        raw_observations = observations
+        if final_rows:
+            raw_observations = observations.clone()
+            raw_observations.index_copy_(
+                0,
+                torch.as_tensor(np.concatenate(final_rows), device=self.device),
+                torch.as_tensor(
+                    np.concatenate(final_observations), device=self.device, dtype=torch.float
+                ),
+            )
         rewards = torch.as_tensor(rewards.copy(), device=self.device, dtype=torch.float)
         terminals = torch.as_tensor(terminals.copy(), device=self.device, dtype=torch.bool)
         truncations = torch.as_tensor(truncations.copy(), device=self.device, dtype=torch.bool)
         dones = terminals | truncations
-        self.agent_dead[selected_ids] |= terminals & ~truncations
-        self.agent_dead[selected_ids] &= ~truncations
         self.agent_ids = agent_ids.copy()
         self.observations = observations
         info = {
@@ -173,7 +190,9 @@ class PufferDriveEnv:
             "observations": {"raw": {"obs": raw_observations}},
             "transition": previous,
             "mask": received_mask,
+            "received_count": received_count,
             "valid": valid,
+            "valid_cpu": valid_cpu,
             "environment_infos": infos,
         }
         return observations, rewards, dones, info
@@ -449,9 +468,26 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             n_steps=args.num_steps,
             gamma=args.gamma,
             device=device,
+            valid_device="cpu",
         )
         for _ in range(num_workers)
     ]
+
+    samples_per_agent = max(1, args.batch_size // args.num_envs)
+    replay_batch = None
+    if args.num_steps == 1 and not envs.asymmetric_obs:
+        capacity = args.num_envs * samples_per_agent
+        replay_batch = TensorDict({
+            "observations": torch.empty(capacity, n_obs, device=device),
+            "actions": torch.empty(capacity, n_act, device=device),
+            "next": {
+                "observations": torch.empty(capacity, n_obs, device=device),
+                "rewards": torch.empty(capacity, device=device),
+                "dones": torch.empty(capacity, device=device, dtype=torch.long),
+                "truncations": torch.empty(capacity, device=device, dtype=torch.long),
+                "effective_n_steps": torch.empty(capacity, device=device, dtype=torch.long),
+            },
+        }, batch_size=[capacity], device=device)
 
     policy_noise = args.policy_noise
     noise_clip = args.noise_clip
@@ -621,15 +657,21 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         torch._foreach_add_(tgt_ps, src_ps, alpha=tau)
 
     if args.compile:
+        # Skip native projection frames while allowing target MLP forwards to compile.
+        for module in (qnet_target, qnet_target.qnet1, qnet_target.qnet2):
+            projection = torch.compiler.disable(
+                module.projection.__func__, recursive=False
+            )
+            module.projection = projection.__get__(module, type(module))
         compile_mode = args.compile_mode
         update_main = torch.compile(update_main, mode=compile_mode, dynamic=True)
         update_pol = torch.compile(update_pol, mode=compile_mode, dynamic=True)
         policy = torch.compile(policy, mode=None)
-        normalize_obs = torch.compile(obs_normalizer.forward, mode=None)
-        normalize_critic_obs = torch.compile(critic_obs_normalizer.forward, mode=None)
+        normalize_obs = torch.compile(obs_normalizer.forward, mode=None, dynamic=True)
+        normalize_critic_obs = torch.compile(critic_obs_normalizer.forward, mode=None, dynamic=True)
         if args.reward_normalization:
             update_stats = torch.compile(reward_normalizer.update_stats, mode=None)
-        normalize_reward = torch.compile(reward_normalizer.forward, mode=None)
+        normalize_reward = torch.compile(reward_normalizer.forward, mode=None, dynamic=True)
     else:
         normalize_obs = obs_normalizer.forward
         normalize_critic_obs = critic_obs_normalizer.forward
@@ -731,9 +773,10 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         ):
             current_ids = torch.as_tensor(envs.agent_ids, device=device, dtype=torch.long)
             if args.obs_normalization:
-                active = ~envs.agent_dead[current_ids]
-                if bool(active.any()):
-                    obs_normalizer.update(obs[active])
+                active_indices = np.flatnonzero(~envs.agent_dead[envs.agent_ids])
+                if active_indices.size:
+                    active_indices = torch.as_tensor(active_indices, device=device)
+                    obs_normalizer.update(obs[active_indices])
                 norm_obs = normalize_obs(obs, update=False)
             else:
                 norm_obs = normalize_obs(obs)
@@ -747,8 +790,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             obs = next_obs
             continue
         truncations = infos["time_outs"]
-        received = int(infos["mask"].sum().item())
-        valid = int(infos["valid"].sum().item())
+        received = infos["received_count"]
+        valid = infos["valid"].sum()
         agent_steps += received
         interval_received += received
         interval_valid += valid
@@ -765,9 +808,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         if envs.asymmetric_obs:
             next_critic_obs = infos["observations"]["critic"]
         # Compute 'true' next_obs and next_critic_obs for saving
-        true_next_obs = torch.where(
-            dones[:, None] > 0, infos["observations"]["raw"]["obs"], next_obs
-        )
+        # raw differs from next_obs only at truncations, which are always done.
+        true_next_obs = infos["observations"]["raw"]["obs"]
         if envs.asymmetric_obs:
             true_next_critic_obs = torch.where(
                 dones[:, None] > 0,
@@ -805,10 +847,13 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         expected_ids = worker_ids[:, None] * agents_per_worker + np.arange(agents_per_worker)
         if not np.array_equal(grouped_ids, expected_ids):
             raise RuntimeError("Replay requires complete, ordered PufferLib worker agent IDs")
-        for worker_id, worker_transition in zip(
-            worker_ids, transition.split(agents_per_worker)
+        for worker_id, worker_transition, worker_valid in zip(
+            worker_ids, transition.split(agents_per_worker),
+            infos["valid_cpu"].reshape(-1, agents_per_worker),
         ):
-            replay_buffers[worker_id].extend(worker_transition)
+            replay_buffers[worker_id].extend(
+                worker_transition, valid=torch.from_numpy(worker_valid)
+            )
 
         obs = next_obs
         if envs.asymmetric_obs:
@@ -822,12 +867,22 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             for i in range(args.num_updates):
                 if not ready_buffers:
                     break
-                data = torch.cat([
-                    rb.sample(max(1, args.batch_size // args.num_envs))
-                    for rb in ready_buffers
-                ], dim=0)
-                sample_valid = data.pop("_valid")
-                data = data[sample_valid]
+                if replay_batch is not None:
+                    offset = 0
+                    for rb in ready_buffers:
+                        end = offset + rb.n_env * samples_per_agent
+                        sampled = rb.sample(
+                            samples_per_agent, out=replay_batch[offset:end]
+                        )
+                        offset += sampled.numel()
+                    data = replay_batch[:offset]
+                else:
+                    data = torch.cat([
+                        rb.sample(samples_per_agent) for rb in ready_buffers
+                    ], dim=0)
+                    sample_valid = data.pop("_valid")
+                    sample_indices = sample_valid.nonzero(as_tuple=True)[0]
+                    data = data[sample_indices.to(device, non_blocking=True)]
                 if data.numel() == 0:
                     continue
                 data["observations"] = normalize_obs(data["observations"])
@@ -851,6 +906,10 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     )
                 else:
                     data["next"]["rewards"] = normalize_reward(raw_rewards)
+
+                if args.compile:
+                    # Expose tensor batch dimensions without TensorDict batch-size metadata.
+                    data = data.to_dict()
 
                 logs_dict = update_main(data, logs_dict)
                 if args.num_updates > 1:
@@ -895,7 +954,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     "agent_steps": agent_steps,
                     "uptime": time.time() - run_start_time,
                     "environment/perc_transitions_used": (
-                        interval_valid / interval_received if interval_received else 0.0
+                        interval_valid.item() / interval_received if interval_received else 0.0
                     ),
                     "critic_lr": q_scheduler.get_last_lr()[0],
                     "actor_lr": actor_scheduler.get_last_lr()[0],
@@ -933,7 +992,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         "actor_lr": actor_scheduler.get_last_lr()[0],
     })
     if interval_received:
-        final_logs["environment/perc_transitions_used"] = interval_valid / interval_received
+        final_logs["environment/perc_transitions_used"] = interval_valid.item() / interval_received
     logger.log(final_logs, step=agent_steps)
     all_logs.append(final_logs)
     final_path = save_checkpoint()
