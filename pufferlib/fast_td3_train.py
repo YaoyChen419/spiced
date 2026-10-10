@@ -13,6 +13,7 @@ os.environ["JAX_DEFAULT_MATMUL_PRECISION"] = "highest"
 import random
 import time
 import math
+from collections import defaultdict
 from types import SimpleNamespace
 
 import tqdm
@@ -33,6 +34,7 @@ from torch.amp import autocast, GradScaler
 
 from tensordict import TensorDict
 
+import pufferlib
 from pufferlib.fast_td3_utils import (
     EmpiricalNormalization,
     RewardNormalizer,
@@ -50,6 +52,31 @@ except ImportError:
     pass
 
 
+def _collect_environment_stats(stats, infos):
+    """Collect PufferDrive info using the native PuffeRL aggregation semantics."""
+    for info in infos:
+        for key, value in pufferlib.unroll_nested_dict(info):
+            if key.startswith("_"):
+                continue
+            if isinstance(value, np.ndarray):
+                value = value.tolist()
+            elif isinstance(value, (list, tuple)):
+                stats[key].extend(value)
+                continue
+            stats[key].append(value)
+
+
+def _mean_environment_stats(stats):
+    logs = {}
+    for key, values in stats.items():
+        try:
+            logs[f"environment/{key}"] = np.mean(values)
+        except (TypeError, ValueError):
+            pass
+    stats.clear()
+    return logs
+
+
 class PufferDriveEnv:
     """Expose SPiCED's PufferLib vector API through FastTD3's env contract."""
 
@@ -61,6 +88,7 @@ class PufferDriveEnv:
         self.num_obs = vecenv.single_observation_space.shape[0]
         self.num_actions = vecenv.single_action_space.shape[0]
         self.asymmetric_obs = False
+        self.agents_per_worker = vecenv.num_agents // getattr(vecenv, "num_workers", 1)
         self.agent_dead = torch.zeros(vecenv.num_agents, device=device, dtype=torch.bool)
         self.pending = {}
 
@@ -75,19 +103,36 @@ class PufferDriveEnv:
 
     def step(self, actions):
         actions = torch.clamp(actions.float(), -1.0, 1.0)
-        self.pending[int(self.agent_ids[0])] = (self.agent_ids, self.observations, actions)
+        for start in range(0, self.num_envs, self.agents_per_worker):
+            end = start + self.agents_per_worker
+            self.pending[int(self.agent_ids[start])] = (
+                self.agent_ids[start:end], self.observations[start:end], actions[start:end]
+            )
         self.vecenv.send(actions.detach().cpu().numpy())
         observations, rewards, terminals, truncations, infos, agent_ids, masks = self.vecenv.recv()
 
-        previous = self.pending.pop(int(agent_ids[0]), None)
-        if previous is not None and not np.array_equal(previous[0], agent_ids):
-            raise RuntimeError("PufferDrive agent IDs changed within an asynchronous batch")
-        selected_ids = torch.as_tensor(agent_ids, device=self.device, dtype=torch.long)
-        valid = (~self.agent_dead[selected_ids]) & torch.as_tensor(
-            masks, device=self.device, dtype=torch.bool
+        previous_obs = torch.zeros_like(self.observations)
+        previous_actions = torch.zeros_like(actions)
+        transition_ready = np.zeros(self.num_envs, dtype=bool)
+        for start in range(0, self.num_envs, self.agents_per_worker):
+            end = start + self.agents_per_worker
+            worker_previous = self.pending.pop(int(agent_ids[start]), None)
+            if worker_previous is None:
+                continue  # Initial observations have no preceding action.
+            if not np.array_equal(worker_previous[0], agent_ids[start:end]):
+                raise RuntimeError("PufferDrive agent IDs changed within a worker")
+            previous_obs[start:end] = worker_previous[1]
+            previous_actions[start:end] = worker_previous[2]
+            transition_ready[start:end] = True
+        previous = (
+            (agent_ids.copy(), previous_obs, previous_actions)
+            if transition_ready.any() else None
         )
-        if previous is None:
-            valid.zero_()
+        received_mask = torch.as_tensor(
+            masks & transition_ready, device=self.device, dtype=torch.bool
+        )
+        selected_ids = torch.as_tensor(agent_ids, device=self.device, dtype=torch.long)
+        valid = (~self.agent_dead[selected_ids]) & received_mask
 
         raw_observations = observations.copy()
         offset = 0
@@ -96,18 +141,19 @@ class PufferDriveEnv:
             if "_fasttd3_transition" in info:
                 transitions.append(info["_fasttd3_transition"])
 
+        transition_rows = np.flatnonzero(transition_ready)
         for transition in transitions:
             count = transition["count"]
-            indices = transition["indices"] + offset
+            indices = transition_rows[transition["indices"] + offset]
             raw_observations[indices] = transition["observations"]
             offset += count
 
-        if transitions and offset != len(observations):
+        if transitions and offset != len(transition_rows):
             raise RuntimeError(
                 f"FastTD3 final-observation metadata covers {offset} agents, "
-                f"but the received batch contains {len(observations)}"
+                f"but the received batch contains {len(transition_rows)} transitions"
             )
-        if np.any(truncations) and not transitions:
+        if np.any(truncations[transition_ready]) and not transitions:
             raise RuntimeError(
                 "Drive truncated without providing FastTD3 final observations"
             )
@@ -126,7 +172,9 @@ class PufferDriveEnv:
             "time_outs": truncations,
             "observations": {"raw": {"obs": raw_observations}},
             "transition": previous,
+            "mask": received_mask,
             "valid": valid,
+            "environment_infos": infos,
         }
         return observations, rewards, dones, info
 
@@ -138,6 +186,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         WandbLogger,
         load_config,
         load_env,
+        resolve_fasttd3_checkpoint_path,
     )
 
     full_args = args or load_config(env_name)
@@ -152,8 +201,11 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     args.env_name = env_name
     args.cuda = cuda
     args.device_rank = device_rank
-    args.checkpoint_path = full_args.get("load_model_path")
-    args.eval_interval = full_args.get("eval", {}).get("eval_interval", 0)
+    args.checkpoint_path = (
+        resolve_fasttd3_checkpoint_path(full_args, env_name)
+        if full_args.get("load_model_path") or full_args.get("load_id") else None
+    )
+    args.eval_interval_agent_steps = full_args.get("eval", {}).get("eval_interval_agent_steps", 0)
     args.save_interval = train_config["checkpoint_interval"]
 
     if logger is None:
@@ -166,6 +218,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
     vecenv = vecenv or load_env(env_name, full_args)
     args.num_envs = vecenv.observation_space.shape[0]
+    args.save_interval_agent_steps = args.save_interval * args.num_envs
     total_agent_timesteps = args.total_timesteps
     args.total_timesteps = math.ceil(total_agent_timesteps / args.num_envs)
 
@@ -336,7 +389,12 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     else:
         raise ValueError(f"Agent {args.agent} not supported")
 
-    actor = actor_cls(**actor_kwargs)
+    if isinstance(policy, tuple):
+        policy, obs_normalizer = policy
+        obs_normalizer = obs_normalizer.to(device)
+    if policy is not None and not isinstance(policy, actor_cls):
+        raise pufferlib.APIUsageError("FastTD3 training requires a native FastTD3 actor")
+    actor = policy.to(device) if policy is not None else actor_cls(**actor_kwargs)
 
     if env_type in ["mtbench"]:
         # Python 3.8 doesn't support 'from_module' in tensordict
@@ -376,18 +434,24 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         eta_min=torch.tensor(args.actor_learning_rate_end, device=device),
     )
 
-    rb = SimpleReplayBuffer(
-        n_env=args.num_envs,
-        buffer_size=args.buffer_size,
-        n_obs=n_obs,
-        n_act=n_act,
-        n_critic_obs=n_critic_obs,
-        asymmetric_obs=envs.asymmetric_obs,
-        playground_mode=env_type == "mujoco_playground",
-        n_steps=args.num_steps,
-        gamma=args.gamma,
-        device=device,
-    )
+    # Each PufferLib worker owns continuous trajectories for its agent IDs.
+    num_workers = getattr(vecenv, "num_workers", 1)
+    agents_per_worker = vecenv.num_agents // num_workers
+    replay_buffers = [
+        SimpleReplayBuffer(
+            n_env=agents_per_worker,
+            buffer_size=args.buffer_size,
+            n_obs=n_obs,
+            n_act=n_act,
+            n_critic_obs=n_critic_obs,
+            asymmetric_obs=envs.asymmetric_obs,
+            playground_mode=env_type == "mujoco_playground",
+            n_steps=args.num_steps,
+            gamma=args.gamma,
+            device=device,
+        )
+        for _ in range(num_workers)
+    ]
 
     policy_noise = args.policy_noise
     noise_clip = args.noise_clip
@@ -558,8 +622,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
     if args.compile:
         compile_mode = args.compile_mode
-        update_main = torch.compile(update_main, mode=compile_mode)
-        update_pol = torch.compile(update_pol, mode=compile_mode)
+        update_main = torch.compile(update_main, mode=compile_mode, dynamic=True)
+        update_pol = torch.compile(update_pol, mode=compile_mode, dynamic=True)
         policy = torch.compile(policy, mode=None)
         normalize_obs = torch.compile(obs_normalizer.forward, mode=None)
         normalize_critic_obs = torch.compile(critic_obs_normalizer.forward, mode=None)
@@ -596,12 +660,31 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         qnet.load_state_dict(torch_checkpoint["qnet_state_dict"])
         qnet_target.load_state_dict(torch_checkpoint["qnet_target_state_dict"])
         global_step = torch_checkpoint["global_step"]
+        agent_steps = torch_checkpoint.get(
+            "agent_steps", global_step * args.num_envs
+        )
     else:
         global_step = 0
+        agent_steps = 0
 
+    next_eval_step = (
+        (agent_steps // args.eval_interval_agent_steps + 1) * args.eval_interval_agent_steps
+        if args.eval_interval_agent_steps > 0 else None
+    )
+    next_checkpoint_step = (
+        (agent_steps // args.save_interval_agent_steps + 1) * args.save_interval_agent_steps
+        if args.save_interval_agent_steps > 0 else None
+    )
     dones = None
     pbar = tqdm.tqdm(total=args.total_timesteps, initial=global_step)
+    run_start_time = time.time()
     start_time = None
+    last_log_time = run_start_time
+    last_log_agent_steps = agent_steps
+    interval_received = 0
+    interval_valid = 0
+    last_eval_agent_steps = None
+    environment_stats = defaultdict(list)
     desc = ""
     all_logs = []
     model_dir = os.path.join(args.data_dir, f"{env_name}_{logger.run_id}")
@@ -609,7 +692,30 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     def checkpoint_path(step):
         return os.path.join(model_dir, f"model_{env_name}_{step:06d}.pt")
 
-    while global_step < args.total_timesteps:
+    def save_checkpoint():
+        model_path = checkpoint_path(global_step)
+        save_params(
+            global_step, actor, qnet, qnet_target,
+            obs_normalizer, critic_obs_normalizer, args, model_path,
+            agent_steps=agent_steps, full_args=full_args,
+        )
+        # Reuse SPiCED's periodic checkpoint artifact upload.
+        if isinstance(logger, WandbLogger):
+            artifact = wandb.Artifact(
+                f"checkpoint-{logger.run_id}-epoch{global_step:06d}",
+                type="checkpoint",
+                metadata={"epoch": global_step, "global_step": agent_steps},
+            )
+            artifact.add_file(model_path)
+            logger.wandb.run.log_artifact(artifact)
+        if full_args["eval"]["wosac_realism_eval"]:
+            pufferlib.utils.run_wosac_eval_in_subprocess(
+                dict(**train_config, env=env_name, eval=full_args["eval"]),
+                logger, agent_steps, full_args=full_args,
+            )
+        return model_path
+
+    while agent_steps < total_agent_timesteps:
         mark_step()
         logs_dict = TensorDict()
         if (
@@ -617,7 +723,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             and global_step >= args.measure_burnin + args.learning_starts
         ):
             start_time = time.time()
-            measure_burnin = global_step
+            last_log_time = start_time
+            last_log_agent_steps = agent_steps
 
         with torch.no_grad(), autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
@@ -640,6 +747,12 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             obs = next_obs
             continue
         truncations = infos["time_outs"]
+        received = int(infos["mask"].sum().item())
+        valid = int(infos["valid"].sum().item())
+        agent_steps += received
+        interval_received += received
+        interval_valid += valid
+        _collect_environment_stats(environment_stats, infos["environment_infos"])
 
         if args.reward_normalization:
             if env_type == "mtbench":
@@ -682,15 +795,41 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         if envs.asymmetric_obs:
             transition["critic_observations"] = critic_obs
             transition["next"]["critic_observations"] = true_next_critic_obs
-        rb.extend(transition)
+        # Match SPiCED's handling of invalid/dead-agent transitions.
+        transition["next", "rewards"] = transition["next", "rewards"] * infos["valid"]
+        transition["next", "dones"] = transition["next", "dones"].masked_fill(
+            ~infos["valid"], 1
+        )
+        grouped_ids = previous[0].reshape(-1, agents_per_worker)
+        worker_ids = grouped_ids[:, 0] // agents_per_worker
+        expected_ids = worker_ids[:, None] * agents_per_worker + np.arange(agents_per_worker)
+        if not np.array_equal(grouped_ids, expected_ids):
+            raise RuntimeError("Replay requires complete, ordered PufferLib worker agent IDs")
+        for worker_id, worker_transition in zip(
+            worker_ids, transition.split(agents_per_worker)
+        ):
+            replay_buffers[worker_id].extend(worker_transition)
 
         obs = next_obs
         if envs.asymmetric_obs:
             critic_obs = next_critic_obs
 
         if global_step > args.learning_starts:
+            ready_buffers = [
+                replay_buffers[worker_id] for worker_id in worker_ids
+                if replay_buffers[worker_id].ptr >= args.num_steps
+            ]
             for i in range(args.num_updates):
-                data = rb.sample(max(1, args.batch_size // args.num_envs))
+                if not ready_buffers:
+                    break
+                data = torch.cat([
+                    rb.sample(max(1, args.batch_size // args.num_envs))
+                    for rb in ready_buffers
+                ], dim=0)
+                sample_valid = data.pop("_valid")
+                data = data[sample_valid]
+                if data.numel() == 0:
+                    continue
                 data["observations"] = normalize_obs(data["observations"])
                 data["next"]["observations"] = normalize_obs(
                     data["next"]["observations"]
@@ -723,9 +862,13 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
                 soft_update(qnet, qnet_target, args.tau)
 
-            if global_step % 100 == 0 and start_time is not None:
-                speed = (global_step - measure_burnin) / (time.time() - start_time)
-                pbar.set_description(f"{speed: 4.4f} sps, " + desc)
+            eval_due = next_eval_step is not None and agent_steps >= next_eval_step
+            if "actor_loss" in logs_dict and (
+                (global_step % 100 == 0 and start_time is not None) or eval_due
+            ):
+                now = time.time()
+                sps = (agent_steps - last_log_agent_steps) / (now - last_log_time)
+                pbar.set_description(f"{sps: 4.4f} sps, " + desc)
                 with torch.no_grad():
                     logs = {
                         "actor_loss": logs_dict["actor_loss"].mean(),
@@ -736,55 +879,64 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                         "critic_grad_norm": logs_dict["critic_grad_norm"].mean(),
                         "env_rewards": rewards.mean(),
                         "buffer_rewards": raw_rewards.mean(),
+                        **_mean_environment_stats(environment_stats),
                     }
 
-                    if args.eval_interval > 0 and global_step % args.eval_interval == 0:
-                        print(f"Evaluating at global step {global_step}")
+                    if eval_due:
+                        print(f"Evaluating at agent step {agent_steps}")
                         logs.update(evaluate())
+                        last_eval_agent_steps = agent_steps
+                        next_eval_step = (
+                            agent_steps // args.eval_interval_agent_steps + 1
+                        ) * args.eval_interval_agent_steps
 
                 logs = {
-                    "speed": speed,
-                    "frame": global_step * args.num_envs,
+                    "SPS": sps,
+                    "agent_steps": agent_steps,
+                    "uptime": time.time() - run_start_time,
+                    "environment/perc_transitions_used": (
+                        interval_valid / interval_received if interval_received else 0.0
+                    ),
                     "critic_lr": q_scheduler.get_last_lr()[0],
                     "actor_lr": actor_scheduler.get_last_lr()[0],
                     **logs,
                 }
-                logger.log(logs, step=global_step * args.num_envs)
+                logger.log(logs, step=agent_steps)
                 all_logs.append(logs)
+                interval_received = 0
+                interval_valid = 0
+                last_log_time = now
+                last_log_agent_steps = agent_steps
 
-            if (
-                args.save_interval > 0
-                and global_step > 0
-                and global_step % args.save_interval == 0
-            ):
-                print(f"Saving model at global step {global_step}")
-                save_params(
-                    global_step,
-                    actor,
-                    qnet,
-                    qnet_target,
-                    obs_normalizer,
-                    critic_obs_normalizer,
-                    args,
-                    checkpoint_path(global_step),
-                )
+            if next_checkpoint_step is not None and agent_steps >= next_checkpoint_step:
+                print(f"Saving model at agent step {agent_steps}")
+                save_checkpoint()
+                next_checkpoint_step = (
+                    agent_steps // args.save_interval_agent_steps + 1
+                ) * args.save_interval_agent_steps
 
         global_step += 1
         actor_scheduler.step()
         q_scheduler.step()
         pbar.update(1)
 
-    final_path = checkpoint_path(global_step)
-    save_params(
-        global_step,
-        actor,
-        qnet,
-        qnet_target,
-        obs_normalizer,
-        critic_obs_normalizer,
-        args,
-        final_path,
-    )
+    final_logs = _mean_environment_stats(environment_stats)
+    with torch.no_grad():
+        if last_eval_agent_steps != agent_steps:
+            final_logs.update(evaluate())
+    now = time.time()
+    final_logs.update({
+        "SPS": (agent_steps - last_log_agent_steps) / (now - last_log_time),
+        "agent_steps": agent_steps,
+        "uptime": now - run_start_time,
+        "critic_lr": q_scheduler.get_last_lr()[0],
+        "actor_lr": actor_scheduler.get_last_lr()[0],
+    })
+    if interval_received:
+        final_logs["environment/perc_transitions_used"] = interval_valid / interval_received
+    logger.log(final_logs, step=agent_steps)
+    all_logs.append(final_logs)
+    final_path = save_checkpoint()
     vecenv.close()
     logger.close(final_path)
     return all_logs
