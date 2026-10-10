@@ -438,7 +438,6 @@ class Drive(pufferlib.PufferEnv):
                     count=self.num_agents,
                     indices=indices,
                     observations=self.final_observations[indices],
-                    terminals=self.terminals.copy(),
                 )
         info = []
         if self.tick % self.report_interval == 0:
@@ -454,6 +453,8 @@ class Drive(pufferlib.PufferEnv):
         if resample:
             # Preserve the old-map transition before replacing the scenes.
             if transition is not None:
+                # resample_maps overwrites flags; retain the old transition's terminals.
+                transition["terminals"] = self.terminals.copy()
                 final_obs = self.observations.copy()
                 final_obs[transition["indices"]] = transition["observations"]
                 transition["indices"] = np.arange(self.num_agents)

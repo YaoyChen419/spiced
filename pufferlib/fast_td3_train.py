@@ -93,6 +93,13 @@ class PufferDriveEnv:
         self.agents_per_worker = vecenv.num_agents // getattr(vecenv, "num_workers", 1)
         self.agent_dead = np.zeros(vecenv.num_agents, dtype=bool)
         self.pending = {}
+        # Replay consumes these staging buffers before the next environment step.
+        self.previous_obs = torch.empty(
+            self.num_envs, self.num_obs, device=device, dtype=torch.float
+        )
+        self.previous_actions = torch.empty(
+            self.num_envs, self.num_actions, device=device, dtype=torch.float
+        )
 
     def reset(self):
         self.vecenv.async_reset(self.seed)
@@ -114,13 +121,15 @@ class PufferDriveEnv:
         self.vecenv.send(actions.detach().cpu().numpy())
         observations, rewards, terminals, truncations, infos, agent_ids, masks = self.vecenv.recv()
 
-        previous_obs = torch.zeros_like(self.observations)
-        previous_actions = torch.zeros_like(actions)
+        previous_obs = self.previous_obs
+        previous_actions = self.previous_actions
         transition_ready = np.zeros(self.num_envs, dtype=bool)
         for start in range(0, self.num_envs, self.agents_per_worker):
             end = start + self.agents_per_worker
             worker_previous = self.pending.pop(int(agent_ids[start]), None)
             if worker_previous is None:
+                previous_obs[start:end].zero_()
+                previous_actions[start:end].zero_()
                 continue  # Initial observations have no preceding action.
             if not np.array_equal(worker_previous[0], agent_ids[start:end]):
                 raise RuntimeError("PufferDrive agent IDs changed within a worker")
@@ -134,11 +143,6 @@ class PufferDriveEnv:
         received_mask = masks & transition_ready
         received_count = int(np.count_nonzero(received_mask))
         valid_cpu = (~self.agent_dead[agent_ids]) & received_mask
-        received_mask = torch.as_tensor(
-            received_mask, device=self.device, dtype=torch.bool
-        )
-        valid = torch.as_tensor(valid_cpu, device=self.device, dtype=torch.bool)
-
         final_rows, final_observations = [], []
         transition_terminals = terminals.copy()
         covered = np.zeros(self.num_envs, dtype=bool)
@@ -150,7 +154,8 @@ class PufferDriveEnv:
         for transition in transitions:
             start = transition.get("offset", 0)
             end = start + transition["count"]
-            transition_terminals[start:end] = transition["terminals"]
+            if "terminals" in transition:
+                transition_terminals[start:end] = transition["terminals"]
             indices = start + transition["indices"]
             if indices.size:
                 final_rows.append(indices)
@@ -191,9 +196,7 @@ class PufferDriveEnv:
             "time_outs": truncations & ~terminals,
             "observations": {"raw": {"obs": raw_observations}},
             "transition": previous,
-            "mask": received_mask,
             "received_count": received_count,
-            "valid": valid,
             "valid_cpu": valid_cpu,
             "environment_infos": infos,
         }
@@ -478,10 +481,11 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         for _ in range(num_workers)
     ]
 
-    samples_per_agent = max(1, args.batch_size // args.num_envs)
+    samples_per_agent = max(1, args.batch_size // vecenv.num_agents)
+    full_batch_size = vecenv.num_agents * samples_per_agent
     replay_batch = None
     if args.num_steps == 1 and not envs.asymmetric_obs:
-        capacity = args.num_envs * samples_per_agent
+        capacity = full_batch_size
         replay_batch = TensorDict({
             "observations": torch.empty(capacity, n_obs, device=device),
             "actions": torch.empty(capacity, n_act, device=device),
@@ -497,7 +501,6 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     use_cuda_graphs = (
         args.compile and args.compile_mode == "reduce-overhead" and device.type == "cuda"
     )
-    full_batch_size = args.num_envs * samples_per_agent
 
     policy_noise = args.policy_noise
     noise_clip = args.noise_clip
@@ -851,7 +854,6 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             {
                 "observations": previous[1],
                 "actions": previous[2],
-                "valid": infos["valid"],
                 "next": {
                     "observations": true_next_obs,
                     "rewards": torch.as_tensor(
@@ -867,11 +869,13 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         if envs.asymmetric_obs:
             transition["critic_observations"] = critic_obs
             transition["next"]["critic_observations"] = true_next_critic_obs
-        # Match SPiCED's handling of invalid/dead-agent transitions.
-        transition["next", "rewards"] = transition["next", "rewards"] * infos["valid"]
-        transition["next", "dones"] = transition["next", "dones"].masked_fill(
-            ~infos["valid"], 1
-        )
+        if args.num_steps > 1:
+            # Invalid intermediate steps must stop multi-step returns.
+            valid_mask = torch.as_tensor(infos["valid_cpu"], device=device)
+            transition["next", "rewards"] = transition["next", "rewards"] * valid_mask
+            transition["next", "dones"] = transition["next", "dones"].masked_fill(
+                ~valid_mask, 1
+            )
         grouped_ids = previous[0].reshape(-1, agents_per_worker)
         worker_ids = grouped_ids[:, 0] // agents_per_worker
         expected_ids = worker_ids[:, None] * agents_per_worker + np.arange(agents_per_worker)
@@ -891,8 +895,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
         if global_step > args.learning_starts:
             ready_buffers = [
-                replay_buffers[worker_id] for worker_id in worker_ids
-                if replay_buffers[worker_id].ptr >= args.num_steps
+                rb for rb in replay_buffers if rb.ptr >= args.num_steps
             ]
             for i in range(args.num_updates):
                 if not ready_buffers:
