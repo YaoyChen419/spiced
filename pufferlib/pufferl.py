@@ -1825,7 +1825,18 @@ def load_fasttd3_policy(args, vecenv, env_name=""):
     checkpoint = torch.load(load_path, map_location=device, weights_only=False)
     checkpoint_args = checkpoint["args"]
     actor_state = checkpoint["actor_state_dict"]
-    n_obs = actor_state["net.0.weight"].shape[-1]
+    encoder_kwargs = checkpoint_args.get("drive_encoder_kwargs")
+    if encoder_kwargs is not None:
+        from pufferlib.ocean.torch import drive_encoder_config
+
+        expected_encoder = drive_encoder_config(
+            vecenv.driver_env, encoder_kwargs["input_size"], encoder_kwargs["hidden_size"]
+        )
+        if encoder_kwargs != expected_encoder or checkpoint_args["obs_normalization"]:
+            raise pufferlib.APIUsageError("Drive checkpoint requires matching, unnormalized environment observations")
+        n_obs = encoder_kwargs["observation_size"]
+    else:
+        n_obs = actor_state["net.0.weight"].shape[-1]
     n_act = actor_state["fc_mu.0.weight"].shape[0]
     if vecenv.single_action_space.dtype != np.float32:
         raise pufferlib.APIUsageError("FastTD3 requires a continuous float32 action space")
@@ -1848,6 +1859,7 @@ def load_fasttd3_policy(args, vecenv, env_name=""):
         sim_dimension=checkpoint_args["sim_dimension"],
         seq_len=checkpoint_args["actor_seq_len"],
         device=device,
+        encoder_kwargs=encoder_kwargs,
     )
     actor.load_state_dict(actor_state)
     actor.eval()

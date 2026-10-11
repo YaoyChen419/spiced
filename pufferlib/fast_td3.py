@@ -69,16 +69,29 @@ class DistributionalQNetwork(nn.Module):
         sim_dimension: int,
         seq_len: int,
         device: torch.device = None,
+        encoder_kwargs: dict = None,
     ):
         super().__init__()
         _validate_sim_config(sim_type, sim_dimension, seq_len)
 
-        self.net = nn.Sequential(
-            nn.Linear(n_obs + n_act, hidden_dim, device=device),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim // 2, device=device),
-            nn.ReLU(),
-        )
+        if encoder_kwargs is not None:
+            from pufferlib.ocean.torch import DriveEncoder
+
+            self.encoder = DriveEncoder(**encoder_kwargs).to(device)
+            if n_obs != self.encoder.observation_size:
+                raise ValueError("Critic observations do not match the Drive encoder")
+            self.net = nn.Sequential(
+                nn.Linear(self.encoder.hidden_size + n_act, hidden_dim // 2, device=device),
+                nn.ReLU(),
+            )
+        else:
+            self.encoder = nn.Identity()
+            self.net = nn.Sequential(
+                nn.Linear(n_obs + n_act, hidden_dim, device=device),
+                nn.ReLU(),
+                nn.Linear(hidden_dim, hidden_dim // 2, device=device),
+                nn.ReLU(),
+            )
 
         if sim_type in ["sim_both", "sim_critic"]:
             self.fc_head = nn.Sequential(
@@ -101,8 +114,9 @@ class DistributionalQNetwork(nn.Module):
         self.v_max = v_max
         self.num_atoms = num_atoms
 
-    def forward(self, obs: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
-        x = torch.cat([obs, actions], 1)
+    def forward(self, obs: torch.Tensor, actions: torch.Tensor, objects=None) -> torch.Tensor:
+        features = self.encoder(obs) if objects is None else self.encoder.encode_objects(*objects)
+        x = torch.cat([features, actions], 1)
         x = self.net(x)
         x = self.fc_head(x)
         return x
@@ -116,6 +130,7 @@ class DistributionalQNetwork(nn.Module):
         discount: float,
         q_support: torch.Tensor,
         device: torch.device,
+        objects=None,
     ) -> torch.Tensor:
         delta_z = (self.v_max - self.v_min) / (self.num_atoms - 1)
         batch_size = rewards.shape[0]
@@ -136,7 +151,7 @@ class DistributionalQNetwork(nn.Module):
         l = torch.where(l_mask, l - 1, l)
         u = torch.where(u_mask, u + 1, u)
 
-        next_dist = F.softmax(self.forward(obs, actions), dim=1)
+        next_dist = F.softmax(self.forward(obs, actions, objects=objects), dim=1)
         proj_dist = torch.zeros_like(next_dist)
         offset = (
             torch.linspace(
@@ -168,8 +183,10 @@ class Critic(nn.Module):
         sim_dimension: int,
         seq_len: int,
         device: torch.device = None,
+        encoder_kwargs: dict = None,
     ):
         super().__init__()
+        self.use_drive_encoder = encoder_kwargs is not None
         self.qnet1 = DistributionalQNetwork(
             n_obs=n_obs,
             n_act=n_act,
@@ -181,6 +198,7 @@ class Critic(nn.Module):
             sim_dimension=sim_dimension,
             seq_len=seq_len,
             device=device,
+            encoder_kwargs=encoder_kwargs,
         )
         self.qnet2 = DistributionalQNetwork(
             n_obs=n_obs,
@@ -193,6 +211,7 @@ class Critic(nn.Module):
             sim_dimension=sim_dimension,
             seq_len=seq_len,
             device=device,
+            encoder_kwargs=encoder_kwargs,
         )
 
         self.register_buffer(
@@ -200,8 +219,11 @@ class Critic(nn.Module):
         )
         self.device = device
 
-    def forward(self, obs: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
-        return self.qnet1(obs, actions), self.qnet2(obs, actions)
+    def forward(self, obs: torch.Tensor, actions: torch.Tensor, objects=None) -> torch.Tensor:
+        # Object parsing is shared; learned encoders remain independent.
+        if objects is None and self.use_drive_encoder:
+            objects = self.qnet1.encoder.prepare_observations(obs)
+        return self.qnet1(obs, actions, objects), self.qnet2(obs, actions, objects)
 
     def projection(
         self,
@@ -210,8 +232,11 @@ class Critic(nn.Module):
         rewards: torch.Tensor,
         bootstrap: torch.Tensor,
         discount: float,
+        objects=None,
     ) -> torch.Tensor:
         """Projection operation that includes q_support directly"""
+        if objects is None and self.use_drive_encoder:
+            objects = self.qnet1.encoder.prepare_observations(obs)
         q1_proj = self.qnet1.projection(
             obs,
             actions,
@@ -220,6 +245,7 @@ class Critic(nn.Module):
             discount,
             self.q_support,
             self.q_support.device,
+            objects=objects,
         )
         q2_proj = self.qnet2.projection(
             obs,
@@ -229,6 +255,7 @@ class Critic(nn.Module):
             discount,
             self.q_support,
             self.q_support.device,
+            objects=objects,
         )
         return q1_proj, q2_proj
 
@@ -251,21 +278,34 @@ class Actor(nn.Module):
         sim_dimension: int = 64,
         seq_len: int = 8,
         device: torch.device = None,
+        encoder_kwargs: dict = None,
     ):
         super().__init__()
         _validate_sim_config(sim_type, sim_dimension, seq_len)
 
         self.n_act = n_act
-        self.net = nn.Sequential(
-            nn.Linear(n_obs, hidden_dim, device=device),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim // 2, device=device),
-            nn.ReLU(),
-        )
+        self.encoder_kwargs = encoder_kwargs
+        if encoder_kwargs is not None:
+            from pufferlib.ocean.torch import DriveEncoder
+
+            self.encoder = DriveEncoder(**encoder_kwargs).to(device)
+            if n_obs != self.encoder.observation_size:
+                raise ValueError("Actor observations do not match the Drive encoder")
+            self.net = nn.Identity()
+            head_dim = self.encoder.hidden_size
+        else:
+            self.encoder = nn.Identity()
+            self.net = nn.Sequential(
+                nn.Linear(n_obs, hidden_dim, device=device),
+                nn.ReLU(),
+                nn.Linear(hidden_dim, hidden_dim // 2, device=device),
+                nn.ReLU(),
+            )
+            head_dim = hidden_dim // 2
 
         if sim_type in ["sim_both", "sim_actor"]:
             self.fc_head = SimNormLinear(
-                hidden_dim // 2,
+                head_dim,
                 seq_len=seq_len,
                 simnorm_dim=sim_dimension,
                 device=device,
@@ -276,7 +316,7 @@ class Actor(nn.Module):
             )
         else:
             self.fc_head = nn.Sequential(
-                nn.Linear(hidden_dim // 2, hidden_dim // 4, device=device),
+                nn.Linear(head_dim, hidden_dim // 4, device=device),
                 nn.ReLU(),
             )
             self.fc_mu = nn.Sequential(
@@ -299,9 +339,9 @@ class Actor(nn.Module):
         self.n_envs = num_envs
         self.device = device
 
-    def forward(self, obs: torch.Tensor) -> torch.Tensor:
-        x = obs
-        x_net = self.net(x)
+    def forward(self, obs: torch.Tensor, objects=None) -> torch.Tensor:
+        features = self.encoder(obs) if objects is None else self.encoder.encode_objects(*objects)
+        x_net = self.net(features)
         x_head = self.fc_head(x_net)
         action = self.fc_mu(x_head)
         return action
