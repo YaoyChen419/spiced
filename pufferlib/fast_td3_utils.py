@@ -482,6 +482,7 @@ class PrioritizedReplay:
 
     @torch.no_grad()
     def sample(self, out, beta):
+        # None disables importance correction without changing the sampled indices.
         mass = self.mass.view(-1)
         # FP64 accumulation preserves small positive probabilities over a large pool.
         torch.cumsum(mass, dim=0, dtype=torch.float64, out=self.cumulative)
@@ -489,14 +490,14 @@ class PrioritizedReplay:
         draws = torch.rand(out.numel(), device=mass.device, dtype=torch.float64) * total
         draws.clamp_(max=torch.nextafter(total, torch.zeros_like(total)))
         indices = torch.searchsorted(self.cumulative, draws, right=True)
-        probabilities = mass[indices].double() / total
-        weights = (self.valid_count * probabilities).pow(-beta).float()
         for name, storage in self.storage.items():
             key = (name if name in ("observations", "actions") else
                    ("next", "observations" if name == "next_observations" else name))
             torch.index_select(storage.flatten(0, 2), 0, indices, out=out[key])
         out["next", "effective_n_steps"].fill_(1)
-        out["weights"] = weights
+        if beta is not None:
+            probabilities = mass[indices].double() / total
+            out["weights"] = (self.valid_count * probabilities).pow(-beta).float()
         return out, indices
 
     @torch.no_grad()

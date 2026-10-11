@@ -221,6 +221,10 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     use_per = train_config.get("prioritized_replay", False)
     if not isinstance(use_per, bool):
         raise pufferlib.APIUsageError("prioritized_replay must be True or False")
+    per_beta_enabled = train_config.get("per_beta_enabled", True)
+    if not isinstance(per_beta_enabled, bool):
+        raise pufferlib.APIUsageError("per_beta_enabled must be True or False")
+    use_per_beta = use_per and per_beta_enabled
     if use_per:
         if (train_config["agent"] != "fasttd3" or train_config["num_steps"] != 1
                 or train_config["batch_size"] <= 0 or train_config["buffer_size"] <= 0):
@@ -626,8 +630,11 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             qf2_logprobs = F.log_softmax(qf2, dim=1)
             qf1_losses = -torch.sum(qf1_next_target_dist * qf1_logprobs, dim=1)
             qf2_losses = -torch.sum(qf2_next_target_dist * qf2_logprobs, dim=1)
-            if use_per:
+            if use_per_beta:
                 qf_loss = ((qf1_losses + qf2_losses) * data["weights"]).mean()
+            else:
+                qf_loss = qf1_losses.mean() + qf2_losses.mean()
+            if use_per:
                 with torch.no_grad():
                     qf1_value = qnet.get_value(F.softmax(qf1.float(), dim=1))
                     qf2_value = qnet.get_value(F.softmax(qf2.float(), dim=1))
@@ -638,8 +645,6 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     else:
                         target1, target2 = qf1_next_target_value, qf2_next_target_value
                     td_errors = ((qf1_value - target1).abs() + (qf2_value - target2).abs()) / 2
-            else:
-                qf_loss = qf1_losses.mean() + qf2_losses.mean()
 
         q_optimizer.zero_grad(set_to_none=True)
         scaler.scale(qf_loss).backward()
@@ -682,7 +687,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 qf_value = torch.minimum(qf1_value, qf2_value)
             else:
                 qf_value = (qf1_value + qf2_value) / 2.0
-            actor_loss = -(qf_value * data["weights"]).mean() if use_per else -qf_value.mean()
+            actor_loss = -(qf_value * data["weights"]).mean() if use_per_beta else -qf_value.mean()
 
         actor_optimizer.zero_grad(set_to_none=True)
         scaler.scale(actor_loss).backward()
@@ -943,10 +948,12 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 if use_per:
                     if per.valid_count == 0:
                         break
-                    beta = args.per_beta0 + (1 - args.per_beta0) * min(
+                    beta = (args.per_beta0 + (1 - args.per_beta0) * min(
                         1.0, agent_steps / total_agent_timesteps
+                    )) if use_per_beta else 0.0
+                    data, replay_indices = per.sample(
+                        replay_batch, beta if use_per_beta else None
                     )
-                    data, replay_indices = per.sample(replay_batch, beta)
                 elif replay_batch is not None:
                     offset = 0
                     for rb in ready_buffers:
@@ -1046,14 +1053,17 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     }
 
                     if use_per:
-                        weights = data["weights"]
+                        weight_ess = 1.0
+                        if use_per_beta:
+                            weights = data["weights"]
+                            weight_ess = weights.sum().square() / (
+                                weights.square().sum() * weights.numel()
+                            )
                         logs.update({
                             "replay/beta": beta,
                             "replay/valid_count": per.valid_count,
                             "replay/td_error": logs_dict["per_td_error"],
-                            "replay/weight_ess_fraction": (
-                                weights.sum().square() / (weights.square().sum() * weights.numel())
-                            ),
+                            "replay/weight_ess_fraction": weight_ess,
                         })
 
                     if eval_due:

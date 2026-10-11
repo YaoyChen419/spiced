@@ -11,7 +11,15 @@ PER is disabled by default. The original sampler remains active when disabled.
     puffer train puffer_drive --train.prioritized-replay True
 
 Defaults: per_alpha=0.4, per_beta0=0.4, per_eps=1e-6.
-Beta increases to 1 according to agent steps divided by the configured training budget.
+With per_beta_enabled=True (default), beta increases to 1 according to agent steps
+divided by the configured training budget. To keep priority sampling but disable
+importance correction for the entire run:
+
+    puffer train puffer_drive --train.prioritized-replay True --train.per-beta-enabled False
+
+When disabled, skip the beta schedule and weight computation; both actor and critic
+use unweighted mean losses. Logged replay/beta is 0 and weight_ess_fraction is 1.
+Alpha, sampled indices, priority updates and all other training settings are unchanged.
 For the global uniform-sampling control, enable PER and pass --train.per-alpha 0.
 
 ## Semantics
@@ -24,7 +32,8 @@ For the global uniform-sampling control, enable PER and pass --train.per-alpha 0
   existing projected targets, after the configured clipped-double-Q selection.
   Compute it before the optimizer update, without additional network forwards.
 - Sampling mass is (residual + epsilon) ** alpha; invalid/unwritten slots have zero mass.
-- Both critic and actor sample losses use (valid_count * probability) ** (-beta).
+- When beta correction is enabled, both critic and actor sample losses use
+  (valid_count * probability) ** (-beta).
   Weights are not normalized by the sampled batch maximum or mean.
 - New valid entries receive the historical maximum priority (initially 1).
   Overwriting a slot replaces its priority and validity count.
