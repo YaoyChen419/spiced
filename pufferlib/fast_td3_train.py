@@ -10,6 +10,7 @@ else:
 os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
 os.environ["JAX_DEFAULT_MATMUL_PRECISION"] = "highest"
 
+import copy
 import random
 import time
 import math
@@ -443,23 +444,24 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     else:
         from tensordict import from_module
 
-        actor_detach = actor_cls(**actor_kwargs)
-        # Copy params to actor_detach without grad
+        actor_detach = copy.deepcopy(actor)
+        # Bind collection parameters to the actor without gradients.
         from_module(actor).data.to_module(actor_detach)
         policy = actor_detach.explore
 
     qnet = critic_cls(**critic_kwargs)
-    qnet_target = critic_cls(**critic_kwargs)
-    qnet_target.load_state_dict(qnet.state_dict())
+    qnet_target = copy.deepcopy(qnet)
+    q_parameters = list(qnet.parameters())
+    actor_parameters = list(actor.parameters())
 
     q_optimizer = optim.AdamW(
-        list(qnet.parameters()),
+        q_parameters,
         lr=torch.tensor(args.critic_learning_rate, device=device),
         weight_decay=args.weight_decay,
         fused=device.type == "cuda",
     )
     actor_optimizer = optim.AdamW(
-        list(actor.parameters()),
+        actor_parameters,
         lr=torch.tensor(args.actor_learning_rate, device=device),
         weight_decay=args.weight_decay,
         fused=device.type == "cuda",
@@ -556,7 +558,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
         return evaluator.collect_stats()
 
-    def update_main(data):
+    def update_main(data, objects=None, next_objects=None):
         logs_dict = {}
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
@@ -585,10 +587,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
             with torch.no_grad():
                 if use_drive_encoder:
-                    next_objects = actor.encoder.prepare_observations(next_observations)
                     next_actions = actor(next_observations, objects=next_objects)
                 else:
-                    next_objects = None
                     next_actions = actor(next_observations)
                 next_state_actions = (next_actions + clipped_noise).clamp(
                     action_low, action_high
@@ -621,7 +621,10 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                         qf2_next_target_projected,
                     )
 
-            qf1, qf2 = qnet(critic_observations, actions)
+            if use_drive_encoder:
+                qf1, qf2 = qnet(critic_observations, actions, objects=objects)
+            else:
+                qf1, qf2 = qnet(critic_observations, actions)
             qf1_loss = -torch.sum(
                 qf1_next_target_dist * F.log_softmax(qf1, dim=1), dim=1
             ).mean()
@@ -636,7 +639,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
         if args.use_grad_norm_clipping:
             critic_grad_norm = torch.nn.utils.clip_grad_norm_(
-                qnet.parameters(),
+                q_parameters,
                 max_norm=args.max_grad_norm if args.max_grad_norm > 0 else float("inf"),
             )
         else:
@@ -650,7 +653,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         logs_dict["qf_min"] = qf1_next_target_value.min().detach()
         return logs_dict
 
-    def update_pol(data):
+    def update_pol(data, objects=None):
         logs_dict = {}
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
@@ -662,8 +665,6 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             )
 
             if use_drive_encoder:
-                # Reuse raw object preparation, never embeddings from before the Q update.
-                objects = actor.encoder.prepare_observations(data["observations"])
                 actions = actor(data["observations"], objects=objects)
                 qf1, qf2 = qnet(critic_observations, actions, objects=objects)
             else:
@@ -681,7 +682,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         scaler.unscale_(actor_optimizer)
         if args.use_grad_norm_clipping:
             actor_grad_norm = torch.nn.utils.clip_grad_norm_(
-                actor.parameters(),
+                actor_parameters,
                 max_norm=args.max_grad_norm if args.max_grad_norm > 0 else float("inf"),
             )
         else:
@@ -693,20 +694,17 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         return logs_dict
 
     @torch.no_grad()
-    def soft_update(src, tgt, tau: float):
-        src_ps = [p.data for p in src.parameters()]
-        tgt_ps = [p.data for p in tgt.parameters()]
-
-        torch._foreach_mul_(tgt_ps, 1.0 - tau)
-        torch._foreach_add_(tgt_ps, src_ps, alpha=tau)
+    def soft_update():
+        torch._foreach_mul_(target_q_tensors, 1.0 - args.tau)
+        torch._foreach_add_(target_q_tensors, q_tensors, alpha=args.tau)
 
     if args.compile:
-        # Skip native projection frames while allowing target network forwards to compile.
-        for module in (qnet_target, qnet_target.qnet1, qnet_target.qnet2):
+        # Keep the legacy compatibility boundary; Drive projection is tensor-only.
+        if not use_drive_encoder:
             projection = torch.compiler.disable(
-                module.projection.__func__, recursive=False
+                qnet_target.projection.__func__, recursive=False
             )
-            module.projection = projection.__get__(module, type(module))
+            qnet_target.projection = projection.__get__(qnet_target, type(qnet_target))
         # Native FastTD3 graphs apply only to unchanged, full replay batches.
         if use_cuda_graphs:
             graph_update_main = torch.compile(update_main, mode="reduce-overhead", dynamic=False)
@@ -722,13 +720,20 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             normalize_critic_obs = torch.compile(critic_obs_normalizer.forward, mode=None, dynamic=True)
         if args.reward_normalization:
             update_stats = torch.compile(reward_normalizer.update_stats, mode=None, dynamic=True)
-        normalize_reward = torch.compile(reward_normalizer.forward, mode=None, dynamic=True)
+            normalize_reward = torch.compile(reward_normalizer.forward, mode=None, dynamic=True)
     else:
         normalize_obs = obs_normalizer.forward
         normalize_critic_obs = critic_obs_normalizer.forward
         if args.reward_normalization:
             update_stats = reward_normalizer.update_stats
-        normalize_reward = reward_normalizer.forward
+            normalize_reward = reward_normalizer.forward
+
+    if use_drive_encoder:
+        prepare_observations = actor.encoder.prepare_observations
+        if args.compile:
+            prepare_observations = torch.compile(
+                prepare_observations, mode="default", dynamic=True
+            )
 
     if envs.asymmetric_obs:
         obs, critic_obs = envs.reset_with_critic_obs()
@@ -761,6 +766,9 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     else:
         global_step = 0
         agent_steps = 0
+
+    q_tensors = [p.detach() for p in q_parameters]
+    target_q_tensors = [p.detach() for p in qnet_target.parameters()]
 
     next_eval_step = (
         (agent_steps // args.eval_interval_agent_steps + 1) * args.eval_interval_agent_steps
@@ -971,8 +979,14 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     data["next"]["rewards"] = normalize_reward(
                         raw_rewards, task_ids=task_indices
                     )
-                else:
+                elif args.reward_normalization:
                     data["next"]["rewards"] = normalize_reward(raw_rewards)
+
+                # Prepare ordinary tensors once; never cache learned or graph-owned features.
+                objects = next_objects = None
+                if use_drive_encoder:
+                    objects = prepare_observations(data["observations"])
+                    next_objects = prepare_observations(data["next"]["observations"])
 
                 graph_update = use_cuda_graphs and data.numel() == full_batch_size
                 if graph_update:
@@ -981,7 +995,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     data = data.to_dict()
 
                 # LeanRL-style updates return detached metrics instead of mutating a log input.
-                metrics = (graph_update_main if graph_update else update_main)(data)
+                metrics = (graph_update_main if graph_update else update_main)(data, objects, next_objects)
                 logs_dict.update({
                     key: value.clone() if graph_update else value
                     for key, value in metrics.items()
@@ -993,14 +1007,14 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 )
                 if update_actor:
                     qnet.requires_grad_(False)
-                    metrics = (graph_update_pol if graph_update else update_pol)(data)
+                    metrics = (graph_update_pol if graph_update else update_pol)(data, objects)
                     logs_dict.update({
                         key: value.clone() if graph_update else value
                         for key, value in metrics.items()
                     })
                     qnet.requires_grad_(True)
 
-                soft_update(qnet, qnet_target, args.tau)
+                soft_update()
 
             if next_checkpoint_step is not None and agent_steps >= next_checkpoint_step:
                 print(f"Saving model at agent step {agent_steps}")

@@ -121,54 +121,6 @@ class DistributionalQNetwork(nn.Module):
         x = self.fc_head(x)
         return x
 
-    def projection(
-        self,
-        obs: torch.Tensor,
-        actions: torch.Tensor,
-        rewards: torch.Tensor,
-        bootstrap: torch.Tensor,
-        discount: float,
-        q_support: torch.Tensor,
-        device: torch.device,
-        objects=None,
-    ) -> torch.Tensor:
-        delta_z = (self.v_max - self.v_min) / (self.num_atoms - 1)
-        batch_size = rewards.shape[0]
-
-        target_z = (
-            rewards.unsqueeze(1)
-            + bootstrap.unsqueeze(1) * discount.unsqueeze(1) * q_support
-        )
-        target_z = target_z.clamp(self.v_min, self.v_max)
-        b = (target_z - self.v_min) / delta_z
-        l = torch.floor(b).long()
-        u = torch.ceil(b).long()
-
-        is_int = l == u
-        l_mask = is_int & (l > 0)
-        u_mask = is_int & (l == 0)
-
-        l = torch.where(l_mask, l - 1, l)
-        u = torch.where(u_mask, u + 1, u)
-
-        next_dist = F.softmax(self.forward(obs, actions, objects=objects), dim=1)
-        proj_dist = torch.zeros_like(next_dist)
-        offset = (
-            torch.linspace(
-                0, (batch_size - 1) * self.num_atoms, batch_size, device=device
-            )
-            .unsqueeze(1)
-            .expand(batch_size, self.num_atoms)
-            .long()
-        )
-        proj_dist.view(-1).index_add_(
-            0, (l + offset).view(-1), (next_dist * (u.float() - b)).view(-1)
-        )
-        proj_dist.view(-1).index_add_(
-            0, (u + offset).view(-1), (next_dist * (b - l.float())).view(-1)
-        )
-        return proj_dist
-
 
 class Critic(nn.Module):
     def __init__(
@@ -234,30 +186,44 @@ class Critic(nn.Module):
         discount: float,
         objects=None,
     ) -> torch.Tensor:
-        """Projection operation that includes q_support directly"""
+        # Both Q distributions use the same Bellman support and interpolation indices.
+        delta_z = (self.qnet1.v_max - self.qnet1.v_min) / (self.qnet1.num_atoms - 1)
+        target_z = (
+            rewards.unsqueeze(1)
+            + bootstrap.unsqueeze(1) * discount.unsqueeze(1) * self.q_support
+        ).clamp(self.qnet1.v_min, self.qnet1.v_max)
+        b = (target_z - self.qnet1.v_min) / delta_z
+        l = torch.floor(b).long()
+        u = torch.ceil(b).long()
+        is_int = l == u
+        l_mask = is_int & (l > 0)
+        u_mask = is_int & (l == 0)
+        l = torch.where(l_mask, l - 1, l)
+        u = torch.where(u_mask, u + 1, u)
+
+        offset = torch.arange(
+            rewards.shape[0], device=self.q_support.device, dtype=torch.long
+        ).unsqueeze(1) * self.qnet1.num_atoms
+        lower_indices = (l + offset).reshape(-1)
+        upper_indices = (u + offset).reshape(-1)
+        lower_weights = u.float() - b
+        upper_weights = b - l.float()
+
         if objects is None and self.use_drive_encoder:
             objects = self.qnet1.encoder.prepare_observations(obs)
-        q1_proj = self.qnet1.projection(
-            obs,
-            actions,
-            rewards,
-            bootstrap,
-            discount,
-            self.q_support,
-            self.q_support.device,
-            objects=objects,
-        )
-        q2_proj = self.qnet2.projection(
-            obs,
-            actions,
-            rewards,
-            bootstrap,
-            discount,
-            self.q_support,
-            self.q_support.device,
-            objects=objects,
-        )
-        return q1_proj, q2_proj
+        projected = []
+        for qnet in (self.qnet1, self.qnet2):
+            logits = qnet(obs, actions, objects=objects)
+            next_dist = F.softmax(logits, dim=1)
+            proj_dist = torch.zeros_like(next_dist)
+            proj_dist.view(-1).index_add_(
+                0, lower_indices, (next_dist * lower_weights).reshape(-1)
+            )
+            proj_dist.view(-1).index_add_(
+                0, upper_indices, (next_dist * upper_weights).reshape(-1)
+            )
+            projected.append(proj_dist)
+        return projected[0], projected[1]
 
     def get_value(self, probs: torch.Tensor) -> torch.Tensor:
         """Calculate value from logits using support"""
