@@ -40,6 +40,7 @@ from pufferlib.fast_td3_utils import (
     RewardNormalizer,
     PerTaskRewardNormalizer,
     SimpleReplayBuffer,
+    PrioritizedReplay,
     save_params,
     mark_step,
 )
@@ -217,6 +218,17 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     full_args["env"]["capture_final_observations"] = True
 
     train_config = full_args["train"]
+    use_per = train_config.get("prioritized_replay", False)
+    if not isinstance(use_per, bool):
+        raise pufferlib.APIUsageError("prioritized_replay must be True or False")
+    if use_per:
+        if (train_config["agent"] != "fasttd3" or train_config["num_steps"] != 1
+                or train_config["batch_size"] <= 0 or train_config["buffer_size"] <= 0):
+            raise pufferlib.APIUsageError("PER requires FastTD3, one-step replay, and positive batch/capacity")
+        if not (0 <= train_config["per_alpha"] <= 1
+                and 0 <= train_config["per_beta0"] <= 1
+                and torch.finfo(torch.float32).tiny <= train_config["per_eps"] <= torch.finfo(torch.float32).max):
+            raise pufferlib.APIUsageError("PER requires alpha/beta0 in [0, 1] and positive normal FP32 epsilon")
     requested_device = str(train_config["device"])
     cuda = requested_device.startswith("cuda")
     device_rank = int(requested_device.split(":", 1)[1]) if ":" in requested_device else 0
@@ -464,6 +476,14 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     # Each PufferLib worker owns continuous trajectories for its agent IDs.
     num_workers = getattr(vecenv, "num_workers", 1)
     agents_per_worker = vecenv.num_agents // num_workers
+    per = None
+    if use_per:
+        if envs.asymmetric_obs or device.type == "mps":
+            raise pufferlib.APIUsageError("PER requires symmetric observations on CUDA or CPU")
+        per = PrioritizedReplay(
+            num_workers, agents_per_worker, args.buffer_size, n_obs, n_act,
+            device, args.per_alpha, args.per_eps,
+        )
     replay_buffers = [
         SimpleReplayBuffer(
             n_env=agents_per_worker,
@@ -477,12 +497,16 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             gamma=args.gamma,
             device=device,
             valid_device="cpu",
+            shared_storage=(
+                {key: storage[worker] for key, storage in per.storage.items()}
+                if use_per else None
+            ),
         )
-        for _ in range(num_workers)
+        for worker in range(num_workers)
     ]
 
     samples_per_agent = max(1, args.batch_size // vecenv.num_agents)
-    full_batch_size = vecenv.num_agents * samples_per_agent
+    full_batch_size = args.batch_size if use_per else vecenv.num_agents * samples_per_agent
     replay_batch = None
     if args.num_steps == 1 and not envs.asymmetric_obs:
         capacity = full_batch_size
@@ -598,13 +622,24 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     )
 
             qf1, qf2 = qnet(critic_observations, actions)
-            qf1_loss = -torch.sum(
-                qf1_next_target_dist * F.log_softmax(qf1, dim=1), dim=1
-            ).mean()
-            qf2_loss = -torch.sum(
-                qf2_next_target_dist * F.log_softmax(qf2, dim=1), dim=1
-            ).mean()
-            qf_loss = qf1_loss + qf2_loss
+            qf1_logprobs = F.log_softmax(qf1, dim=1)
+            qf2_logprobs = F.log_softmax(qf2, dim=1)
+            qf1_losses = -torch.sum(qf1_next_target_dist * qf1_logprobs, dim=1)
+            qf2_losses = -torch.sum(qf2_next_target_dist * qf2_logprobs, dim=1)
+            if use_per:
+                qf_loss = ((qf1_losses + qf2_losses) * data["weights"]).mean()
+                with torch.no_grad():
+                    qf1_value = qnet.get_value(F.softmax(qf1.float(), dim=1))
+                    qf2_value = qnet.get_value(F.softmax(qf2.float(), dim=1))
+                    if args.use_cdq:
+                        target1 = target2 = torch.minimum(
+                            qf1_next_target_value, qf2_next_target_value
+                        )
+                    else:
+                        target1, target2 = qf1_next_target_value, qf2_next_target_value
+                    td_errors = ((qf1_value - target1).abs() + (qf2_value - target2).abs()) / 2
+            else:
+                qf_loss = qf1_losses.mean() + qf2_losses.mean()
 
         q_optimizer.zero_grad(set_to_none=True)
         scaler.scale(qf_loss).backward()
@@ -624,6 +659,9 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         logs_dict["qf_loss"] = qf_loss.detach()
         logs_dict["qf_max"] = qf1_next_target_value.max().detach()
         logs_dict["qf_min"] = qf1_next_target_value.min().detach()
+        if use_per:
+            logs_dict["td_errors"] = td_errors.detach()
+            logs_dict["per_td_error"] = td_errors.mean()
         return logs_dict
 
     def update_pol(data):
@@ -644,7 +682,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 qf_value = torch.minimum(qf1_value, qf2_value)
             else:
                 qf_value = (qf1_value + qf2_value) / 2.0
-            actor_loss = -qf_value.mean()
+            actor_loss = -(qf_value * data["weights"]).mean() if use_per else -qf_value.mean()
 
         actor_optimizer.zero_grad(set_to_none=True)
         scaler.scale(actor_loss).backward()
@@ -885,9 +923,11 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             worker_ids, transition.split(agents_per_worker),
             infos["valid_cpu"].reshape(-1, agents_per_worker),
         ):
-            replay_buffers[worker_id].extend(
-                worker_transition, valid=torch.from_numpy(worker_valid)
-            )
+            rb = replay_buffers[worker_id]
+            valid_tensor = torch.from_numpy(worker_valid)
+            rb.extend(worker_transition, valid=valid_tensor)
+            if use_per:
+                per.record(int(worker_id), (rb.ptr - 1) % args.buffer_size, valid_tensor)
 
         obs = next_obs
         if envs.asymmetric_obs:
@@ -900,7 +940,14 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             for i in range(args.num_updates):
                 if not ready_buffers:
                     break
-                if replay_batch is not None:
+                if use_per:
+                    if per.valid_count == 0:
+                        break
+                    beta = args.per_beta0 + (1 - args.per_beta0) * min(
+                        1.0, agent_steps / total_agent_timesteps
+                    )
+                    data, replay_indices = per.sample(replay_batch, beta)
+                elif replay_batch is not None:
                     offset = 0
                     for rb in ready_buffers:
                         end = offset + rb.n_env * samples_per_agent
@@ -948,6 +995,9 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
                 # LeanRL-style updates return detached metrics instead of mutating a log input.
                 metrics = (graph_update_main if graph_update else update_main)(data)
+                if use_per:
+                    # Consume graph-owned errors before a later graph can overwrite them.
+                    per.update(replay_indices, metrics.pop("td_errors"))
                 logs_dict.update({
                     key: value.clone() if graph_update else value
                     for key, value in metrics.items()
@@ -994,6 +1044,17 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                         "buffer_rewards": raw_rewards.mean(),
                         **_mean_environment_stats(environment_stats),
                     }
+
+                    if use_per:
+                        weights = data["weights"]
+                        logs.update({
+                            "replay/beta": beta,
+                            "replay/valid_count": per.valid_count,
+                            "replay/td_error": logs_dict["per_td_error"],
+                            "replay/weight_ess_fraction": (
+                                weights.sum().square() / (weights.square().sum() * weights.numel())
+                            ),
+                        })
 
                     if eval_due:
                         print(f"Evaluating at agent step {agent_steps}")

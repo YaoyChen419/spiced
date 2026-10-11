@@ -1,0 +1,52 @@
+# FastTD3 prioritized replay
+
+Based on proportional [Prioritized Experience Replay](https://arxiv.org/abs/1511.05952).
+SPiCED PPO prioritizes rollout segments by advantage; this implementation instead
+prioritizes individual FastTD3 transitions using the existing distributional critics.
+
+## Controls
+
+PER is disabled by default. The original sampler remains active when disabled.
+
+    puffer train puffer_drive --train.prioritized-replay True
+
+Defaults: per_alpha=0.4, per_beta0=0.4, per_eps=1e-6.
+Beta increases to 1 according to agent steps divided by the configured training budget.
+For the global uniform-sampling control, enable PER and pass --train.per-alpha 0.
+
+## Semantics
+
+- Supported: one-step, symmetric FastTD3 replay on CUDA or CPU.
+- Worker buffers write views of one allocation; observations are not duplicated.
+- Sample the configured batch size with replacement from all valid written slots.
+  This removes the old per-agent quota and post-sampling batch shrinkage.
+- Priority is the average absolute residual of both Q expectations against the
+  existing projected targets, after the configured clipped-double-Q selection.
+  Compute it before the optimizer update, without additional network forwards.
+- Sampling mass is (residual + epsilon) ** alpha; invalid/unwritten slots have zero mass.
+- Both critic and actor sample losses use (valid_count * probability) ** (-beta).
+  Weights are not normalized by the sampled batch maximum or mean.
+- New valid entries receive the historical maximum priority (initially 1).
+  Overwriting a slot replaces its priority and validity count.
+- Duplicate samples update a slot with their maximum priority, replacing its old score.
+  Nonfinite priorities retain a finite maximum; this does not repair nonfinite training losses.
+- Observation normalization, terminal handling, optimizer schedules and update
+  frequencies remain as on ft. Replay normalization statistics therefore also
+  reflect the prioritized sampling distribution.
+- Checkpoints retain the existing format and do not save replay contents or priorities.
+  Loading a checkpoint starts a fresh replay pool, as the baseline already does.
+
+## Cost and review limits
+
+Sampling uses a reusable FP64 cumulative distribution and GPU inverse-CDF lookup.
+FP64 accumulation avoids losing small positive sampling masses in a large pool;
+right-sided lookup skips zero-mass slots. No full-pool neural-network pass is added.
+Priority updates use max scatter reduction to handle duplicate indices.
+
+Metadata costs about 24 MiB at 8192 agents and depth 256
+(FP32 masses plus FP64 cumulative distribution), excluding small batch temporaries.
+Each draw batch scans the scalar mass array; throughput has not been measured.
+The global-uniform control is not identical to the old ft sampler because its
+agent quotas and actual batch sizes differ.
+
+Only static source review was performed; no tests or training were run.
