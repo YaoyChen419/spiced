@@ -1,0 +1,99 @@
+# Recurrent FastTD3 on SPiCED
+
+Branch ftLSTM starts from ft commit 95562ad2. No PER or n-step change is included.
+Remote references were read through GitHub; no reference repositories were cloned.
+
+## References and reuse
+
+- [SPiCED LSTMWrapper](https://github.com/Emerge-Lab/spiced_self_play/blob/main/pufferlib/models.py):
+  observation-only memory, shared LSTM/LSTMCell parameters, cell inference and fused sequence training.
+- [POMDP baselines](https://github.com/twni2016/pomdp-baselines): sequence alignment,
+  masked episode tails and separate actor/critic history (not its entire architecture).
+  [ICML 2022 paper](https://proceedings.mlr.press/v162/ni22a.html).
+- [R2D2](https://willdabney.com/publication/r2d2/): bounded burn-in for recurrent replay.
+  This uses zero-state burn-in, not stored hidden states or R2D2's PER/n-step algorithm.
+
+Existing FastTD3 actor MLP/action head, distributional Q heads, projection,
+optimizers, schedules, exploration scales and environment transition pairing are reused.
+Critics encode observations into memory before their existing MLP Q heads receive
+candidate actions. They do not insert candidate policy actions into historical memory.
+Actor and each Q have independent LSTM parameters; online and target Q also reconstruct
+independent histories. Targets use the current actor, as on ft, not a newly added target actor.
+
+## Configuration
+
+Drive defaults to rnn_name=Recurrent. The existing parser derives train.use_rnn from
+this setting; no PPO wrapper is instantiated in the FastTD3 training route.
+Disable recurrence with --rnn-name None to retain the feed-forward ft path.
+
+    puffer train puffer_drive --wandb --wandb-project spiced_self_play --train.buffer-size 100
+
+Defaults: rnn_burn_in=8, rnn_sequence_length=8. Memory size is actor_hidden_dim / 2
+(256 by default), including each critic memory. These lengths are initial engineering
+choices, not paper-validated optimal values for SPiCED.
+
+    --train.rnn-burn-in 8 --train.rnn-sequence-length 8
+
+batch_size is a nominal count of learning transitions, excluding burn-in. A batch of
+32768 therefore proposes 4096 sequences of length 8, divided across all ready workers.
+Each worker samples agent/time starts uniformly, with replacement. Invalid starts are
+filtered without retrying; this replaces the feed-forward per-agent fixed quota.
+Episode tails and the replay write frontier reduce the valid learning count.
+Insufficient burn-in history is left-padded; it does not discard early episode steps.
+Uniform sequence starts do not imply exactly uniform transition inclusion near boundaries. Logs replay/sequences and replay/learning_transitions expose this.
+Capacity must cover burn-in plus learning length, and batch_size must divide by length.
+
+## Boundaries, gradients and normalization
+
+- Collection state is indexed by persistent global agent IDs, not asynchronous row order.
+- True terminal transitions remain trainable. No learning sequence crosses a terminal,
+  truncation, invalid gap or the newest written slot; trailing entries are masked.
+- Burn-in consumes only the uninterrupted preceding suffix, with no gradients. Left
+  padding leaves memory zero even after LSTM biases have been learned.
+- One learning state chain includes the final next observation. Target state t+1 uses
+  the same preceding history as state t, including the transition's final observation.
+- Time limits use the existing pre-reset final observation and bootstrap rule. Memory
+  is cleared before acting in the new episode, not before computing its old target.
+- Critic loss backpropagates through each online Q memory. Actor loss backpropagates
+  through actor memory and the Q action input; Q parameters/history are fixed during it.
+- Padding and burn-in do not update replay normalization statistics. Valid learning
+  current/next observations still update statistics; one resulting snapshot normalizes
+  the whole sampled history. This replaces ft's two sequential normalization snapshots
+  so repeated observations within a recurrent history have consistent scaling.
+- Loaded evaluation actors and their observation normalizers are returned to training
+  mode before recurrent training, so cuDNN backward is available.
+- Checkpoints save recurrent weights/configuration. Replay and collector hidden states
+  are reset on resume, as environment collection starts fresh. Feed-forward checkpoints
+  cannot warm-start recurrent training; ordinary feed-forward evaluation still loads.
+- Standard evaluation, periodic human/self-play evaluation and WOSAC maintain/reset
+  per-agent state and use deterministic continuous actions.
+
+## Throughput and limits
+
+The replay allocation stays unchanged, with one additional CPU boundary flag per slot.
+Sequence gather outputs are preallocated. The two Q encoders share one contiguous
+observation input; feature/action concatenation precedes flattening to avoid separate
+feature copies. Replay reward means are reduced only when logging.
+Online cell inference shares actor weights,
+avoiding a duplicate detached actor; cell placeholders allocate no discarded device weights,
+and target Q is cloned without discarded LSTM initialization.
+Burn-in embeddings are batched, learning uses fused cuDNN LSTM kernels, and target Q
+histories are computed once before projecting already-computed logits. Actor burn-in
+is computed once per sampled batch and shared between target calculation and the
+actor update: actor parameters have not changed between those calls. Online Q history
+is rebuilt after the Q update before evaluating actor actions, since Q parameters changed.
+
+Recurrent updates use compile default around explicit native LSTM calls instead of
+capturing an unsupported whole LSTM update CUDA graph. Cell inference can still use
+reduce-overhead; the feed-forward compile paths are retained. The default sequence
+staging observations cost about 457 MiB (batch 32768, burn-in 8, learning length 8,
+1125 FP32 observation features), separate from replay and autograd workspaces.
+
+Zero-state burn-in is a bounded approximation when older episode history exists.
+Collector states can also lag changing parameters between updates, as in recurrent
+online collection; this implementation does not replay entire live histories after each
+optimizer step. Dense sequence kernels still process masked padding; masking removes its loss and
+statistics contribution, not every forward operation. This avoids variable-length
+packing and per-episode kernel launches. Neither LSTM throughput nor learning gains
+are established here.
+Only static source review was performed. No tests, imports or training were run.

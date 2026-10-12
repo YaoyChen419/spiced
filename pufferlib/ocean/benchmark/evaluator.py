@@ -12,6 +12,7 @@ from tqdm import tqdm
 import configparser
 import os
 import pufferlib
+from pufferlib.fast_td3_recurrent import recurrent_action
 
 # WOSAC eval
 from pufferlib.ocean.benchmark import metrics
@@ -267,7 +268,7 @@ class WOSACEvaluator:
                                         ob_tensor,
                                         update=False,
                                     )
-                                action = policy(normalized_obs)
+                                action = recurrent_action(policy, normalized_obs, state, state.get("resets"))
                             else:
                                 logits, value = policy.forward_eval(ob_tensor, state)
                                 action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
@@ -277,6 +278,8 @@ class WOSACEvaluator:
                             action_np = np.clip(action_np, puffer_env.action_space.low, puffer_env.action_space.high)
 
                 obs, rewards, terminals, truncations, infos = puffer_env.step(action_np)
+                if "memory" in state:
+                    state["resets"] = np.asarray(terminals).reshape(-1) | np.asarray(truncations).reshape(-1)
 
         return trajectories
 
@@ -1022,7 +1025,7 @@ class Evaluator:
                         normalized_obs = obs_normalizer(ob_tensor)
                     else:
                         normalized_obs = obs_normalizer(ob_tensor, update=False)
-                    action = policy(normalized_obs)
+                    action = recurrent_action(policy, normalized_obs, state, state.get("resets"))
                 else:
                     logits, value = policy.forward_eval(ob_tensor, state)
                     action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
@@ -1034,6 +1037,8 @@ class Evaluator:
 
             # Step environment
             obs, rewards, terminals, truncated, info_list = env.step(action_np, per_env_logs=per_env_logs)
+            if "memory" in state:
+                state["resets"] = np.asarray(terminals).reshape(-1) | np.asarray(truncated).reshape(-1)
 
             if truncated.all():
                 break

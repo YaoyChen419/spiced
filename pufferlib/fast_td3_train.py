@@ -10,6 +10,7 @@ else:
 os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
 os.environ["JAX_DEFAULT_MATMUL_PRECISION"] = "highest"
 
+import copy
 import random
 import time
 import math
@@ -42,6 +43,11 @@ from pufferlib.fast_td3_utils import (
     SimpleReplayBuffer,
     save_params,
     mark_step,
+)
+
+from pufferlib.fast_td3_recurrent import (
+    RecurrentActor, RecurrentCritic, SequenceReplayBuffer,
+    allocate_sequence_batch, sample_sequence_batch, recurrent_targets,
 )
 
 torch.set_float32_matmul_precision("high")
@@ -108,6 +114,7 @@ class PufferDriveEnv:
         self.pending.clear()
         self.agent_dead.fill(False)
         self.has_dones = False
+        self.memory_resets = np.ones(self.num_envs, dtype=bool)
         self.observations = torch.as_tensor(observations.copy(), device=self.device, dtype=torch.float)
         return self.observations
 
@@ -167,6 +174,8 @@ class PufferDriveEnv:
                 "Drive truncated without providing FastTD3 final observations"
             )
         self.has_dones = bool(transition_terminals.any() or truncations.any())
+        memory_resets = transition_terminals | truncations
+        self.memory_resets = memory_resets | ~transition_ready
 
         # Keep validity on the host, where the environment already produces done flags.
         self.agent_dead[agent_ids] |= terminals & ~truncations
@@ -198,6 +207,7 @@ class PufferDriveEnv:
             "transition": previous,
             "received_count": received_count,
             "valid_cpu": valid_cpu,
+            "sequence_ends_cpu": memory_resets,
             "environment_infos": infos,
         }
         return observations, rewards, dones, info
@@ -217,6 +227,18 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     full_args["env"]["capture_final_observations"] = True
 
     train_config = full_args["train"]
+    use_rnn = train_config.get("use_rnn", False)
+    if use_rnn and (
+        train_config["agent"] != "fasttd3" or train_config["num_steps"] != 1
+        or train_config["rnn_burn_in"] < 1 or train_config["rnn_sequence_length"] < 1
+        or train_config["buffer_size"] < train_config["rnn_burn_in"] + train_config["rnn_sequence_length"]
+        or train_config["batch_size"] <= 0
+        or train_config["batch_size"] % train_config["rnn_sequence_length"]
+    ):
+        raise pufferlib.APIUsageError(
+            "Recurrent FastTD3 requires one-step replay, positive burn-in/sequence lengths, "
+            "capacity >= burn-in + sequence length, and batch_size divisible by sequence length"
+        )
     requested_device = str(train_config["device"])
     cuda = requested_device.startswith("cuda")
     device_rank = int(requested_device.split(":", 1)[1]) if ":" in requested_device else 0
@@ -353,8 +375,10 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         else:
             from pufferlib.fast_td3 import Actor, Critic
 
-            actor_cls = Actor
-            critic_cls = Critic
+            actor_cls = RecurrentActor if use_rnn else Actor
+            critic_cls = RecurrentCritic if use_rnn else Critic
+            if use_rnn:
+                critic_kwargs["memory_size"] = args.actor_hidden_dim // 2
 
         actor_kwargs.update(
             {
@@ -421,7 +445,13 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         raise pufferlib.APIUsageError("FastTD3 training requires a native FastTD3 actor")
     actor = policy.to(device) if policy is not None else actor_cls(**actor_kwargs)
 
-    if env_type in ["mtbench"]:
+    if use_rnn:
+        # Loaded evaluation policies must enable cuDNN recurrent backward again.
+        actor.train()
+        obs_normalizer.train()
+        actor_detach = actor
+        policy = actor.explore
+    elif env_type in ["mtbench"]:
         # Python 3.8 doesn't support 'from_module' in tensordict
         policy = actor.explore
     else:
@@ -433,8 +463,12 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         policy = actor_detach.explore
 
     qnet = critic_cls(**critic_kwargs)
-    qnet_target = critic_cls(**critic_kwargs)
-    qnet_target.load_state_dict(qnet.state_dict())
+    if use_rnn:
+        # Clone tied recurrent parameters without initializing a second set to discard.
+        qnet_target = copy.deepcopy(qnet).eval()
+    else:
+        qnet_target = critic_cls(**critic_kwargs)
+        qnet_target.load_state_dict(qnet.state_dict())
 
     q_optimizer = optim.AdamW(
         list(qnet.parameters()),
@@ -464,8 +498,9 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     # Each PufferLib worker owns continuous trajectories for its agent IDs.
     num_workers = getattr(vecenv, "num_workers", 1)
     agents_per_worker = vecenv.num_agents // num_workers
+    replay_cls = SequenceReplayBuffer if use_rnn else SimpleReplayBuffer
     replay_buffers = [
-        SimpleReplayBuffer(
+        replay_cls(
             n_env=agents_per_worker,
             buffer_size=args.buffer_size,
             n_obs=n_obs,
@@ -484,7 +519,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     samples_per_agent = max(1, args.batch_size // vecenv.num_agents)
     full_batch_size = vecenv.num_agents * samples_per_agent
     replay_batch = None
-    if args.num_steps == 1 and not envs.asymmetric_obs:
+    if args.num_steps == 1 and not envs.asymmetric_obs and not use_rnn:
         capacity = full_batch_size
         replay_batch = TensorDict({
             "observations": torch.empty(capacity, n_obs, device=device),
@@ -498,8 +533,14 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             },
         }, batch_size=[capacity], device=device)
 
+    sequence_batch = (allocate_sequence_batch(
+        args.batch_size // args.rnn_sequence_length, args.rnn_burn_in,
+        args.rnn_sequence_length, n_obs, n_act, device,
+    ) if use_rnn else None)
+    # cuDNN sequence LSTM has a native backward; keep it outside update CUDA graphs.
     use_cuda_graphs = (
         args.compile and args.compile_mode == "reduce-overhead" and device.type == "cuda"
+        and not use_rnn
     )
 
     policy_noise = args.policy_noise
@@ -545,67 +586,86 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
         ):
-            observations = data["observations"]
-            next_observations = data["next"]["observations"]
-            if envs.asymmetric_obs:
-                critic_observations = data["critic_observations"]
-                next_critic_observations = data["next"]["critic_observations"]
-            else:
-                critic_observations = observations
-                next_critic_observations = next_observations
-            actions = data["actions"]
-            rewards = data["next"]["rewards"]
-            dones = data["next"]["dones"].bool()
-            truncations = data["next"]["truncations"].bool()
-            if args.disable_bootstrap:
-                bootstrap = (~dones).float()
-            else:
-                bootstrap = (truncations | ~dones).float()
-
-            clipped_noise = torch.randn_like(actions)
-            clipped_noise = clipped_noise.mul(policy_noise).clamp(
-                -noise_clip, noise_clip
-            )
-
-            with torch.no_grad():
-                next_state_actions = (actor(next_observations) + clipped_noise).clamp(
-                    action_low, action_high
-                )
-                discount = args.gamma ** data["next"]["effective_n_steps"]
-                qf1_next_target_projected, qf2_next_target_projected = (
-                    qnet_target.projection(
-                        next_critic_observations,
-                        next_state_actions,
-                        rewards,
-                        bootstrap,
-                        discount,
+            if use_rnn:
+                with torch.no_grad():
+                    projected = recurrent_targets(
+                        actor, qnet_target, data, args.gamma, policy_noise,
+                        noise_clip, args.disable_bootstrap,
                     )
-                )
-                qf1_next_target_value = qnet_target.get_value(qf1_next_target_projected)
-                qf2_next_target_value = qnet_target.get_value(qf2_next_target_projected)
-                if args.use_cdq:
-                    qf_next_target_dist = torch.where(
-                        qf1_next_target_value.unsqueeze(1)
-                        < qf2_next_target_value.unsqueeze(1),
-                        qf1_next_target_projected,
-                        qf2_next_target_projected,
-                    )
-                    qf1_next_target_dist = qf2_next_target_dist = qf_next_target_dist
+                    qf1_next_target_value = qnet_target.get_value(projected[0])
+                    qf2_next_target_value = qnet_target.get_value(projected[1])
+                    if args.use_cdq:
+                        selected = torch.where(
+                            (qf1_next_target_value < qf2_next_target_value)[:, None],
+                            projected[0], projected[1],
+                        )
+                        projected = (selected, selected)
+                qf1, qf2 = qnet.values(qnet.sequence(data), data["actions"])
+                mask = data["mask"].flatten()
+                count = mask.sum().clamp_min(1)
+                qf_loss = sum((-(target * F.log_softmax(q, dim=1)).sum(1) * mask).sum() / count
+                              for q, target in zip((qf1, qf2), projected))
+            else:
+                observations = data["observations"]
+                next_observations = data["next"]["observations"]
+                if envs.asymmetric_obs:
+                    critic_observations = data["critic_observations"]
+                    next_critic_observations = data["next"]["critic_observations"]
                 else:
-                    qf1_next_target_dist, qf2_next_target_dist = (
-                        qf1_next_target_projected,
-                        qf2_next_target_projected,
+                    critic_observations = observations
+                    next_critic_observations = next_observations
+                actions = data["actions"]
+                rewards = data["next"]["rewards"]
+                dones = data["next"]["dones"].bool()
+                truncations = data["next"]["truncations"].bool()
+                if args.disable_bootstrap:
+                    bootstrap = (~dones).float()
+                else:
+                    bootstrap = (truncations | ~dones).float()
+
+                clipped_noise = torch.randn_like(actions)
+                clipped_noise = clipped_noise.mul(policy_noise).clamp(
+                    -noise_clip, noise_clip
+                )
+
+                with torch.no_grad():
+                    next_state_actions = (actor(next_observations) + clipped_noise).clamp(
+                        action_low, action_high
                     )
+                    discount = args.gamma ** data["next"]["effective_n_steps"]
+                    qf1_next_target_projected, qf2_next_target_projected = (
+                        qnet_target.projection(
+                            next_critic_observations,
+                            next_state_actions,
+                            rewards,
+                            bootstrap,
+                            discount,
+                        )
+                    )
+                    qf1_next_target_value = qnet_target.get_value(qf1_next_target_projected)
+                    qf2_next_target_value = qnet_target.get_value(qf2_next_target_projected)
+                    if args.use_cdq:
+                        qf_next_target_dist = torch.where(
+                            qf1_next_target_value.unsqueeze(1)
+                            < qf2_next_target_value.unsqueeze(1),
+                            qf1_next_target_projected,
+                            qf2_next_target_projected,
+                        )
+                        qf1_next_target_dist = qf2_next_target_dist = qf_next_target_dist
+                    else:
+                        qf1_next_target_dist, qf2_next_target_dist = (
+                            qf1_next_target_projected,
+                            qf2_next_target_projected,
+                        )
 
-            qf1, qf2 = qnet(critic_observations, actions)
-            qf1_loss = -torch.sum(
-                qf1_next_target_dist * F.log_softmax(qf1, dim=1), dim=1
-            ).mean()
-            qf2_loss = -torch.sum(
-                qf2_next_target_dist * F.log_softmax(qf2, dim=1), dim=1
-            ).mean()
-            qf_loss = qf1_loss + qf2_loss
-
+                qf1, qf2 = qnet(critic_observations, actions)
+                qf1_loss = -torch.sum(
+                    qf1_next_target_dist * F.log_softmax(qf1, dim=1), dim=1
+                ).mean()
+                qf2_loss = -torch.sum(
+                    qf2_next_target_dist * F.log_softmax(qf2, dim=1), dim=1
+                ).mean()
+                qf_loss = qf1_loss + qf2_loss
         q_optimizer.zero_grad(set_to_none=True)
         scaler.scale(qf_loss).backward()
         scaler.unscale_(q_optimizer)
@@ -622,8 +682,12 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
         logs_dict["critic_grad_norm"] = critic_grad_norm.detach()
         logs_dict["qf_loss"] = qf_loss.detach()
-        logs_dict["qf_max"] = qf1_next_target_value.max().detach()
-        logs_dict["qf_min"] = qf1_next_target_value.min().detach()
+        if use_rnn:
+            logs_dict["qf_max"] = qf1_next_target_value.masked_fill(~mask, -float("inf")).max().detach()
+            logs_dict["qf_min"] = qf1_next_target_value.masked_fill(~mask, float("inf")).min().detach()
+        else:
+            logs_dict["qf_max"] = qf1_next_target_value.max().detach()
+            logs_dict["qf_min"] = qf1_next_target_value.min().detach()
         return logs_dict
 
     def update_pol(data):
@@ -631,21 +695,32 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
         ):
-            critic_observations = (
-                data["critic_observations"]
-                if envs.asymmetric_obs
-                else data["observations"]
-            )
-
-            qf1, qf2 = qnet(critic_observations, actor(data["observations"]))
-            qf1_value = qnet.get_value(F.softmax(qf1, dim=1))
-            qf2_value = qnet.get_value(F.softmax(qf2, dim=1))
-            if args.use_cdq:
-                qf_value = torch.minimum(qf1_value, qf2_value)
+            if use_rnn:
+                actions = actor.sequence(data)
+                with torch.no_grad():
+                    features = qnet.sequence(data)
+                qf1, qf2 = qnet.values(features, actions)
+                qf1_value = qnet.get_value(F.softmax(qf1, dim=1))
+                qf2_value = qnet.get_value(F.softmax(qf2, dim=1))
+                qf_value = (torch.minimum(qf1_value, qf2_value) if args.use_cdq
+                            else (qf1_value + qf2_value) / 2)
+                mask = data["mask"].flatten()
+                actor_loss = -(qf_value * mask).sum() / mask.sum().clamp_min(1)
             else:
-                qf_value = (qf1_value + qf2_value) / 2.0
-            actor_loss = -qf_value.mean()
+                critic_observations = (
+                    data["critic_observations"]
+                    if envs.asymmetric_obs
+                    else data["observations"]
+                )
 
+                qf1, qf2 = qnet(critic_observations, actor(data["observations"]))
+                qf1_value = qnet.get_value(F.softmax(qf1, dim=1))
+                qf2_value = qnet.get_value(F.softmax(qf2, dim=1))
+                if args.use_cdq:
+                    qf_value = torch.minimum(qf1_value, qf2_value)
+                else:
+                    qf_value = (qf1_value + qf2_value) / 2.0
+                actor_loss = -qf_value.mean()
         actor_optimizer.zero_grad(set_to_none=True)
         scaler.scale(actor_loss).backward()
         scaler.unscale_(actor_optimizer)
@@ -670,22 +745,28 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         torch._foreach_mul_(tgt_ps, 1.0 - tau)
         torch._foreach_add_(tgt_ps, src_ps, alpha=tau)
 
+    burn_actor = actor.memory.burn if use_rnn else None
     if args.compile:
+        if use_rnn:
+            burn_actor = torch.compile(burn_actor, mode="default", dynamic=True)
         # Skip native projection frames while allowing target MLP forwards to compile.
         for module in (qnet_target, qnet_target.qnet1, qnet_target.qnet2):
             projection = torch.compiler.disable(
                 module.projection.__func__, recursive=False
             )
             module.projection = projection.__get__(module, type(module))
+        for module in (qnet_target.qnet1, qnet_target.qnet2):
+            project_logits = torch.compiler.disable(module.project_logits.__func__, recursive=False)
+            module.project_logits = project_logits.__get__(module, type(module))
         # Native FastTD3 graphs apply only to unchanged, full replay batches.
         if use_cuda_graphs:
             graph_update_main = torch.compile(update_main, mode="reduce-overhead", dynamic=False)
             graph_update_pol = torch.compile(update_pol, mode="reduce-overhead", dynamic=False)
-        compile_mode = "default" if use_cuda_graphs else args.compile_mode
+        compile_mode = "default" if use_cuda_graphs or use_rnn else args.compile_mode
         update_main = torch.compile(update_main, mode=compile_mode, dynamic=True)
         update_pol = torch.compile(update_pol, mode=compile_mode, dynamic=True)
         policy = torch.compile(
-            policy, mode="reduce-overhead" if use_cuda_graphs else None, dynamic=False
+            policy, mode="reduce-overhead" if use_cuda_graphs or (use_rnn and device.type == "cuda") else None, dynamic=False
         )
         normalize_obs = torch.compile(obs_normalizer.forward, mode=None, dynamic=True)
         normalize_critic_obs = torch.compile(critic_obs_normalizer.forward, mode=None, dynamic=True)
@@ -714,6 +795,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         torch_checkpoint = torch.load(
             f"{args.checkpoint_path}", map_location=device, weights_only=False
         )
+        if torch_checkpoint["args"].get("use_rnn", False) != use_rnn:
+            raise pufferlib.APIUsageError("Checkpoint and training recurrent architectures differ")
         actor.load_state_dict(torch_checkpoint["actor_state_dict"])
         obs_normalizer.load_state_dict(torch_checkpoint["obs_normalizer_state"])
         critic_obs_normalizer.load_state_dict(
@@ -737,6 +820,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         (agent_steps // args.save_interval_agent_steps + 1) * args.save_interval_agent_steps
         if args.save_interval_agent_steps > 0 else None
     )
+    memory_by_id = (torch.zeros(vecenv.num_agents, actor.hidden_size, device=device),
+                    torch.zeros(vecenv.num_agents, actor.hidden_size, device=device)) if use_rnn else None
     dones = None
     pbar = tqdm.tqdm(total=args.total_timesteps, initial=global_step)
     run_start_time = time.time()
@@ -803,12 +888,18 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             else:
                 norm_obs = normalize_obs(obs)
             actor_detach.noise_scales.copy_(noise_scales_by_id[current_ids])
-            if args.agent == "fasttd3":
+            if use_rnn:
+                keep = ~torch.as_tensor(envs.memory_resets | envs.agent_dead[envs.agent_ids], device=device)[:, None]
+                memory = tuple(value[current_ids] * keep for value in memory_by_id)
+                actions, memory = policy(obs=norm_obs, state=memory, dones=dones, has_dones=envs.has_dones)
+                for storage, value in zip(memory_by_id, memory):
+                    storage.index_copy_(0, current_ids, value.float())
+            elif args.agent == "fasttd3":
                 actions = policy(obs=norm_obs, dones=dones, has_dones=envs.has_dones)
             else:
                 actions = policy(obs=norm_obs, dones=dones)
             # Async replay retains actions across iterations; graph outputs cannot be borrowed.
-            if use_cuda_graphs:
+            if use_cuda_graphs or (use_rnn and args.compile):
                 actions = actions.clone()
             noise_scales_by_id[current_ids] = actor_detach.noise_scales
 
@@ -881,12 +972,15 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         expected_ids = worker_ids[:, None] * agents_per_worker + np.arange(agents_per_worker)
         if not np.array_equal(grouped_ids, expected_ids):
             raise RuntimeError("Replay requires complete, ordered PufferLib worker agent IDs")
-        for worker_id, worker_transition, worker_valid in zip(
+        for row, (worker_id, worker_transition, worker_valid) in enumerate(zip(
             worker_ids, transition.split(agents_per_worker),
             infos["valid_cpu"].reshape(-1, agents_per_worker),
-        ):
+        )):
+            boundary = ({"ends": torch.from_numpy(
+                infos["sequence_ends_cpu"].reshape(-1, agents_per_worker)[row]
+            )} if use_rnn else {})
             replay_buffers[worker_id].extend(
-                worker_transition, valid=torch.from_numpy(worker_valid)
+                worker_transition, valid=torch.from_numpy(worker_valid), **boundary
             )
 
         obs = next_obs
@@ -900,50 +994,62 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             for i in range(args.num_updates):
                 if not ready_buffers:
                     break
-                if replay_batch is not None:
-                    offset = 0
-                    for rb in ready_buffers:
-                        end = offset + rb.n_env * samples_per_agent
-                        sampled = rb.sample(
-                            samples_per_agent, out=replay_batch[offset:end]
+                if use_rnn:
+                    data = sample_sequence_batch(
+                        ready_buffers, sequence_batch, args.rnn_burn_in,
+                        args.rnn_sequence_length, obs_normalizer, normalize_obs, normalize_reward,
+                    )
+                    if data is None:
+                        continue
+                    with torch.no_grad(), autocast(
+                        device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
+                    ):
+                        # Actor parameters stay fixed through this batch's critic update.
+                        data["actor_state"] = burn_actor(data["burn"], data["burn_mask"])
+                else:
+                    if replay_batch is not None:
+                        offset = 0
+                        for rb in ready_buffers:
+                            end = offset + rb.n_env * samples_per_agent
+                            sampled = rb.sample(
+                                samples_per_agent, out=replay_batch[offset:end]
+                            )
+                            offset += sampled.numel()
+                        data = replay_batch[:offset]
+                    else:
+                        data = torch.cat([
+                            rb.sample(samples_per_agent) for rb in ready_buffers
+                        ], dim=0)
+                        sample_valid = data.pop("_valid")
+                        sample_indices = sample_valid.nonzero(as_tuple=True)[0]
+                        data = data[sample_indices.to(device, non_blocking=True)]
+                    if data.numel() == 0:
+                        continue
+                    data["observations"] = normalize_obs(data["observations"])
+                    data["next"]["observations"] = normalize_obs(
+                        data["next"]["observations"]
+                    )
+                    if envs.asymmetric_obs:
+                        data["critic_observations"] = normalize_critic_obs(
+                            data["critic_observations"]
                         )
-                        offset += sampled.numel()
-                    data = replay_batch[:offset]
-                else:
-                    data = torch.cat([
-                        rb.sample(samples_per_agent) for rb in ready_buffers
-                    ], dim=0)
-                    sample_valid = data.pop("_valid")
-                    sample_indices = sample_valid.nonzero(as_tuple=True)[0]
-                    data = data[sample_indices.to(device, non_blocking=True)]
-                if data.numel() == 0:
-                    continue
-                data["observations"] = normalize_obs(data["observations"])
-                data["next"]["observations"] = normalize_obs(
-                    data["next"]["observations"]
-                )
-                if envs.asymmetric_obs:
-                    data["critic_observations"] = normalize_critic_obs(
-                        data["critic_observations"]
-                    )
-                    data["next"]["critic_observations"] = normalize_critic_obs(
-                        data["next"]["critic_observations"]
-                    )
-                raw_rewards = data["next"]["rewards"]
-                if env_type in ["mtbench"] and args.reward_normalization:
-                    # Multi-task reward normalization
-                    task_ids_one_hot = data["observations"][..., -envs.num_tasks :]
-                    task_indices = torch.argmax(task_ids_one_hot, dim=1)
-                    data["next"]["rewards"] = normalize_reward(
-                        raw_rewards, task_ids=task_indices
-                    )
-                else:
-                    data["next"]["rewards"] = normalize_reward(raw_rewards)
-
+                        data["next"]["critic_observations"] = normalize_critic_obs(
+                            data["next"]["critic_observations"]
+                        )
+                    raw_rewards = data["next"]["rewards"]
+                    if env_type in ["mtbench"] and args.reward_normalization:
+                        # Multi-task reward normalization
+                        task_ids_one_hot = data["observations"][..., -envs.num_tasks :]
+                        task_indices = torch.argmax(task_ids_one_hot, dim=1)
+                        data["next"]["rewards"] = normalize_reward(
+                            raw_rewards, task_ids=task_indices
+                        )
+                    else:
+                        data["next"]["rewards"] = normalize_reward(raw_rewards)
                 graph_update = use_cuda_graphs and data.numel() == full_batch_size
                 if graph_update:
                     mark_step()
-                if args.compile:
+                if args.compile and not use_rnn:
                     data = data.to_dict()
 
                 # LeanRL-style updates return detached metrics instead of mutating a log input.
@@ -983,6 +1089,10 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 sps = (agent_steps - last_log_agent_steps) / (now - last_log_time)
                 pbar.set_description(f"{sps: 4.4f} sps, " + desc)
                 with torch.no_grad():
+                    buffer_rewards = (
+                        (data["raw_rewards"] * data["mask"]).sum() / data["mask"].sum().clamp_min(1)
+                        if use_rnn else raw_rewards.mean()
+                    )
                     logs = {
                         "actor_loss": logs_dict["actor_loss"].mean(),
                         "qf_loss": logs_dict["qf_loss"].mean(),
@@ -991,9 +1101,13 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                         "actor_grad_norm": logs_dict["actor_grad_norm"].mean(),
                         "critic_grad_norm": logs_dict["critic_grad_norm"].mean(),
                         "env_rewards": rewards.mean(),
-                        "buffer_rewards": raw_rewards.mean(),
+                        "buffer_rewards": buffer_rewards,
                         **_mean_environment_stats(environment_stats),
                     }
+
+                    if use_rnn:
+                        logs["replay/sequences"] = data["actions"].shape[0]
+                        logs["replay/learning_transitions"] = data["mask"].sum()
 
                     if eval_due:
                         print(f"Evaluating at agent step {agent_steps}")
