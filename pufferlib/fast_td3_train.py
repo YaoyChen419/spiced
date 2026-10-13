@@ -47,7 +47,8 @@ from pufferlib.fast_td3_utils import (
 
 from pufferlib.fast_td3_recurrent import (
     RecurrentActor, RecurrentCritic, SequenceReplayBuffer,
-    allocate_sequence_batch, sample_sequence_batch, recurrent_targets,
+    allocate_sequence_batch, sample_sequence_batch, prepare_sequence_batch, recurrent_targets,
+    PrioritizedSequenceReplay,
 )
 
 torch.set_float32_matmul_precision("high")
@@ -228,6 +229,18 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
     train_config = full_args["train"]
     use_rnn = train_config.get("use_rnn", False)
+    use_per = train_config.get("prioritized_replay", False)
+    beta_enabled = train_config.get("per_beta_enabled", True)
+    if not isinstance(use_per, bool) or not isinstance(beta_enabled, bool):
+        raise pufferlib.APIUsageError("prioritized_replay and per_beta_enabled must be bools")
+    use_per_beta = use_per and beta_enabled
+    update_priorities = use_per and train_config["per_alpha"] > 0
+    if use_per:
+        if not use_rnn:
+            raise pufferlib.APIUsageError("This branch's sequence PER requires recurrent FastTD3")
+        if not (0 <= train_config["per_alpha"] <= 1 and 0 <= train_config["per_beta0"] <= 1
+                and torch.finfo(torch.float32).tiny <= train_config["per_eps"] <= torch.finfo(torch.float32).max):
+            raise pufferlib.APIUsageError("PER requires alpha/beta0 in [0, 1] and positive finite float32 eps")
     if use_rnn and (
         train_config["agent"] != "fasttd3" or train_config["num_steps"] != 1
         or train_config["rnn_burn_in"] < 1 or train_config["rnn_sequence_length"] < 1
@@ -499,6 +512,14 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     num_workers = getattr(vecenv, "num_workers", 1)
     agents_per_worker = vecenv.num_agents // num_workers
     replay_cls = SequenceReplayBuffer if use_rnn else SimpleReplayBuffer
+    per = None
+    if use_per:
+        if envs.asymmetric_obs or device.type == "mps":
+            raise pufferlib.APIUsageError("Sequence PER requires symmetric observations on CUDA or CPU")
+        per = PrioritizedSequenceReplay(
+            num_workers, agents_per_worker, args.buffer_size, n_obs, n_act,
+            device, args.per_alpha, args.per_eps, args.rnn_burn_in, args.rnn_sequence_length,
+        )
     replay_buffers = [
         replay_cls(
             n_env=agents_per_worker,
@@ -512,8 +533,10 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             gamma=args.gamma,
             device=device,
             valid_device="cpu",
+            shared_storage=({key: storage[worker] for key, storage in per.storage.items()}
+                            if use_per else None),
         )
-        for _ in range(num_workers)
+        for worker in range(num_workers)
     ]
 
     samples_per_agent = max(1, args.batch_size // vecenv.num_agents)
@@ -542,6 +565,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         args.compile and args.compile_mode == "reduce-overhead" and device.type == "cuda"
         and not use_rnn
     )
+    persistent_gradients = use_rnn and args.compile and device.type == "cuda"
 
     policy_noise = args.policy_noise
     noise_clip = args.noise_clip
@@ -600,11 +624,30 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                             projected[0], projected[1],
                         )
                         projected = (selected, selected)
-                qf1, qf2 = qnet.values(qnet.sequence(data), data["actions"])
+                # Do not retain the temporary values bound method across native LSTM breaks.
+                features = qnet.sequence(data)
+                qf1, qf2 = qnet.values(features, data["actions"])
                 mask = data["mask"].flatten()
                 count = mask.sum().clamp_min(1)
-                qf_loss = sum((-(target * F.log_softmax(q, dim=1)).sum(1) * mask).sum() / count
-                              for q, target in zip((qf1, qf2), projected))
+                losses = -(projected[0] * F.log_softmax(qf1, dim=1)).sum(1)
+                losses = losses - (projected[1] * F.log_softmax(qf2, dim=1)).sum(1)
+                weights = mask.float()
+                if use_per_beta:
+                    weights = weights * data["weights"][:, None].expand_as(data["mask"]).flatten()
+                qf_loss = (losses * weights).sum() / count
+                if update_priorities:
+                    with torch.no_grad():
+                        value1 = qnet.get_value(F.softmax(qf1.float(), dim=1))
+                        value2 = qnet.get_value(F.softmax(qf2.float(), dim=1))
+                        if args.use_cdq:
+                            target1 = target2 = torch.minimum(qf1_next_target_value, qf2_next_target_value)
+                        else:
+                            target1, target2 = qf1_next_target_value, qf2_next_target_value
+                        errors = ((value1 - target1).abs() + (value2 - target2).abs()) / 2
+                        errors = errors.reshape_as(data["mask"]) * data["mask"]
+                        priorities = 0.9 * errors.max(1).values + 0.1 * (
+                            errors.sum(1) / data["mask"].sum(1).clamp_min(1)
+                        )
             else:
                 observations = data["observations"]
                 next_observations = data["next"]["observations"]
@@ -666,7 +709,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     qf2_next_target_dist * F.log_softmax(qf2, dim=1), dim=1
                 ).mean()
                 qf_loss = qf1_loss + qf2_loss
-        q_optimizer.zero_grad(set_to_none=True)
+        q_optimizer.zero_grad(set_to_none=not persistent_gradients)
         scaler.scale(qf_loss).backward()
         scaler.unscale_(q_optimizer)
 
@@ -680,6 +723,9 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         scaler.step(q_optimizer)
         scaler.update()
 
+        if update_priorities:
+            logs_dict["priorities"] = priorities.detach()
+            logs_dict["per_td_error"] = priorities.mean().detach()
         logs_dict["critic_grad_norm"] = critic_grad_norm.detach()
         logs_dict["qf_loss"] = qf_loss.detach()
         if use_rnn:
@@ -705,7 +751,10 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 qf_value = (torch.minimum(qf1_value, qf2_value) if args.use_cdq
                             else (qf1_value + qf2_value) / 2)
                 mask = data["mask"].flatten()
-                actor_loss = -(qf_value * mask).sum() / mask.sum().clamp_min(1)
+                weights = mask.float()
+                if use_per_beta:
+                    weights = weights * data["weights"][:, None].expand_as(data["mask"]).flatten()
+                actor_loss = -(qf_value * weights).sum() / mask.sum().clamp_min(1)
             else:
                 critic_observations = (
                     data["critic_observations"]
@@ -721,7 +770,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 else:
                     qf_value = (qf1_value + qf2_value) / 2.0
                 actor_loss = -qf_value.mean()
-        actor_optimizer.zero_grad(set_to_none=True)
+        actor_optimizer.zero_grad(set_to_none=not persistent_gradients)
         scaler.scale(actor_loss).backward()
         scaler.unscale_(actor_optimizer)
         if args.use_grad_norm_clipping:
@@ -769,6 +818,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             policy, mode="reduce-overhead" if use_cuda_graphs or (use_rnn and device.type == "cuda") else None, dynamic=False
         )
         normalize_obs = torch.compile(obs_normalizer.forward, mode=None, dynamic=True)
+        if use_rnn and args.obs_normalization:
+            obs_normalizer.update_masked = torch.compile(obs_normalizer.update_masked, dynamic=True)
         normalize_critic_obs = torch.compile(critic_obs_normalizer.forward, mode=None, dynamic=True)
         if args.reward_normalization:
             update_stats = torch.compile(reward_normalizer.update_stats, mode=None, dynamic=True)
@@ -820,6 +871,14 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         (agent_steps // args.save_interval_agent_steps + 1) * args.save_interval_agent_steps
         if args.save_interval_agent_steps > 0 else None
     )
+    if persistent_gradients:
+        # All online actor/Q parameters participate in their respective updates.
+        # Native backward accumulates into these buffers; zero_grad never replaces them.
+        for module in (actor, qnet):
+            for parameter in module.parameters():
+                parameter.grad = torch.zeros_like(parameter)
+                torch._dynamo.mark_static_address(parameter.grad)
+
     memory_by_id = (torch.zeros(vecenv.num_agents, actor.hidden_size, device=device),
                     torch.zeros(vecenv.num_agents, actor.hidden_size, device=device)) if use_rnn else None
     dones = None
@@ -899,7 +958,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             else:
                 actions = policy(obs=norm_obs, dones=dones)
             # Async replay retains actions across iterations; graph outputs cannot be borrowed.
-            if use_cuda_graphs or (use_rnn and args.compile):
+            if use_cuda_graphs or (use_rnn and args.compile and device.type == "cuda"):
                 actions = actions.clone()
             noise_scales_by_id[current_ids] = actor_detach.noise_scales
 
@@ -982,6 +1041,9 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             replay_buffers[worker_id].extend(
                 worker_transition, valid=torch.from_numpy(worker_valid), **boundary
             )
+            if use_per:
+                per.record(worker_id, replay_buffers[worker_id].ptr,
+                           torch.from_numpy(worker_valid), boundary["ends"])
 
         obs = next_obs
         if envs.asymmetric_obs:
@@ -995,12 +1057,23 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 if not ready_buffers:
                     break
                 if use_rnn:
-                    data = sample_sequence_batch(
-                        ready_buffers, sequence_batch, args.rnn_burn_in,
-                        args.rnn_sequence_length, obs_normalizer, normalize_obs, normalize_reward,
-                    )
-                    if data is None:
+                    if use_per:
+                        beta = (args.per_beta0 + (1 - args.per_beta0) * min(
+                            agent_steps / total_agent_timesteps, 1.0
+                        )) if use_per_beta else None
+                        sampled_data = per.sample(sequence_batch, beta)
+                        if sampled_data is not None:
+                            sampled_data = prepare_sequence_batch(
+                                sampled_data, obs_normalizer, normalize_obs, normalize_reward
+                            )
+                    else:
+                        sampled_data = sample_sequence_batch(
+                            ready_buffers, sequence_batch, args.rnn_burn_in,
+                            args.rnn_sequence_length, obs_normalizer, normalize_obs, normalize_reward,
+                        )
+                    if sampled_data is None:
                         continue
+                    data = sampled_data
                     with torch.no_grad(), autocast(
                         device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
                     ):
@@ -1054,6 +1127,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
                 # LeanRL-style updates return detached metrics instead of mutating a log input.
                 metrics = (graph_update_main if graph_update else update_main)(data)
+                if update_priorities:
+                    per.update(data["priority_indices"], metrics.pop("priorities"))
                 logs_dict.update({
                     key: value.clone() if graph_update else value
                     for key, value in metrics.items()
@@ -1108,6 +1183,13 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     if use_rnn:
                         logs["replay/sequences"] = data["actions"].shape[0]
                         logs["replay/learning_transitions"] = data["mask"].sum()
+                    if use_per:
+                        logs["replay/alpha"] = args.per_alpha
+                        if update_priorities:
+                            logs["replay/td_error"] = logs_dict["per_td_error"]
+                        if use_per_beta:
+                            logs["replay/beta"] = beta
+                            logs["replay/weight_mean"] = data["weights"].mean()
 
                     if eval_due:
                         print(f"Evaluating at agent step {agent_steps}")
@@ -1136,8 +1218,11 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 last_log_agent_steps = agent_steps
 
         global_step += 1
-        actor_scheduler.step()
-        q_scheduler.step()
+        # Constant recurrent learning rates need no scheduler work, including replay warm-up.
+        if not use_rnn or args.actor_learning_rate != args.actor_learning_rate_end:
+            actor_scheduler.step()
+        if not use_rnn or args.critic_learning_rate != args.critic_learning_rate_end:
+            q_scheduler.step()
         pbar.update(1)
 
     final_path = save_checkpoint()

@@ -105,8 +105,10 @@ class RecurrentCritic(Critic):
         states = data["states"] if successor else data["states"][:, :-1]
         # Both encoders consume the same observations; materialize a strided slice once.
         states = states.contiguous()
-        return tuple(q.memory.sequence(data["burn"], data["burn_mask"], states)
-                     for q in (self.qnet1, self.qnet2))
+        # Native LSTM calls break the graph; keep their results in explicit locals.
+        first = self.qnet1.memory.sequence(data["burn"], data["burn_mask"], states)
+        second = self.qnet2.memory.sequence(data["burn"], data["burn_mask"], states)
+        return first, second
 
     def values(self, features, actions):
         # Concatenation produces contiguous input without first copying each feature slice.
@@ -114,8 +116,13 @@ class RecurrentCritic(Critic):
                      for q, feature in zip((self.qnet1, self.qnet2), features))
 
     def project(self, logits, rewards, bootstrap, discount):
-        return tuple(q.project_logits(value, rewards, bootstrap, discount, self.q_support, self.device)
-                     for q, value in zip((self.qnet1, self.qnet2), logits))
+        first = self.qnet1.project_logits(
+            logits[0], rewards, bootstrap, discount, self.q_support, self.device
+        )
+        second = self.qnet2.project_logits(
+            logits[1], rewards, bootstrap, discount, self.q_support, self.device
+        )
+        return first, second
 
     def forward(self, obs, actions):
         raise ValueError("Recurrent critics require sequence history, not independent observations")
@@ -173,6 +180,118 @@ class SequenceReplayBuffer(SimpleReplayBuffer):
         return batch, mask
 
 
+
+class PrioritizedSequenceReplay:
+    """Global GPU sequence-start PER; ft-per storage/sampling with R2D2 priorities."""
+    def __init__(self, workers, agents, capacity, n_obs, n_act, device, alpha, eps, burn_in, length):
+        shape = (workers, capacity, agents)
+        self.storage = {
+            name: torch.zeros((*shape, *features), device=device, dtype=dtype)
+            for name, features, dtype in (
+                ("observations", (n_obs,), torch.float), ("actions", (n_act,), torch.float),
+                ("rewards", (), torch.float), ("dones", (), torch.long),
+                ("truncations", (), torch.long), ("next_observations", (n_obs,), torch.float),
+            )
+        }
+        self.mass = torch.zeros(shape, device=device)
+        self.ends = torch.zeros(shape, device=device, dtype=torch.bool)
+        self.frontiers = torch.zeros(workers, device=device, dtype=torch.long)
+        self.cumulative = torch.empty(self.mass.numel(), device=device, dtype=torch.float64)
+        self.max_mass = torch.ones((), device=device)
+        self.slot_counts = [[0] * capacity for _ in range(workers)]
+        self.valid_count = 0
+        self.agents, self.capacity = agents, capacity
+        self.alpha, self.eps = alpha, eps
+        self.burn_offsets = torch.arange(-burn_in, 0, device=device)
+        self.learn_offsets = torch.arange(length, device=device)
+        self.refresh_learning = torch.arange(1 - length, 1, device=device)
+        self.refresh_burn = torch.arange(1, burn_in + 1, device=device)
+
+    @torch.no_grad()
+    def record(self, worker, ptr, valid, ends):
+        slot = (ptr - 1) % self.capacity
+        count = int(valid.sum())  # CPU validity, never a CUDA synchronization.
+        self.valid_count += count - self.slot_counts[worker][slot]
+        self.slot_counts[worker][slot] = count
+        if self.alpha > 0 and ptr > self.capacity:
+            old_continue = (self.mass[worker, slot] > 0) & ~self.ends[worker, slot]
+        valid = valid.to(self.mass.device)
+        self.mass[worker, slot].copy_(valid * self.max_mass)
+        self.ends[worker, slot].copy_(ends)
+        self.frontiers[worker] = ptr
+        if self.alpha == 0:
+            return
+        # Only unfinished learning windows connected to the new frame have changed.
+        slots = (slot + self.refresh_learning) % self.capacity
+        old = self.mass[worker, slots]
+        connected = (old > 0) & ~self.ends[worker, slots]
+        connected[-1] = valid
+        connected = connected.flip(0).long().cumprod(0).bool().flip(0)
+        self.mass[worker, slots] = torch.where(connected, self.max_mass, old)
+        if ptr > self.capacity:
+            # Dropping the oldest frame changes burn-in only up to the next boundary.
+            slots = (slot + self.refresh_burn) % self.capacity
+            old = self.mass[worker, slots]
+            continues = (old > 0) & ~self.ends[worker, slots]
+            connected = torch.cat((old_continue[None], continues[:-1])).long().cumprod(0).bool()
+            self.mass[worker, slots] = torch.where(connected & (old > 0), self.max_mass, old)
+
+    @torch.no_grad()
+    def sample(self, out, beta):
+        if not self.valid_count:
+            return None
+        count = out["actions"].shape[0]
+        mass = self.mass.flatten()
+        torch.cumsum(mass, 0, dtype=torch.float64, out=self.cumulative)
+        total = self.cumulative[-1]
+        draws = torch.rand(count, device=mass.device, dtype=torch.float64) * total
+        draws.clamp_(max=torch.nextafter(total, torch.zeros_like(total)))
+        anchors = torch.searchsorted(self.cumulative, draws, right=True)
+        workers = anchors // (self.capacity * self.agents)
+        agents = anchors % self.agents
+        slots = anchors // self.agents % self.capacity
+        ptr = self.frontiers[workers]
+        starts = slots + (ptr - 1 - slots) // self.capacity * self.capacity
+        oldest = (ptr - self.capacity).clamp_min(0)
+        base = workers * self.capacity * self.agents + agents
+        burn_times = starts[:, None] + self.burn_offsets
+        burn_indices = base[:, None] + burn_times.remainder(self.capacity) * self.agents
+        burn_mask = (burn_times >= oldest[:, None]) & (mass[burn_indices] > 0)
+        burn_mask &= ~self.ends.flatten()[burn_indices]
+        burn_mask = burn_mask.flip(1).long().cumprod(1).bool().flip(1)
+        times = starts[:, None] + self.learn_offsets
+        indices = base[:, None] + times.remainder(self.capacity) * self.agents
+        mask = (times < ptr[:, None]) & (mass[indices] > 0)
+        mask[:, 1:] &= ~self.ends.flatten()[indices[:, :-1]]
+        mask = mask.long().cumprod(1).bool()
+        observations = self.storage["observations"].flatten(0, 2)
+        torch.index_select(observations, 0, burn_indices.flatten(),
+                           out=out["burn"].view(-1, observations.shape[-1]))
+        torch.index_select(observations, 0, anchors, out=out["initial"])
+        for name, storage_name in (("successors", "next_observations"), ("actions", "actions"),
+                                   ("rewards", "rewards"), ("dones", "dones"),
+                                   ("truncations", "truncations")):
+            target = out[name]
+            torch.index_select(self.storage[storage_name].flatten(0, 2), 0, indices.flatten(),
+                               out=target.view(-1, *target.shape[2:]))
+        out["burn_mask"].copy_(burn_mask)
+        out["mask"].copy_(mask)
+        data = dict(out)
+        data["priority_indices"] = anchors
+        if beta is not None:
+            probabilities = mass[anchors].double() / total
+            data["weights"] = (self.valid_count * probabilities).pow(-beta).float()
+        return data
+
+    @torch.no_grad()
+    def update(self, indices, priorities):
+        mass = (priorities.float().clamp_min(0) + self.eps).pow(self.alpha)
+        mass = torch.where(torch.isfinite(mass), mass, self.max_mass)
+        self.max_mass.copy_(torch.maximum(self.max_mass, mass.max()))
+        # Repeated anchors receive one deterministic maximum, as on ft-per.
+        self.mass.flatten().scatter_reduce_(0, indices, mass, reduce="amax", include_self=False)
+
+
 def allocate_sequence_batch(count, burn_in, length, n_obs, n_act, device):
     return {
         "burn": torch.empty(count, burn_in, n_obs, device=device),
@@ -193,8 +312,8 @@ def recurrent_targets(actor, critic, data, gamma, policy_noise, noise_clip, disa
     next_actions = actor.sequence(data, successor=True)
     noise = (torch.randn_like(next_actions) * policy_noise).clamp(-noise_clip, noise_clip)
     next_actions = (next_actions + noise).clamp(-1, 1)
-    features = tuple(feature[:, 1:] for feature in critic.sequence(data, successor=True))
-    logits = critic.values(features, next_actions)
+    first, second = critic.sequence(data, successor=True)
+    logits = critic.values((first[:, 1:], second[:, 1:]), next_actions)
     dones = data["dones"].flatten().bool()
     truncations = data["truncations"].flatten().bool()
     bootstrap = ~dones if disable_bootstrap else truncations | ~dones
@@ -222,29 +341,27 @@ def sample_sequence_batch(buffers, out, burn_in, length, normalizer, normalize, 
     count = out["actions"].shape[0]
     quota, remainder = divmod(count, len(buffers))
     offset = 0
-    masks = []
     for worker, buffer in enumerate(buffers):
-        size, validity = buffer.sample_sequences(
+        size, _ = buffer.sample_sequences(
             quota + (worker < remainder), burn_in, length,
             {name: value[offset:] for name, value in out.items()},
         )
         if size:
-            masks.append(validity)
             offset += size
     if not offset:
         return None
     data = {name: value[:offset] for name, value in out.items()}
+    return prepare_sequence_batch(data, normalizer, normalize, normalize_reward)
+
+
+@torch.no_grad()
+def prepare_sequence_batch(data, normalizer, normalize, normalize_reward):
     data["states"][:, 0].copy_(data["initial"])
     data["states"][:, 1:].copy_(data["successors"])
-    # Update replay statistics from valid current/next learning observations only,
-    # as on ft. Padding and extra burn-in frames must not pollute the statistics.
+    # Fixed-shape masked moments exclude padding/burn-in without nonzero or large gathers.
     if not isinstance(normalizer, nn.Identity):
-        mask = torch.cat(masks).flatten()
-        positions = mask.nonzero(as_tuple=True)[0]
-        state_positions = positions // length * (length + 1) + positions % length
-        device = data["states"].device
-        normalizer.update(data["states"].flatten(0, 1).index_select(0, state_positions.to(device)))
-        normalizer.update(data["successors"].flatten(0, 1).index_select(0, positions.to(device)))
+        normalizer.update_masked(data["states"][:, :-1], data["mask"])
+        normalizer.update_masked(data["successors"], data["mask"])
         data["states"].copy_(normalize(data["states"].flatten(0, 1), update=False).view_as(data["states"]))
         data["burn"].copy_(normalize(data["burn"].flatten(0, 1), update=False).view_as(data["burn"]))
     data["raw_rewards"] = data["rewards"]

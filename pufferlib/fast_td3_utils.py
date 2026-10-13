@@ -23,6 +23,7 @@ class SimpleReplayBuffer(nn.Module):
         gamma: float = 0.99,
         device=None,
         valid_device=None,
+        shared_storage=None,
     ):
         """
         A simple replay buffer that stores transitions in a circular buffer.
@@ -49,18 +50,21 @@ class SimpleReplayBuffer(nn.Module):
 
         time_major = n_steps == 1 and not asymmetric_obs
 
-        def allocate(*shape, dtype=torch.float):
-            # SB3's [time, env, ...] layout makes each collected step contiguous.
+        if shared_storage is not None and not time_major:
+            raise ValueError("Shared replay storage requires one-step symmetric observations")
+
+        def allocate(name, *shape, dtype=torch.float):
             leading = (buffer_size, n_env) if time_major else (n_env, buffer_size)
-            storage = torch.zeros((*leading, *shape), device=device, dtype=dtype)
+            storage = (shared_storage[name] if shared_storage is not None else
+                       torch.zeros((*leading, *shape), device=device, dtype=dtype))
             return storage.transpose(0, 1) if time_major else storage
 
-        self.observations = allocate(n_obs)
-        self.actions = allocate(n_act)
-        self.rewards = allocate()
-        self.dones = allocate(dtype=torch.long)
-        self.truncations = allocate(dtype=torch.long)
-        self.next_observations = allocate(n_obs)
+        self.observations = allocate("observations", n_obs)
+        self.actions = allocate("actions", n_act)
+        self.rewards = allocate("rewards")
+        self.dones = allocate("dones", dtype=torch.long)
+        self.truncations = allocate("truncations", dtype=torch.long)
+        self.next_observations = allocate("next_observations", n_obs)
         if asymmetric_obs:
             if self.playground_mode:
                 # Only store the privileged part of observations (n_critic_obs - n_obs)
@@ -515,6 +519,21 @@ class EmpiricalNormalization(nn.Module):
             batch_mean = torch.mean(x, dim=0, keepdim=True)
             batch_var = torch.var(x, dim=0, keepdim=True, unbiased=False)
 
+        self._update_moments(batch_mean, batch_var, global_batch_size)
+
+    @torch.no_grad()
+    def update_masked(self, x, mask):
+        """Single-device recurrent statistics without dynamic nonzero/gather copies."""
+        if self.until is not None and self.count >= self.until:
+            return
+        count = mask.sum()
+        axes = tuple(range(mask.ndim))
+        weights = mask.unsqueeze(-1)
+        mean = (x * weights).sum(axes).unsqueeze(0) / count
+        variance = ((x - mean).square() * weights).sum(axes).unsqueeze(0) / count
+        self._update_moments(mean, variance, count)
+
+    def _update_moments(self, batch_mean, batch_var, global_batch_size):
         new_count = self.count + global_batch_size
 
         # Update mean
