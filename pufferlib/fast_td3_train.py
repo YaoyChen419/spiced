@@ -46,9 +46,8 @@ from pufferlib.fast_td3_utils import (
 )
 
 from pufferlib.fast_td3_recurrent import (
-    RecurrentActor, RecurrentCritic, SequenceReplayBuffer,
-    allocate_sequence_batch, sample_sequence_batch, prepare_sequence_batch, recurrent_targets,
-    PrioritizedSequenceReplay,
+    RecurrentActor, RecurrentCritic, SequenceReplay,
+    allocate_sequence_batch, prepare_sequence_batch, recurrent_targets,
 )
 
 torch.set_float32_matmul_precision("high")
@@ -119,12 +118,13 @@ class PufferDriveEnv:
         self.observations = torch.as_tensor(observations.copy(), device=self.device, dtype=torch.float)
         return self.observations
 
-    def step(self, actions):
+    def step(self, actions, sequence_starts=None):
         actions = torch.clamp(actions.float(), -1.0, 1.0)
         for start in range(0, self.num_envs, self.agents_per_worker):
             end = start + self.agents_per_worker
             self.pending[int(self.agent_ids[start])] = (
-                self.agent_ids[start:end], self.observations[start:end], actions[start:end]
+                self.agent_ids[start:end], self.observations[start:end], actions[start:end],
+                bool(sequence_starts[start // self.agents_per_worker]) if sequence_starts is not None else False,
             )
         self.vecenv.send(actions.detach().cpu().numpy())
         observations, rewards, terminals, truncations, infos, agent_ids, masks = self.vecenv.recv()
@@ -132,6 +132,7 @@ class PufferDriveEnv:
         previous_obs = self.previous_obs
         previous_actions = self.previous_actions
         transition_ready = np.zeros(self.num_envs, dtype=bool)
+        rollout_starts = np.zeros(self.num_envs, dtype=bool)
         for start in range(0, self.num_envs, self.agents_per_worker):
             end = start + self.agents_per_worker
             worker_previous = self.pending.pop(int(agent_ids[start]), None)
@@ -144,6 +145,7 @@ class PufferDriveEnv:
             previous_obs[start:end] = worker_previous[1]
             previous_actions[start:end] = worker_previous[2]
             transition_ready[start:end] = True
+            rollout_starts[start:end] = worker_previous[3]
         previous = (
             (agent_ids.copy(), previous_obs, previous_actions)
             if transition_ready.any() else None
@@ -209,6 +211,7 @@ class PufferDriveEnv:
             "received_count": received_count,
             "valid_cpu": valid_cpu,
             "sequence_ends_cpu": memory_resets,
+            "rollout_starts_cpu": rollout_starts,
             "environment_infos": infos,
         }
         return observations, rewards, dones, info
@@ -246,15 +249,21 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             raise pufferlib.APIUsageError("PER requires alpha/beta0 in [0, 1] and positive finite float32 eps")
     if use_rnn and (
         train_config["agent"] != "fasttd3" or train_config["num_steps"] != 1
-        or train_config["rnn_burn_in"] < 1 or train_config["rnn_sequence_length"] < 1
-        or train_config["buffer_size"] < train_config["rnn_burn_in"] + train_config["rnn_sequence_length"]
+        or train_config["rnn_burn_in"] != 0 or train_config["rnn_sequence_length"] < 1
+        or train_config["buffer_size"] < train_config["rnn_sequence_length"]
         or train_config["batch_size"] <= 0
         or train_config["batch_size"] % train_config["rnn_sequence_length"]
     ):
         raise pufferlib.APIUsageError(
-            "Recurrent FastTD3 requires one-step replay, positive burn-in/sequence lengths, "
-            "capacity >= burn-in + sequence length, and batch_size divisible by sequence length"
+            "Recurrent FastTD3 requires one-step replay, rnn_burn_in=0, positive sequence length, "
+            "capacity >= sequence length, and batch_size divisible by sequence length"
         )
+    if use_rnn and (
+        type(train_config["rnn_rollout_agent_steps"]) is not int
+        or train_config["rnn_rollout_agent_steps"] <= 0
+        or train_config["rnn_rollout_agent_steps"] % train_config["rnn_sequence_length"]
+    ):
+        raise pufferlib.APIUsageError("rnn_rollout_agent_steps must be positive and divisible by sequence length")
     requested_device = str(train_config["device"])
     cuda = requested_device.startswith("cuda")
     device_rank = int(requested_device.split(":", 1)[1]) if ":" in requested_device else 0
@@ -514,17 +523,16 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     # Each PufferLib worker owns continuous trajectories for its agent IDs.
     num_workers = getattr(vecenv, "num_workers", 1)
     agents_per_worker = vecenv.num_agents // num_workers
-    replay_cls = SequenceReplayBuffer if use_rnn else SimpleReplayBuffer
     per = None
-    if use_per:
+    if use_rnn:
         if envs.asymmetric_obs or device.type == "mps":
-            raise pufferlib.APIUsageError("Sequence PER requires symmetric observations on CUDA or CPU")
-        per = PrioritizedSequenceReplay(
+            raise pufferlib.APIUsageError("Sequence replay requires symmetric observations on CUDA or CPU")
+        per = SequenceReplay(
             num_workers, agents_per_worker, args.buffer_size, n_obs, n_act,
-            device, args.per_alpha, args.per_eps, args.rnn_burn_in, args.rnn_sequence_length,
+            device, args.per_alpha if use_per else 0, args.per_eps, args.rnn_sequence_length,
         )
     replay_buffers = [
-        replay_cls(
+        SimpleReplayBuffer(
             n_env=agents_per_worker,
             buffer_size=args.buffer_size,
             n_obs=n_obs,
@@ -537,7 +545,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             device=device,
             valid_device="cpu",
             shared_storage=({key: storage[worker] for key, storage in per.storage.items()}
-                            if use_per else None),
+                            if use_rnn else None),
         )
         for worker in range(num_workers)
     ]
@@ -560,8 +568,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         }, batch_size=[capacity], device=device)
 
     sequence_batch = (allocate_sequence_batch(
-        args.batch_size // args.rnn_sequence_length, args.rnn_burn_in,
-        args.rnn_sequence_length, n_obs, n_act, device,
+        args.batch_size // args.rnn_sequence_length, args.rnn_sequence_length, n_obs, n_act, device,
     ) if use_rnn else None)
     # cuDNN sequence LSTM has a native backward; keep it outside update CUDA graphs.
     use_cuda_graphs = (
@@ -797,10 +804,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         torch._foreach_mul_(tgt_ps, 1.0 - tau)
         torch._foreach_add_(tgt_ps, src_ps, alpha=tau)
 
-    burn_actor = actor.memory.burn if use_rnn else None
     if args.compile:
-        if use_rnn:
-            burn_actor = torch.compile(burn_actor, mode="default", dynamic=True)
         # Skip native projection frames while allowing target MLP forwards to compile.
         for module in (qnet_target, qnet_target.qnet1, qnet_target.qnet2):
             projection = torch.compiler.disable(
@@ -884,6 +888,13 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
     memory_by_id = (torch.zeros(vecenv.num_agents, actor.hidden_size, device=device),
                     torch.zeros(vecenv.num_agents, actor.hidden_size, device=device)) if use_rnn else None
+    if use_rnn:
+        rollout_segments = args.rnn_rollout_agent_steps // args.rnn_sequence_length
+        if rollout_segments < vecenv.num_agents or rollout_segments % agents_per_worker:
+            raise pufferlib.APIUsageError("Recurrent rollout must cover all agents and contain whole worker segments")
+        collector_lengths = np.zeros(num_workers, dtype=np.int64)
+        collector_fresh = np.ones(num_workers, dtype=bool)
+        completed_segments = 0
     dones = None
     pbar = tqdm.tqdm(total=args.total_timesteps, initial=global_step)
     run_start_time = time.time()
@@ -928,6 +939,13 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
     while agent_steps < total_agent_timesteps:
         mark_step()
+        if use_rnn and completed_segments >= rollout_segments:
+            # Match SPiCED's collection-rollout boundary, not every training update.
+            for value in memory_by_id:
+                value.zero_()
+            collector_lengths.fill(0)
+            collector_fresh.fill(True)
+            completed_segments = 0
         logs_dict = {}
         if (
             start_time is None
@@ -967,7 +985,16 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 actions = actions.clone()
             noise_scales_by_id[current_ids] = actor_detach.noise_scales
 
-        next_obs, rewards, dones, infos = envs.step(actions.float())
+        sequence_starts = None
+        if use_rnn:
+            action_workers = envs.agent_ids[::agents_per_worker] // agents_per_worker
+            sequence_starts = collector_fresh[action_workers].copy()
+            collector_fresh[action_workers] = False
+            collector_lengths[action_workers] += 1
+            finished = collector_lengths[action_workers] == args.rnn_sequence_length
+            completed_segments += int(finished.sum()) * agents_per_worker
+            collector_lengths[action_workers[finished]] = 0
+        next_obs, rewards, dones, infos = envs.step(actions.float(), sequence_starts)
         previous = infos["transition"]
         if previous is None:
             obs = next_obs
@@ -1040,15 +1067,16 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             worker_ids, transition.split(agents_per_worker),
             infos["valid_cpu"].reshape(-1, agents_per_worker),
         )):
-            boundary = ({"ends": torch.from_numpy(
-                infos["sequence_ends_cpu"].reshape(-1, agents_per_worker)[row]
-            )} if use_rnn else {})
             replay_buffers[worker_id].extend(
-                worker_transition, valid=torch.from_numpy(worker_valid), **boundary
+                worker_transition, valid=torch.from_numpy(worker_valid),
             )
-            if use_per:
-                per.record(worker_id, replay_buffers[worker_id].ptr,
-                           torch.from_numpy(worker_valid), boundary["ends"])
+            if use_rnn:
+                worker_slice = slice(row * agents_per_worker, (row + 1) * agents_per_worker)
+                per.record(
+                    worker_id, replay_buffers[worker_id].ptr, torch.from_numpy(worker_valid),
+                    torch.from_numpy(infos["sequence_ends_cpu"][worker_slice]),
+                    bool(infos["rollout_starts_cpu"][worker_slice.start]),
+                )
 
         obs = next_obs
         if envs.asymmetric_obs:
@@ -1058,7 +1086,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             collected_since_update += received
         if global_step > args.learning_starts and (
             train_interval == 0 or collected_since_update >= train_interval
-        ):
+        ) and (not use_rnn or per.valid_count > 0):
             # Preserve excess collection credit; each block keeps the original TD3 updates.
             if train_interval:
                 collected_since_update -= train_interval
@@ -1071,28 +1099,15 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 if not ready_buffers:
                     break
                 if use_rnn:
-                    if use_per:
-                        beta = (args.per_beta0 + (1 - args.per_beta0) * min(
-                            agent_steps / total_agent_timesteps, 1.0
-                        )) if use_per_beta else None
-                        sampled_data = per.sample(sequence_batch, beta)
-                        if sampled_data is not None:
-                            sampled_data = prepare_sequence_batch(
-                                sampled_data, obs_normalizer, normalize_obs, normalize_reward
-                            )
-                    else:
-                        sampled_data = sample_sequence_batch(
-                            ready_buffers, sequence_batch, args.rnn_burn_in,
-                            args.rnn_sequence_length, obs_normalizer, normalize_obs, normalize_reward,
-                        )
+                    beta = (args.per_beta0 + (1 - args.per_beta0) * min(
+                        agent_steps / total_agent_timesteps, 1.0
+                    )) if use_per_beta else None
+                    sampled_data = per.sample(sequence_batch, beta)
                     if sampled_data is None:
                         continue
-                    data = sampled_data
-                    with torch.no_grad(), autocast(
-                        device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
-                    ):
-                        # Actor parameters stay fixed through this batch's critic update.
-                        data["actor_state"] = burn_actor(data["burn"], data["burn_mask"])
+                    data = prepare_sequence_batch(
+                        sampled_data, obs_normalizer, normalize_obs, normalize_reward
+                    )
                 else:
                     if replay_batch is not None:
                         offset = 0
@@ -1196,6 +1211,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
                     if use_rnn:
                         logs["replay/sequences"] = data["actions"].shape[0]
+                        logs["replay/segments_available"] = per.valid_count
                         logs["replay/learning_transitions"] = data["mask"].sum()
                     if use_per:
                         logs["replay/alpha"] = args.per_alpha
