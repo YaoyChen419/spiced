@@ -224,6 +224,9 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     per_beta_enabled = train_config.get("per_beta_enabled", True)
     if not isinstance(per_beta_enabled, bool):
         raise pufferlib.APIUsageError("per_beta_enabled must be True or False")
+    train_interval = train_config.get("train_interval_agent_steps", 0)
+    if type(train_interval) is not int or train_interval < 0:
+        raise pufferlib.APIUsageError("train_interval_agent_steps must be a nonnegative integer")
     use_per_beta = use_per and per_beta_enabled
     if use_per:
         if (train_config["agent"] != "fasttd3" or train_config["num_steps"] != 1
@@ -786,6 +789,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     start_time = None
     last_log_time = run_start_time
     last_log_agent_steps = agent_steps
+    collected_since_update = 0
+    last_train_log_step = global_step
     interval_received = 0
     interval_valid = 0
     last_eval_agent_steps = None
@@ -939,6 +944,15 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             critic_obs = next_critic_obs
 
         if global_step > args.learning_starts:
+            collected_since_update += received
+        if global_step > args.learning_starts and (
+            train_interval == 0 or collected_since_update >= train_interval
+        ):
+            # Preserve excess collection credit; each block keeps the original TD3 updates.
+            if train_interval:
+                collected_since_update -= train_interval
+            else:
+                collected_since_update = 0
             ready_buffers = [
                 rb for rb in replay_buffers if rb.ptr >= args.num_steps
             ]
@@ -1034,7 +1048,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
             eval_due = next_eval_step is not None and agent_steps >= next_eval_step
             if "actor_loss" in logs_dict and (
-                (global_step % 100 == 0 and start_time is not None) or eval_due
+                (global_step - last_train_log_step >= 100 and start_time is not None) or eval_due
             ):
                 now = time.time()
                 sps = (agent_steps - last_log_agent_steps) / (now - last_log_time)
@@ -1086,6 +1100,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     **logs,
                 }
                 logger.log(logs, step=agent_steps)
+                last_train_log_step = global_step
                 all_logs.append(logs)
                 interval_received = 0
                 interval_valid = 0

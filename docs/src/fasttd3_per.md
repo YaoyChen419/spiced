@@ -59,3 +59,16 @@ The global-uniform control is not identical to the old ft sampler because its
 agent quotas and actual batch sizes differ.
 
 Only static source review was performed; no tests or training were run.
+
+## Collection interval
+
+Drive defaults to train_interval_agent_steps=65536. After learning_starts,
+received transition slots accumulate until a training block is due; excess
+credit is retained. Collection and replay insertion continue on every return.
+Set the interval to 0 to restore training after each return.
+With batch_size=32768, num_updates=2 and policy_frequency=2, a block performs
+two critic updates and one actor update, giving nominal sample-to-collection
+ratios of 1 and 0.5 respectively. Validity filtering changes effective ratios.
+PER sampling, networks, losses and target updates within each block are unchanged.
+Checkpoint/evaluation thresholds are serviced at the next training block.
+Learning-rate schedules retain their existing collection-iteration time axis.
