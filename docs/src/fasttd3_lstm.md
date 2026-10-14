@@ -152,3 +152,22 @@ statistics contribution, not every forward operation. This avoids variable-lengt
 packing and per-episode kernel launches. Neither LSTM throughput nor learning gains
 are established here.
 Only static source review was performed. No tests, imports or training were run.
+
+## Collection interval
+
+Drive defaults to train_interval_agent_steps=65536: after the existing
+learning_starts warm-up, accumulate received transition slots using the same
+count as agent_steps, then execute the existing training block. Excess credit
+is retained; collection and replay insertion continue on every return. A value
+of 0 restores training after every return. This counts received slots, not
+only transitions retained by the death filter.
+
+With batch 32768 and num_updates=2, each block still performs two critic
+updates and one actor update (policy_frequency=2), sampling the whole replay.
+The nominal critic sample-to-collection ratio becomes 1 and the actor ratio 0.5;
+PPO's joint actor/value update has ratio 1 for both. Padding and validity masks
+change effective ratios. Networks, PER, replay capacity and losses are unchanged.
+Target critics are still soft-updated after each critic update, so they update
+less often per collected slot. Checkpoint/evaluation thresholds are serviced at
+the next training block. Logging uses elapsed collection iterations rather than
+requiring the training block to land on an exact multiple of 100.
