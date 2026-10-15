@@ -168,6 +168,7 @@ class PufferDriveEnv:
                 "Drive truncated without providing FastTD3 final observations"
             )
         self.has_dones = bool(transition_terminals.any() or truncations.any())
+        sequence_ends_cpu = transition_terminals | truncations
 
         # Keep validity on the host, where the environment already produces done flags.
         self.agent_dead[agent_ids] |= terminals & ~truncations
@@ -199,6 +200,7 @@ class PufferDriveEnv:
             "transition": previous,
             "received_count": received_count,
             "valid_cpu": valid_cpu,
+            "sequence_ends_cpu": sequence_ends_cpu,
             "environment_infos": infos,
         }
         return observations, rewards, dones, info
@@ -229,6 +231,11 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         raise pufferlib.APIUsageError("train_interval_agent_steps must be a nonnegative integer")
     use_per_beta = use_per and per_beta_enabled
     if use_per:
+        length = train_config["per_sequence_length"]
+        if (type(length) is not int or length < 1
+                or train_config["buffer_size"] < length
+                or train_config["batch_size"] % length):
+            raise pufferlib.APIUsageError("PER requires positive sequence length <= capacity and batch_size divisible by it")
         if (train_config["agent"] != "fasttd3" or train_config["num_steps"] != 1
                 or train_config["batch_size"] <= 0 or train_config["buffer_size"] <= 0):
             raise pufferlib.APIUsageError("PER requires FastTD3, one-step replay, and positive batch/capacity")
@@ -489,7 +496,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             raise pufferlib.APIUsageError("PER requires symmetric observations on CUDA or CPU")
         per = PrioritizedReplay(
             num_workers, agents_per_worker, args.buffer_size, n_obs, n_act,
-            device, args.per_alpha, args.per_eps,
+            device, args.per_alpha, args.per_eps, args.per_sequence_length,
         )
     replay_buffers = [
         SimpleReplayBuffer(
@@ -633,8 +640,11 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             qf2_logprobs = F.log_softmax(qf2, dim=1)
             qf1_losses = -torch.sum(qf1_next_target_dist * qf1_logprobs, dim=1)
             qf2_losses = -torch.sum(qf2_next_target_dist * qf2_logprobs, dim=1)
-            if use_per_beta:
-                qf_loss = ((qf1_losses + qf2_losses) * data["weights"]).mean()
+            if use_per:
+                loss_weights = data["mask"].float()
+                if use_per_beta:
+                    loss_weights = loss_weights * data["weights"]
+                qf_loss = ((qf1_losses + qf2_losses) * loss_weights).sum() / data["mask"].sum().clamp_min(1)
             else:
                 qf_loss = qf1_losses.mean() + qf2_losses.mean()
             if use_per:
@@ -669,7 +679,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         logs_dict["qf_min"] = qf1_next_target_value.min().detach()
         if use_per:
             logs_dict["td_errors"] = td_errors.detach()
-            logs_dict["per_td_error"] = td_errors.mean()
+            logs_dict["per_td_error"] = (td_errors * data["mask"]).sum() / data["mask"].sum().clamp_min(1)
         return logs_dict
 
     def update_pol(data):
@@ -690,7 +700,13 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 qf_value = torch.minimum(qf1_value, qf2_value)
             else:
                 qf_value = (qf1_value + qf2_value) / 2.0
-            actor_loss = -(qf_value * data["weights"]).mean() if use_per_beta else -qf_value.mean()
+            if use_per:
+                loss_weights = data["mask"].float()
+                if use_per_beta:
+                    loss_weights = loss_weights * data["weights"]
+                actor_loss = -(qf_value * loss_weights).sum() / data["mask"].sum().clamp_min(1)
+            else:
+                actor_loss = -qf_value.mean()
 
         actor_optimizer.zero_grad(set_to_none=True)
         scaler.scale(actor_loss).backward()
@@ -734,6 +750,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             policy, mode="reduce-overhead" if use_cuda_graphs else None, dynamic=False
         )
         normalize_obs = torch.compile(obs_normalizer.forward, mode=None, dynamic=True)
+        if use_per and args.obs_normalization:
+            obs_normalizer.update_masked = torch.compile(obs_normalizer.update_masked, dynamic=True)
         normalize_critic_obs = torch.compile(critic_obs_normalizer.forward, mode=None, dynamic=True)
         if args.reward_normalization:
             update_stats = torch.compile(reward_normalizer.update_stats, mode=None, dynamic=True)
@@ -929,15 +947,19 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         expected_ids = worker_ids[:, None] * agents_per_worker + np.arange(agents_per_worker)
         if not np.array_equal(grouped_ids, expected_ids):
             raise RuntimeError("Replay requires complete, ordered PufferLib worker agent IDs")
-        for worker_id, worker_transition, worker_valid in zip(
+        for row, (worker_id, worker_transition, worker_valid) in enumerate(zip(
             worker_ids, transition.split(agents_per_worker),
             infos["valid_cpu"].reshape(-1, agents_per_worker),
-        ):
+        )):
             rb = replay_buffers[worker_id]
             valid_tensor = torch.from_numpy(worker_valid)
             rb.extend(worker_transition, valid=valid_tensor)
             if use_per:
-                per.record(int(worker_id), (rb.ptr - 1) % args.buffer_size, valid_tensor)
+                start = row * agents_per_worker
+                per.record(
+                    int(worker_id), (rb.ptr - 1) % args.buffer_size, valid_tensor,
+                    torch.from_numpy(infos["sequence_ends_cpu"][start:start + agents_per_worker]),
+                )
 
         obs = next_obs
         if envs.asymmetric_obs:
@@ -947,7 +969,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             collected_since_update += received
         if global_step > args.learning_starts and (
             train_interval == 0 or collected_since_update >= train_interval
-        ):
+        ) and (not use_per or per.valid_count > 0):
             # Preserve excess collection credit; each block keeps the original TD3 updates.
             if train_interval:
                 collected_since_update -= train_interval
@@ -986,10 +1008,17 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     data = data[sample_indices.to(device, non_blocking=True)]
                 if data.numel() == 0:
                     continue
-                data["observations"] = normalize_obs(data["observations"])
-                data["next"]["observations"] = normalize_obs(
-                    data["next"]["observations"]
-                )
+                if use_per and args.obs_normalization:
+                    for key in ("observations", ("next", "observations")):
+                        raw = data[key]
+                        obs_normalizer.update_masked(
+                            raw.reshape(-1, args.per_sequence_length, n_obs),
+                            data["mask"].reshape(-1, args.per_sequence_length),
+                        )
+                        data[key] = normalize_obs(raw, update=False)
+                else:
+                    data["observations"] = normalize_obs(data["observations"])
+                    data["next"]["observations"] = normalize_obs(data["next"]["observations"])
                 if envs.asymmetric_obs:
                     data["critic_observations"] = normalize_critic_obs(
                         data["critic_observations"]
@@ -1018,7 +1047,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 metrics = (graph_update_main if graph_update else update_main)(data)
                 if use_per:
                     # Consume graph-owned errors before a later graph can overwrite them.
-                    per.update(replay_indices, metrics.pop("td_errors"))
+                    per.update(replay_indices, metrics.pop("td_errors"), data["mask"])
                 logs_dict.update({
                     key: value.clone() if graph_update else value
                     for key, value in metrics.items()
@@ -1062,20 +1091,23 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                         "actor_grad_norm": logs_dict["actor_grad_norm"].mean(),
                         "critic_grad_norm": logs_dict["critic_grad_norm"].mean(),
                         "env_rewards": rewards.mean(),
-                        "buffer_rewards": raw_rewards.mean(),
+                        "buffer_rewards": ((raw_rewards * data["mask"]).sum() / data["mask"].sum().clamp_min(1)
+                                           if use_per else raw_rewards.mean()),
                         **_mean_environment_stats(environment_stats),
                     }
 
                     if use_per:
                         weight_ess = 1.0
                         if use_per_beta:
-                            weights = data["weights"]
+                            weights = data["weights"] * data["mask"]
                             weight_ess = weights.sum().square() / (
-                                weights.square().sum() * weights.numel()
+                                weights.square().sum() * data["mask"].sum().clamp_min(1)
                             )
                         logs.update({
                             "replay/beta": beta,
-                            "replay/valid_count": per.valid_count,
+                            "replay/segments_available": per.valid_count,
+                            "replay/segments": args.batch_size // args.per_sequence_length,
+                            "replay/learning_transitions": data["mask"].sum(),
                             "replay/td_error": logs_dict["per_td_error"],
                             "replay/weight_ess_fraction": weight_ess,
                         })

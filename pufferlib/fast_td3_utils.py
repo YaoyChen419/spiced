@@ -443,72 +443,98 @@ class SimpleReplayBuffer(nn.Module):
 
 
 class PrioritizedReplay:
-    """Global proportional PER; worker buffers write views of this storage.
-
-    Sampling and importance correction follow Schaul et al. (arXiv:1511.05952).
-    Priorities are powered masses; zero mass denotes an invalid or unwritten slot.
-    """
-
-    def __init__(self, num_workers, n_env, buffer_size, n_obs, n_act, device, alpha, eps):
-        shape = (num_workers, buffer_size, n_env)
+    """Proportional PER over completed per-agent segments; flat single-step training."""
+    def __init__(self, workers, agents, capacity, n_obs, n_act, device, alpha, eps, length=1):
+        shape = (workers, capacity, agents)
         self.storage = {
             name: torch.zeros((*shape, *features), device=device, dtype=dtype)
             for name, features, dtype in (
-                ("observations", (n_obs,), torch.float),
-                ("actions", (n_act,), torch.float),
-                ("rewards", (), torch.float),
-                ("dones", (), torch.long),
-                ("truncations", (), torch.long),
-                ("next_observations", (n_obs,), torch.float),
+                ("observations", (n_obs,), torch.float), ("actions", (n_act,), torch.float),
+                ("rewards", (), torch.float), ("dones", (), torch.long),
+                ("truncations", (), torch.long), ("next_observations", (n_obs,), torch.float),
             )
         }
         self.mass = torch.zeros(shape, device=device)
-        self.cumulative = torch.empty(self.mass.numel(), device=device, dtype=torch.float64)
-        self.slot_counts = [[0] * buffer_size for _ in range(num_workers)]
+        self.segment_lengths = torch.zeros(shape, device=device, dtype=torch.long)
+        # Environment validity/boundaries already reside on CPU. Never copy sampled GPU indices back.
+        self.ready = torch.zeros(shape, dtype=torch.bool)
+        self.starts = torch.zeros(workers, agents, dtype=torch.long)
+        self.lengths = torch.zeros_like(self.starts)
         self.valid_count = 0
         self.max_mass = torch.ones((), device=device)
-        self.alpha = alpha
-        self.eps = eps
+        self.cumulative = (torch.empty(self.mass.numel(), device=device, dtype=torch.float64)
+                           if alpha > 0 else None)
+        self.agents, self.capacity, self.length = agents, capacity, length
+        self.alpha, self.eps = alpha, eps
+        self.learn_offsets = torch.arange(length, device=device)
+
+    def _finish(self, worker, selected):
+        agents = selected.nonzero().flatten()
+        if not agents.numel():
+            return
+        slots = self.starts[worker, agents]
+        self.ready[worker, slots, agents] = True
+        self.valid_count += agents.numel()
+        device_agents = agents.to(self.mass.device)
+        device_slots = slots.to(self.mass.device)
+        self.segment_lengths[worker, device_slots, device_agents] = self.lengths[worker, agents].to(self.mass.device)
+        self.mass[worker, device_slots, device_agents] = self.max_mass
+        self.lengths[worker, agents] = 0
 
     @torch.no_grad()
-    def record(self, worker, slot, valid):
-        # Validity already lives on CPU; counting does not synchronize CUDA.
-        count = int(valid.sum().item())
-        self.valid_count += count - self.slot_counts[worker][slot]
-        self.slot_counts[worker][slot] = count
-        self.mass[worker, slot].copy_(
-            valid.to(self.mass.device, non_blocking=True) * self.max_mass
-        )
+    def record(self, worker, slot, valid, ends):
+        self._finish(worker, ~valid & (self.lengths[worker] > 0))
+        self.valid_count -= int(self.ready[worker, slot].sum())
+        self.ready[worker, slot].zero_()
+        self.mass[worker, slot].zero_()
+        self.segment_lengths[worker, slot].zero_()
+        new = valid & (self.lengths[worker] == 0)
+        self.starts[worker, new] = slot
+        self.lengths[worker] += valid.long()
+        self._finish(worker, valid & (ends | (self.lengths[worker] == self.length)))
 
     @torch.no_grad()
     def sample(self, out, beta):
-        # None disables importance correction without changing the sampled indices.
-        mass = self.mass.view(-1)
-        # FP64 accumulation preserves small positive probabilities over a large pool.
-        torch.cumsum(mass, dim=0, dtype=torch.float64, out=self.cumulative)
-        total = self.cumulative[-1]
-        draws = torch.rand(out.numel(), device=mass.device, dtype=torch.float64) * total
-        draws.clamp_(max=torch.nextafter(total, torch.zeros_like(total)))
-        indices = torch.searchsorted(self.cumulative, draws, right=True)
+        count = out.numel() // self.length
+        mass = self.mass.flatten()
+        if self.alpha > 0:
+            torch.cumsum(mass, 0, dtype=torch.float64, out=self.cumulative)
+            total = self.cumulative[-1]
+            draws = torch.rand(count, device=mass.device, dtype=torch.float64) * total
+            draws.clamp_(max=torch.nextafter(total, torch.zeros_like(total)))
+            anchors = torch.searchsorted(self.cumulative, draws, right=True)
+        else:
+            candidates = self.ready.flatten().nonzero().flatten()
+            anchors = candidates[torch.randint(candidates.numel(), (count,))].to(mass.device)
+        workers = anchors // (self.capacity * self.agents)
+        agents = anchors % self.agents
+        slots = anchors // self.agents % self.capacity
+        lengths = self.segment_lengths.flatten()[anchors, None]
+        mask = self.learn_offsets < lengths
+        # Repeat the last valid transition for padding; never read overwritten/unwritten tails.
+        times = slots[:, None] + torch.minimum(self.learn_offsets, lengths - 1)
+        indices = ((workers * self.capacity * self.agents + agents)[:, None]
+                   + times.remainder(self.capacity) * self.agents).flatten()
         for name, storage in self.storage.items():
             key = (name if name in ("observations", "actions") else
                    ("next", "observations" if name == "next_observations" else name))
             torch.index_select(storage.flatten(0, 2), 0, indices, out=out[key])
         out["next", "effective_n_steps"].fill_(1)
+        out["mask"] = mask.flatten()
         if beta is not None:
-            probabilities = mass[indices].double() / total
-            out["weights"] = (self.valid_count * probabilities).pow(-beta).float()
-        return out, indices
+            probabilities = (mass[anchors].double() / total if self.alpha > 0 else
+                             torch.full((count,), 1 / self.valid_count, device=mass.device, dtype=torch.float64))
+            out["weights"] = (self.valid_count * probabilities).pow(-beta).float().repeat_interleave(self.length)
+        return out, anchors
 
     @torch.no_grad()
-    def update(self, indices, errors):
-        mass = (errors.float().clamp_min(0) + self.eps).pow(self.alpha)
+    def update(self, indices, errors, mask):
+        # PPO-style aggregation: sum absolute TD residuals over the valid segment.
+        priorities = (errors.float() * mask).reshape(-1, self.length).sum(1)
+        mass = (priorities.clamp_min(0) + self.eps).pow(self.alpha)
         mass = torch.where(torch.isfinite(mass), mass, self.max_mass)
         self.max_mass.copy_(torch.maximum(self.max_mass, mass.max()))
-        # Duplicate samples are merged by max; include_self=False replaces old scores.
-        self.mass.view(-1).scatter_reduce_(
-            0, indices, mass, reduce="amax", include_self=False
-        )
+        self.mass.flatten().scatter_reduce_(0, indices, mass, reduce="amax", include_self=False)
 
 
 class EmpiricalNormalization(nn.Module):
@@ -589,6 +615,21 @@ class EmpiricalNormalization(nn.Module):
             batch_mean = torch.mean(x, dim=0, keepdim=True)
             batch_var = torch.var(x, dim=0, keepdim=True, unbiased=False)
 
+        self._update_moments(batch_mean, batch_var, global_batch_size)
+
+    @torch.no_grad()
+    def update_masked(self, x, mask):
+        """Single-device masked statistics without dynamic nonzero/gather copies."""
+        if self.until is not None and self.count >= self.until:
+            return
+        count = mask.sum()
+        axes = tuple(range(mask.ndim))
+        weights = mask.unsqueeze(-1)
+        mean = (x * weights).sum(axes).unsqueeze(0) / count
+        variance = ((x - mean).square() * weights).sum(axes).unsqueeze(0) / count
+        self._update_moments(mean, variance, count)
+
+    def _update_moments(self, batch_mean, batch_var, global_batch_size):
         new_count = self.count + global_batch_size
 
         # Update mean
