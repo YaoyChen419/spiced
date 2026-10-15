@@ -23,6 +23,7 @@ class SimpleReplayBuffer(nn.Module):
         gamma: float = 0.99,
         device=None,
         valid_device=None,
+        shared_storage=None,
     ):
         """
         A simple replay buffer that stores transitions in a circular buffer.
@@ -49,18 +50,22 @@ class SimpleReplayBuffer(nn.Module):
 
         time_major = n_steps == 1 and not asymmetric_obs
 
-        def allocate(*shape, dtype=torch.float):
-            # SB3's [time, env, ...] layout makes each collected step contiguous.
+        if shared_storage is not None and not time_major:
+            raise ValueError("Shared replay storage requires one-step symmetric observations")
+
+        def allocate(name, *shape, dtype=torch.float):
+            # Shared storage owns the same [time, env, ...] layout, without a second allocation.
             leading = (buffer_size, n_env) if time_major else (n_env, buffer_size)
-            storage = torch.zeros((*leading, *shape), device=device, dtype=dtype)
+            storage = (shared_storage[name] if shared_storage is not None else
+                       torch.zeros((*leading, *shape), device=device, dtype=dtype))
             return storage.transpose(0, 1) if time_major else storage
 
-        self.observations = allocate(n_obs)
-        self.actions = allocate(n_act)
-        self.rewards = allocate()
-        self.dones = allocate(dtype=torch.long)
-        self.truncations = allocate(dtype=torch.long)
-        self.next_observations = allocate(n_obs)
+        self.observations = allocate("observations", n_obs)
+        self.actions = allocate("actions", n_act)
+        self.rewards = allocate("rewards")
+        self.dones = allocate("dones", dtype=torch.long)
+        self.truncations = allocate("truncations", dtype=torch.long)
+        self.next_observations = allocate("next_observations", n_obs)
         if asymmetric_obs:
             if self.playground_mode:
                 # Only store the privileged part of observations (n_critic_obs - n_obs)
@@ -437,6 +442,75 @@ class SimpleReplayBuffer(nn.Module):
         return out
 
 
+class PrioritizedReplay:
+    """Global proportional PER; worker buffers write views of this storage.
+
+    Sampling and importance correction follow Schaul et al. (arXiv:1511.05952).
+    Priorities are powered masses; zero mass denotes an invalid or unwritten slot.
+    """
+
+    def __init__(self, num_workers, n_env, buffer_size, n_obs, n_act, device, alpha, eps):
+        shape = (num_workers, buffer_size, n_env)
+        self.storage = {
+            name: torch.zeros((*shape, *features), device=device, dtype=dtype)
+            for name, features, dtype in (
+                ("observations", (n_obs,), torch.float),
+                ("actions", (n_act,), torch.float),
+                ("rewards", (), torch.float),
+                ("dones", (), torch.long),
+                ("truncations", (), torch.long),
+                ("next_observations", (n_obs,), torch.float),
+            )
+        }
+        self.mass = torch.zeros(shape, device=device)
+        self.cumulative = torch.empty(self.mass.numel(), device=device, dtype=torch.float64)
+        self.slot_counts = [[0] * buffer_size for _ in range(num_workers)]
+        self.valid_count = 0
+        self.max_mass = torch.ones((), device=device)
+        self.alpha = alpha
+        self.eps = eps
+
+    @torch.no_grad()
+    def record(self, worker, slot, valid):
+        # Validity already lives on CPU; counting does not synchronize CUDA.
+        count = int(valid.sum().item())
+        self.valid_count += count - self.slot_counts[worker][slot]
+        self.slot_counts[worker][slot] = count
+        self.mass[worker, slot].copy_(
+            valid.to(self.mass.device, non_blocking=True) * self.max_mass
+        )
+
+    @torch.no_grad()
+    def sample(self, out, beta):
+        # None disables importance correction without changing the sampled indices.
+        mass = self.mass.view(-1)
+        # FP64 accumulation preserves small positive probabilities over a large pool.
+        torch.cumsum(mass, dim=0, dtype=torch.float64, out=self.cumulative)
+        total = self.cumulative[-1]
+        draws = torch.rand(out.numel(), device=mass.device, dtype=torch.float64) * total
+        draws.clamp_(max=torch.nextafter(total, torch.zeros_like(total)))
+        indices = torch.searchsorted(self.cumulative, draws, right=True)
+        for name, storage in self.storage.items():
+            key = (name if name in ("observations", "actions") else
+                   ("next", "observations" if name == "next_observations" else name))
+            torch.index_select(storage.flatten(0, 2), 0, indices, out=out[key])
+        out["next", "effective_n_steps"].fill_(1)
+        if beta is not None:
+            probabilities = mass[indices].double() / total
+            out["weights"] = (self.valid_count * probabilities).pow(-beta).float()
+        return out, indices
+
+    @torch.no_grad()
+    def update(self, indices, errors):
+        mass = (errors.float().clamp_min(0) + self.eps).pow(self.alpha)
+        mass = torch.where(torch.isfinite(mass), mass, self.max_mass)
+        self.max_mass.copy_(torch.maximum(self.max_mass, mass.max()))
+        # Duplicate samples are merged by max; include_self=False replaces old scores.
+        self.mass.view(-1).scatter_reduce_(
+            0, indices, mass, reduce="amax", include_self=False
+        )
+
+
 class EmpiricalNormalization(nn.Module):
     """Normalize mean and variance of values based on empirical values."""
 
@@ -808,6 +882,7 @@ def save_params(
     save_path,
     agent_steps=None,
     full_args=None,
+    critic_updates=None,
 ):
     """Save model parameters and training configuration to disk."""
 
@@ -836,6 +911,8 @@ def save_params(
         "global_step": global_step,
         "agent_steps": agent_steps,
     }
+    if critic_updates is not None:
+        save_dict["critic_updates"] = critic_updates
     if full_args is not None:
         save_dict["full_args"] = full_args
     torch.save(save_dict, save_path, _use_new_zipfile_serialization=True)
