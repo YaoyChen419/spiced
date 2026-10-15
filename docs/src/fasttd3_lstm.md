@@ -1,108 +1,105 @@
 # Recurrent FastTD3 on SPiCED
 
-## Scope and references
+## Scope
 
-This branch retains FastTD3's observation MLPs, independent actor/twin Q networks,
+FastTD3 retains its observation MLPs, independent actor/twin Q networks,
 distributional single-step TD target, clipped double Q selection, target action
 smoothing, exploration, optimizers, delayed actor updates and target-Q soft updates.
-There is no target actor, PPO loss, GAE or added n-step return.
+There is no target actor, PPO loss, GAE or n-step return.
 
-SPiCED models.LSTMWrapper supplies the observation-only memory interface, shared
-LSTM/LSTMCell weights, cell inference, fused sequence training and zero initial
-training state. The local ppo-continue baseline uses sequence length 32 and a
-collection rollout of 524288 slots. See pufferlib/models.py and pufferlib/pufferl.py
-on that baseline. Independent recurrent critic histories also follow the design
-of twni2016/pomdp-baselines (https://proceedings.mlr.press/v162/ni22a.html).
+SPiCED LSTMWrapper supplies observation-only memory, shared LSTM/LSTMCell weights,
+cell inference, fused sequence training and zero initial training states. The local
+ppo-continue baseline uses a 32-step backpropagation horizon. This revision does not
+claim to reproduce its collector reset rule: PPO's long-rollout collector memory
+and zero-state minibatches are not automatically consistent with recurrent Q
+bootstrapping. The earlier 524288-slot global memory reset is removed.
 
-## Memory and collection
+## One memory boundary rule
 
-Defaults are rnn_sequence_length=32, rnn_burn_in=0 and
-rnn_rollout_agent_steps=524288. The retained burn-in option must be zero; obsolete
-commands requesting burn-in fail explicitly rather than silently changing meaning.
-LSTM input/hidden size remains 256 by default. No stored actor state is used to
-initialize critics. Actor, online Q1/Q2 and target Q1/Q2 remain independent.
+Defaults remain rnn_sequence_length=32 and rnn_burn_in=0. Each agent now starts
+collection and replay fragments from zero memory, carries memory through at most
+32 consecutive valid transitions, and starts the following fragment from zero.
+True termination, truncation and invalid observations also clear its memory.
+Counters are indexed by persistent global agent IDs, not asynchronous batch rows.
+The old rnn_rollout_agent_steps configuration is removed; do not pass it on the CLI.
 
-Collection uses per-agent memory indexed by persistent global agent ID. As in
-SPiCED, each worker tracks 32-step segments; once the rollout has accumulated
-524288 / 32 completed agent segments, all collector memories and segment counters
-are cleared before the next inference. This counts nominal completed segments,
-not only live agents. Initial asynchronous observations without a preceding action
-are not replay transitions. Rollout-start markers travel with each pending action,
-so late worker returns cannot assign an old transition to a new rollout.
+Collection remembers observation validity with each pending action. A transition
+whose input observation was invalid is excluded, even if its returned observation
+is valid. The next valid fragment begins from zero. Invalid observations do not
+advance the agent's memory counter or update collection normalization statistics.
+Worker returns still pair pending observations/actions using exact agent IDs.
 
-FastTD3 additionally keeps explicit terminal/truncation memory resets and ends
-replay fragments there. This is a deliberate adaptation: SPiCED's inspected PPO
-wrapper does not reset its cell on each done, while TD targets must preserve the
-old scene's final observation and must not join it to reset-scene history. Ordinary
-32-step training boundaries do not clear live collector memory. Collector memory
-can therefore span more than one training segment, as in the PPO baseline.
+Replay publishes each completed non-overlapping 32-step segment, or a shorter
+terminal/truncation/validity-gap fragment. Each actor and each Q replays that fragment
+from its own zero h/c. Current features receive observations s_0 through s_(T-1);
+targets additionally consume each transition's stored successor observation.
+No hidden-state detach occurs inside the gradient-bearing fragment. Padding is
+excluded from losses, priorities and normalization statistics. Dense kernels still
+process padded positions, which repeat the last valid transition rather than
+reading unrelated or unwritten replay slots.
 
-This alignment does not make off-policy replay identical to PPO: online parameters
-and observation statistics can change during collection, and old experience was
-collected with old parameters. Existing observation-normalization updates are
-retained; this change does not claim to eliminate representation drift or guarantee
-identical historical hidden states. Training starts from zero rather than borrowing
-stale collector states, following the selected PPO training rule.
+This explicitly bounds memory to the configured segment length. It is a behavior
+change made to align collection, replay initialization and target memory boundaries,
+not a guarantee of better learning. Collector hidden states can still reflect older
+network parameters/statistics between online updates. The original normalization
+update behavior is retained; no full-episode history recomputation is introduced.
 
-## Replay and learning
+## TD target at the boundary
 
-Each worker/agent publishes non-overlapping segments only after 32 valid transitions,
-a terminal/truncation, a validity gap or a collection-rollout boundary closes them.
-Boundary fragments may be shorter and are right-padded. A validity gap ends the
-previous fragment before the missing transition. No growing segment is sampled.
-A published segment stays immutable; overwriting its first slot removes it from
-sampling before the overwritten data can be used. Capacity must be at least the
-sequence length. Replay remains GPU-resident, with worker views of shared storage;
-only small segment bookkeeping uses CPU environment flags.
+Inside a fragment, targets use the T+1 history and successor features shifted by
+one position. At the final transition of a full 32-step fragment, the policy will
+reset memory before processing the successor. The target therefore replaces only
+that successor action and target-Q features with their zero-state equivalents.
+Existing shared-weight LSTMCells compute one additional tail state per segment for
+the actor and each target Q, without another full sequence pass. The rest of the
+sequence is unchanged; target noise is added after the action replacement.
 
-Every online/target sequence forward starts with zero h/c. A T+1 observation history
-supplies current and successor recurrent features for the original one-step TD target.
-The final observation is consumed before ending a fragment; bootstrap is disabled
-for true termination, retained for ordinary truncation. Masked padding contributes
-neither loss nor observation-normalization statistics. Backpropagation stops at the
-sampled fragment boundary. Fused dense LSTM still computes padded positions.
+True terminals still have zero bootstrap. Ordinary time-limit truncation uses the
+old scene's final observation, not the reset scene's observation. A short truncated
+fragment continues its old history for that bootstrap; if a timeout coincides with
+a full memory horizon, the zero-memory continuation also applies to the old scene's
+final observation. Memory resets are not incorrectly treated as reward termination.
 
-Batch 32768 and length 32 give 1024 sampled segments. Short fragments reduce the
-valid transition count. This is not 32-step reward bootstrapping. Actor updates
-recompute online Q histories after the critic optimizer step, since Q parameters
-changed. No burn-in tensors, burn-in cell loops or actor burn-in cache remain.
+Actor updates retain the Q-to-action gradient and backpropagate through their own
+encoder/LSTM. Online Q histories are recomputed after the critic optimizer step;
+Q parameters are frozen during actor optimization. Target construction stays under
+no_grad. No learned representations are cached across parameter updates.
 
-## Optional PER
+## Evaluation and checkpoints
 
-SequenceReplay serves both uniform and prioritized completed-segment sampling.
-Uniform mode samples all published segments equally using CPU eligibility indices;
-it adds no GPU prefix scan. PER uses proportional GPU sampling and
-p = 0.9 * max(e_t) + 0.1 * mean(e_t), where e_t averages the two absolute expected-Q
-TD errors. This aggregation follows SEED RL R2D2:
-https://github.com/google-research/seed_rl/blob/master/agents/r2d2/learner.py
+recurrent_action uses the same per-agent horizon and environment-reset rule as the
+collector. The actor's horizon is reconstructed from the checkpoint sequence length;
+loading a policy with a different training horizon raises a configuration error.
+The weight shapes are unchanged, but old checkpoints were trained under different
+memory semantics. Start a fresh comparison run; loading old weights is not evidence
+that the previous training semantics were repaired.
 
-Newly published segments start at maximum priority. After that, only their measured
-TD errors update priorities; new collection does not reset existing segment
-priorities. Duplicate samples merge their priority by maximum. Alpha zero is uniform
-published-segment sampling. Beta disabled skips importance weights entirely; enabled
-weights (N * P(i))**(-beta) multiply actor and critic step losses as before. N is the
-number of published segments. Valid-step loss normalization means this is not an
-exact unbiased uniform-transition estimator for variable-length fragments. PER does
-not importance-correct observation-normalization statistics.
+## Replay, PER and scheduling
 
-    --train.prioritized-replay True --train.per-alpha 0.4
-    --train.per-beta-enabled False
+Replay stays GPU-resident with shared worker views. Finished segments alone are
+eligible; overwriting a segment's first slot removes it. Batch 32768 and length 32
+sample 1024 fragments. Short fragments reduce the valid learning count. This is
+still single-step TD, not a 32-step reward target.
 
-## Scheduling and execution
+PER remains optional. The existing R2D2-style priority rule is retained:
+0.9 * maximum valid twin-Q error + 0.1 * mean valid twin-Q error. No switch to the
+ft-per branch's summed-error priority is included. Beta disabled skips importance
+weights; enabled weights apply to actor and critic as before. Variable fragment
+lengths with valid-step loss normalization are not an exactly unbiased estimator
+of uniform transition learning. No normalization-statistics correction is added.
 
-Drive retains train_interval_agent_steps=65536: after learning_starts, received slots
-accumulate and the existing block executes when due and a published segment exists.
-Excess credit is retained. Batch 32768, num_updates=2, policy_frequency=2 still mean
-two critic updates and one actor update per block. Interval 0 restores training on
-every return once samples exist. Save/evaluation thresholds are serviced at training
-blocks; learning-rate schedules keep their prior collection-iteration axis.
+Drive retains train_interval_agent_steps=65536, num_updates=2 and
+policy_frequency=2. Collection/replay insertion continue at each return. Learning
+waits for a completed fragment and retains excess collection credit. No update
+schedule or learning-rate tuning is included in this memory repair. Use the default
+2/2 actor-delay configuration; that branch's general delay-counter limitation is
+unchanged. Logging includes replay/segments_available and replay/learning_transitions.
 
-Disable recurrence with --rnn-name None; sequence PER must also be disabled.
-Feed-forward networks and sampling retain their previous path. Recurrent updates
-retain default compilation around native cuDNN LSTM; cell inference retains
-reduce-overhead. No forced CUDA Graph disable is introduced. Persistent CUDA gradient
-buffers and their static-address annotations remain in place.
+## References and review limits
+
+SPiCED source: pufferlib/models.py and pufferlib/pufferl.py on ppo-continue.
+Separate recurrent actor/critic histories: https://proceedings.mlr.press/v162/ni22a.html
+Priority aggregation: https://github.com/google-research/seed_rl/blob/master/agents/r2d2/learner.py
 
 Only static source/diff review was performed. No tests, imports, compilation checks
-or training were run. Runtime correctness, throughput and learning gains are not
-established by this review. New comparison runs should start without an old checkpoint.
+or training were run. Runtime correctness, speed and learning gains are unverified.

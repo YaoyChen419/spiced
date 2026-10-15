@@ -1855,6 +1855,7 @@ def load_fasttd3_policy(args, vecenv, env_name=""):
         sim_dimension=checkpoint_args["sim_dimension"],
         seq_len=checkpoint_args["actor_seq_len"],
         device=device,
+        **({"memory_horizon": checkpoint_args["rnn_sequence_length"]} if recurrent else {}),
     )
     actor.load_state_dict(actor_state)
     actor.eval()

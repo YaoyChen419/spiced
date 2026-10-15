@@ -28,7 +28,7 @@ class ObservationMemory(nn.Module):
             else:
                 nn.init.orthogonal_(parameter)
 
-    def step(self, observations, state):
+    def step(self, observations, state=None):
         return self.cell(self.encoder(observations), state)
 
     def sequence(self, observations):
@@ -44,8 +44,9 @@ class ObservationMemory(nn.Module):
 
 
 class RecurrentActor(Actor):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, memory_horizon=32, **kwargs):
         super().__init__(*args, **kwargs)
+        self.memory_horizon = memory_horizon
         size = self.net[2].out_features
         self.hidden_size = size
         self.memory = ObservationMemory(self.net, size, size, self.device)
@@ -151,11 +152,8 @@ class SequenceReplay:
         self.lengths[worker, agents] = 0
 
     @torch.no_grad()
-    def record(self, worker, ptr, valid, ends, rollout_start):
+    def record(self, worker, ptr, valid, ends):
         slot = (ptr - 1) % self.capacity
-        # Close a previous rollout's partial segment before its first new action arrives.
-        if rollout_start:
-            self._finish(worker, self.lengths[worker] > 0)
         self._finish(worker, ~valid & (self.lengths[worker] > 0))
         self.valid_count -= int(self.ready[worker, slot].sum())
         self.ready[worker, slot].zero_()
@@ -184,9 +182,10 @@ class SequenceReplay:
         workers = anchors // (self.capacity * self.agents)
         agents = anchors % self.agents
         slots = anchors // self.agents % self.capacity
-        times = slots[:, None] + self.learn_offsets
+        lengths = self.segment_lengths.flatten()[anchors, None]
+        times = slots[:, None] + torch.minimum(self.learn_offsets, lengths - 1)
         indices = (workers * self.capacity * self.agents + agents)[:, None] + times.remainder(self.capacity) * self.agents
-        mask = self.learn_offsets < self.segment_lengths.flatten()[anchors, None]
+        mask = self.learn_offsets < lengths
         observations = self.storage["observations"].flatten(0, 2)
         torch.index_select(observations, 0, anchors, out=out["initial"])
         for name, storage_name in (("successors", "next_observations"), ("actions", "actions"),
@@ -227,11 +226,24 @@ def allocate_sequence_batch(count, length, n_obs, n_act, device):
 
 
 def recurrent_targets(actor, critic, data, gamma, policy_noise, noise_clip, disable_bootstrap):
-    # One T+1 history supplies both h_t and h_{t+1}; never reset before a terminal next_obs.
+    # Within a fragment, successor memory follows its current observation history.
     next_actions = actor.sequence(data, successor=True)
+    first, second = critic.sequence(data, successor=True)
+    # A full segment is also a policy-memory boundary: the following observation
+    # starts with zero h/c. Short timeouts instead keep the old-scene history.
+    reset_tail = data["mask"][:, -1, None]
+    tail_observations = data["states"][:, -1]
+    # Shared-weight cells handle one zero-state tail per segment, not another unroll.
+    zero_actor_features, _ = actor.memory.step(tail_observations)
+    zero_actions = actor.decode(zero_actor_features)
+    zero_first, _ = critic.qnet1.memory.step(tail_observations)
+    zero_second, _ = critic.qnet2.memory.step(tail_observations)
+    # Target construction runs under no_grad; replace only the final state/action.
+    next_actions[:, -1] = torch.where(reset_tail, zero_actions, next_actions[:, -1])
+    first[:, -1] = torch.where(reset_tail, zero_first, first[:, -1])
+    second[:, -1] = torch.where(reset_tail, zero_second, second[:, -1])
     noise = (torch.randn_like(next_actions) * policy_noise).clamp(-noise_clip, noise_clip)
     next_actions = (next_actions + noise).clamp(-1, 1)
-    first, second = critic.sequence(data, successor=True)
     logits = critic.values((first[:, 1:], second[:, 1:]), next_actions)
     dones = data["dones"].flatten().bool()
     truncations = data["truncations"].flatten().bool()
@@ -247,12 +259,16 @@ def recurrent_action(policy, observations, state, resets=None):
     if "memory" not in state:
         state["memory"] = (observations.new_zeros(observations.shape[0], policy.hidden_size),
                            observations.new_zeros(observations.shape[0], policy.hidden_size))
-    memory = state["memory"]
+        state["memory_steps"] = torch.zeros(observations.shape[0], device=observations.device, dtype=torch.long)
+    steps = state["memory_steps"]
     if resets is not None:
-        keep = ~torch.as_tensor(resets, device=observations.device, dtype=torch.bool).reshape(-1, 1)
-        memory = tuple(value * keep for value in memory)
+        steps = torch.where(torch.as_tensor(resets, device=steps.device, dtype=torch.bool).reshape(-1), 0, steps)
+    keep = (steps != 0)[:, None]
+    memory = tuple(value * keep for value in state["memory"])
     action, state["memory"] = policy(observations, memory)
+    state["memory_steps"] = (steps + 1) % policy.memory_horizon
     return action
+
 
 
 @torch.no_grad()
