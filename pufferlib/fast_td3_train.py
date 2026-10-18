@@ -695,14 +695,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         logs_dict["critic_grad_norm"] = critic_grad_norm.detach()
         logs_dict["qf_loss"] = qf_loss.detach()
         logs_dict["qf_max"] = qf1_next_target_value.max().detach()
-        valid_q1_targets = (qf1_next_target_value.masked_fill(~data["mask"].bool(), float("inf"))
-                            if use_segments else qf1_next_target_value)
-        logs_dict["qf_min"] = valid_q1_targets.min().detach()
-        # Summarize the targets used by the critic loss only when emitting logs.
-        logs_dict["_td_target_values"] = (
-            torch.minimum(qf1_next_target_value, qf2_next_target_value)
-            if args.use_cdq else torch.stack((qf1_next_target_value, qf2_next_target_value))
-        ).detach()
+        logs_dict["qf_min"] = qf1_next_target_value.min().detach()
         if use_per:
             logs_dict["td_errors"] = td_errors.detach()
             logs_dict["per_td_error"] = (td_errors * data["mask"]).sum() / data["mask"].sum().clamp_min(1)
@@ -1131,18 +1124,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 sps = (agent_steps - last_log_agent_steps) / (now - last_log_time)
                 pbar.set_description(f"{sps: 4.4f} sps, " + desc)
                 with torch.no_grad():
-                    target_values = logs_dict["_td_target_values"].float()
-                    if use_segments:
-                        target_values = target_values[..., data["mask"].bool()]
-                    target_values = target_values.reshape(-1)
-                    target_quantiles = torch.quantile(
-                        target_values, target_values.new_tensor([0.05, 0.50, 0.95])
-                    )
                     logs = {
-                        "td_target_mean": target_values.mean(),
-                        "td_target_p05": target_quantiles[0],
-                        "td_target_p50": target_quantiles[1],
-                        "td_target_p95": target_quantiles[2],
                         "actor_loss": logs_dict["actor_loss"].mean(),
                         "qf_loss": logs_dict["qf_loss"].mean(),
                         "qf_max": logs_dict["qf_max"].mean(),
