@@ -40,7 +40,31 @@ def sequence_features(memory, data, successor=False):
     states = (data['_successor_states'] if successor else
               data['observations'].reshape(-1, length, data['observations'].shape[-1]))
     output = memory.sequence(states)
+    if successor and '_successor_indices' in data:
+        indices = data['_successor_indices'].unsqueeze(-1).expand(-1, -1, output.shape[-1])
+        return output.gather(1, indices)
     return output[:, 1:] if successor else output
+
+
+@torch.no_grad()
+def replay_successor_history(replay, anchors):
+    """Replay the forward observations needed for n-step targets, from the segment origin."""
+    workers = anchors // (replay.capacity * replay.agents)
+    agents = anchors % replay.agents
+    starts = anchors // replay.agents % replay.capacity
+    offsets = torch.arange(replay.length + replay.n_steps - 1, device=anchors.device)
+    times = (starts[:, None] + offsets) % replay.capacity
+    rows, columns = workers[:, None], agents[:, None]
+    available = (replay.latest_slots[workers] - starts) % replay.capacity + 1
+    valid = replay.valid[rows, times, columns] & (offsets < available[:, None])
+    ends = replay.storage['dones'][rows, times, columns].bool()
+    ends |= replay.storage['truncations'][rows, times, columns].bool()
+    continues = valid & ~ends
+    prefix = torch.cat((torch.ones_like(continues[:, :1]), continues[:, :-1]), dim=1)
+    lengths = (valid & prefix.long().cumprod(dim=1).bool()).sum(dim=1)
+    # Repeat the last valid successor after a boundary; selected targets never use that tail.
+    times = (starts[:, None] + torch.minimum(offsets, lengths[:, None] - 1)) % replay.capacity
+    return replay.storage['next_observations'][rows, times, columns]
 
 
 class RecurrentActor(Actor):
