@@ -74,3 +74,28 @@ uniform/PER, beta on/off, poisoned padding, checkpoints and CUDA BF16/compile.
 A separate pinned-base audit compares actual MLP training weights, targets,
 normalizers and PER priorities exactly with ft-per. Training deployment is the
 user's RTX4090 24GB; local checks establish semantics, not learning convergence.
+
+## Execution-only optimizations
+
+Target C51 projection disables compilation only for the indexed accumulation
+helper. The encoder, heads, softmax and bin calculations remain traceable.
+The previous recursive=False wrapper did allow child forwards to compile;
+it did not force all target networks into eager execution.
+
+Object preparation computes masks and category indices from raw observations
+before any AMP rounding. One-hot values are created directly in the destination
+dtype using zeros/scatter, without an int64 one-hot intermediate. AMP training
+prepares continuous object inputs once in the Linear autocast dtype; replay,
+MLP normalization and boolean masks retain their original types and semantics.
+Full-precision preparation remains available when AMP is disabled.
+
+Native LayerNorm is retained. Explicitly casting its output before autocast
+Linear produced the same dispatched operators as the existing path, so that
+wrapper was not adopted as a performance optimization. No speedup or 4090 SPS
+ceiling is inferred from static byte-count estimates.
+
+Run execution regression checks together with the integration suite:
+
+```
+FASTTD3_CUDA_TESTS=1 python -m unittest tests.test_fast_td3_drive_execution tests.test_fast_td3_drive_encoder tests.test_fast_td3_normalization -v
+```

@@ -130,8 +130,6 @@ class DistributionalQNetwork(nn.Module):
         objects=None,
     ) -> torch.Tensor:
         delta_z = (self.v_max - self.v_min) / (self.num_atoms - 1)
-        batch_size = rewards.shape[0]
-
         target_z = (
             rewards.unsqueeze(1)
             + bootstrap.unsqueeze(1) * discount.unsqueeze(1) * q_support
@@ -149,6 +147,13 @@ class DistributionalQNetwork(nn.Module):
         u = torch.where(u_mask, u + 1, u)
 
         next_dist = F.softmax(self.forward(obs, actions, objects=objects), dim=1)
+        return self._scatter_projection(next_dist, b, l, u)
+
+    def _scatter_projection(self, next_dist, b, l, u):
+        # Isolate C51's indexed accumulation so target forward and bin
+        # calculations remain in the compiled graph.
+        batch_size = next_dist.shape[0]
+        device = next_dist.device
         proj_dist = torch.zeros_like(next_dist)
         offset = (
             torch.linspace(

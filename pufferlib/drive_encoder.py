@@ -61,7 +61,7 @@ class DriveEncoder(nn.Module):
             layer_init(nn.Linear(3 * input_size, hidden_size)),
         )
 
-    def prepare_observations(self, observations):
+    def prepare_observations(self, observations, dtype=None):
         if observations.ndim != 2 or observations.shape[1] != self.observation_size:
             raise ValueError("Drive encoder expects a flat [batch, observation_size] tensor")
         partner_end = self.ego_dim + self.max_partner_objects * self.partner_features
@@ -74,9 +74,17 @@ class DriveEncoder(nn.Module):
         # category 0 and objects on either coordinate axis are valid.
         partner_mask = partners.ne(0).any(-1)
         road_mask = roads.ne(0).any(-1)
-        onehot = F.one_hot(roads[..., -1].long(), num_classes=7).to(roads.dtype)
-        roads = torch.cat((roads[..., :-1], onehot), dim=-1)
-        return ego, partners, roads, partner_mask, road_mask
+        # Parse categories and masks before AMP rounding. Linear already casts
+        # these continuous inputs to the autocast dtype on every forward.
+        if dtype is None:
+            device_type = observations.device.type
+            dtype = (torch.get_autocast_dtype(device_type)
+                     if torch.is_autocast_enabled(device_type) else observations.dtype)
+        categories = roads[..., -1:].long()
+        onehot = roads.new_zeros((*roads.shape[:-1], 7), dtype=dtype)
+        onehot.scatter_(-1, categories, 1)
+        roads = torch.cat((roads[..., :-1].to(dtype), onehot), dim=-1)
+        return ego.to(dtype), partners.to(dtype), roads, partner_mask, road_mask
 
     @staticmethod
     def masked_max(features, mask):

@@ -768,12 +768,11 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         torch._foreach_add_(tgt_ps, src_ps, alpha=tau)
 
     if args.compile:
-        # Skip native projection frames while allowing target MLP forwards to compile.
-        for module in (qnet_target, qnet_target.qnet1, qnet_target.qnet2):
-            projection = torch.compiler.disable(
-                module.projection.__func__, recursive=False
-            )
-            module.projection = projection.__get__(module, type(module))
+        # Only C51 indexed accumulation runs eagerly; target encoders,
+        # heads, softmax and bin calculations stay eligible for compilation.
+        for module in (qnet_target.qnet1, qnet_target.qnet2):
+            scatter = torch.compiler.disable(module._scatter_projection.__func__)
+            module._scatter_projection = scatter.__get__(module, type(module))
         # Native FastTD3 graphs apply only to unchanged, full replay batches.
         if use_cuda_graphs:
             graph_update_main = torch.compile(update_main, mode="reduce-overhead", dynamic=False)
@@ -1058,8 +1057,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 # Only parameter-free objects are shared; learned features are recomputed.
                 objects = next_objects = None
                 if prepare_observations is not None:
-                    objects = prepare_observations(data["observations"])
-                    next_objects = prepare_observations(data["next"]["observations"])
+                    objects = prepare_observations(data["observations"], dtype=amp_dtype if amp_enabled else None)
+                    next_objects = prepare_observations(data["next"]["observations"], dtype=amp_dtype if amp_enabled else None)
                 if use_per and normalize_mlp_obs:
                     for key in ("observations", ("next", "observations")):
                         raw = data[key]
