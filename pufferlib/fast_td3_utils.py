@@ -54,6 +54,7 @@ class SimpleReplayBuffer(nn.Module):
             raise ValueError("Shared replay storage requires one-step symmetric observations")
 
         def allocate(name, *shape, dtype=torch.float):
+            # Shared storage owns the same [time, env, ...] layout, without a second allocation.
             leading = (buffer_size, n_env) if time_major else (n_env, buffer_size)
             storage = (shared_storage[name] if shared_storage is not None else
                        torch.zeros((*leading, *shape), device=device, dtype=dtype))
@@ -441,6 +442,101 @@ class SimpleReplayBuffer(nn.Module):
         return out
 
 
+class PrioritizedReplay:
+    """Proportional PER over completed per-agent segments; flat single-step training."""
+    def __init__(self, workers, agents, capacity, n_obs, n_act, device, alpha, eps, length=1):
+        shape = (workers, capacity, agents)
+        self.storage = {
+            name: torch.zeros((*shape, *features), device=device, dtype=dtype)
+            for name, features, dtype in (
+                ("observations", (n_obs,), torch.float), ("actions", (n_act,), torch.float),
+                ("rewards", (), torch.float), ("dones", (), torch.long),
+                ("truncations", (), torch.long), ("next_observations", (n_obs,), torch.float),
+            )
+        }
+        self.mass = torch.zeros(shape, device=device)
+        self.segment_lengths = torch.zeros(shape, device=device, dtype=torch.long)
+        # Environment validity/boundaries already reside on CPU. Never copy sampled GPU indices back.
+        self.ready = torch.zeros(shape, dtype=torch.bool)
+        self.starts = torch.zeros(workers, agents, dtype=torch.long)
+        self.lengths = torch.zeros_like(self.starts)
+        self.valid_count = 0
+        self.max_mass = torch.ones((), device=device)
+        self.cumulative = (torch.empty(self.mass.numel(), device=device, dtype=torch.float64)
+                           if alpha > 0 else None)
+        self.agents, self.capacity, self.length = agents, capacity, length
+        self.alpha, self.eps = alpha, eps
+        self.learn_offsets = torch.arange(length, device=device)
+
+    def _finish(self, worker, selected):
+        agents = selected.nonzero().flatten()
+        if not agents.numel():
+            return
+        slots = self.starts[worker, agents]
+        self.ready[worker, slots, agents] = True
+        self.valid_count += agents.numel()
+        device_agents = agents.to(self.mass.device)
+        device_slots = slots.to(self.mass.device)
+        self.segment_lengths[worker, device_slots, device_agents] = self.lengths[worker, agents].to(self.mass.device)
+        self.mass[worker, device_slots, device_agents] = self.max_mass
+        self.lengths[worker, agents] = 0
+
+    @torch.no_grad()
+    def record(self, worker, slot, valid, ends):
+        self._finish(worker, ~valid & (self.lengths[worker] > 0))
+        self.valid_count -= int(self.ready[worker, slot].sum())
+        self.ready[worker, slot].zero_()
+        self.mass[worker, slot].zero_()
+        self.segment_lengths[worker, slot].zero_()
+        new = valid & (self.lengths[worker] == 0)
+        self.starts[worker, new] = slot
+        self.lengths[worker] += valid.long()
+        self._finish(worker, valid & (ends | (self.lengths[worker] == self.length)))
+
+    @torch.no_grad()
+    def sample(self, out, beta):
+        count = out.numel() // self.length
+        mass = self.mass.flatten()
+        if self.alpha > 0:
+            torch.cumsum(mass, 0, dtype=torch.float64, out=self.cumulative)
+            total = self.cumulative[-1]
+            draws = torch.rand(count, device=mass.device, dtype=torch.float64) * total
+            draws.clamp_(max=torch.nextafter(total, torch.zeros_like(total)))
+            anchors = torch.searchsorted(self.cumulative, draws, right=True)
+        else:
+            candidates = self.ready.flatten().nonzero().flatten()
+            anchors = candidates[torch.randint(candidates.numel(), (count,))].to(mass.device)
+        workers = anchors // (self.capacity * self.agents)
+        agents = anchors % self.agents
+        slots = anchors // self.agents % self.capacity
+        lengths = self.segment_lengths.flatten()[anchors, None]
+        mask = self.learn_offsets < lengths
+        # Repeat the last valid transition for padding; never read overwritten/unwritten tails.
+        times = slots[:, None] + torch.minimum(self.learn_offsets, lengths - 1)
+        indices = ((workers * self.capacity * self.agents + agents)[:, None]
+                   + times.remainder(self.capacity) * self.agents).flatten()
+        for name, storage in self.storage.items():
+            key = (name if name in ("observations", "actions") else
+                   ("next", "observations" if name == "next_observations" else name))
+            torch.index_select(storage.flatten(0, 2), 0, indices, out=out[key])
+        out["next", "effective_n_steps"].fill_(1)
+        out["mask"] = mask.flatten()
+        if beta is not None:
+            probabilities = (mass[anchors].double() / total if self.alpha > 0 else
+                             torch.full((count,), 1 / self.valid_count, device=mass.device, dtype=torch.float64))
+            out["weights"] = (self.valid_count * probabilities).pow(-beta).float().repeat_interleave(self.length)
+        return out, anchors
+
+    @torch.no_grad()
+    def update(self, indices, errors, mask):
+        # PPO-style aggregation: sum absolute TD residuals over the valid segment.
+        priorities = (errors.float() * mask).reshape(-1, self.length).sum(1)
+        mass = (priorities.clamp_min(0) + self.eps).pow(self.alpha)
+        mass = torch.where(torch.isfinite(mass), mass, self.max_mass)
+        self.max_mass.copy_(torch.maximum(self.max_mass, mass.max()))
+        self.mass.flatten().scatter_reduce_(0, indices, mass, reduce="amax", include_self=False)
+
+
 class EmpiricalNormalization(nn.Module):
     """Normalize mean and variance of values based on empirical values."""
 
@@ -523,7 +619,7 @@ class EmpiricalNormalization(nn.Module):
 
     @torch.no_grad()
     def update_masked(self, x, mask):
-        """Single-device recurrent statistics without dynamic nonzero/gather copies."""
+        """Single-device masked statistics without dynamic nonzero/gather copies."""
         if self.until is not None and self.count >= self.until:
             return
         count = mask.sum()
@@ -540,11 +636,10 @@ class EmpiricalNormalization(nn.Module):
         delta = batch_mean - self._mean
         self._mean.copy_(self._mean + delta * (global_batch_size / new_count))
 
-        # Update variance
-        delta2 = batch_mean - self._mean
+        # Merge variance using the mean difference before updating self._mean.
         m_a = self._var * self.count
         m_b = batch_var * global_batch_size
-        M2 = m_a + m_b + delta2.pow(2) * (self.count * global_batch_size / new_count)
+        M2 = m_a + m_b + delta.pow(2) * (self.count * global_batch_size / new_count)
         self._var.copy_(M2 / new_count)
         self._std.copy_(self._var.sqrt())
         self.count.copy_(new_count)

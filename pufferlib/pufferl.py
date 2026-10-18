@@ -1831,8 +1831,7 @@ def load_fasttd3_policy(args, vecenv, env_name=""):
     checkpoint_args = checkpoint["args"]
     actor_state = checkpoint["actor_state_dict"]
     recurrent = checkpoint_args.get("use_rnn", False)
-    encoder_key = "memory.encoder.0.weight" if recurrent else "net.0.weight"
-    n_obs = actor_state[encoder_key].shape[-1]
+    n_obs = actor_state["memory.encoder.0.weight" if recurrent else "net.0.weight"].shape[-1]
     n_act = actor_state["fc_mu.0.weight"].shape[0]
     if vecenv.single_action_space.dtype != np.float32:
         raise pufferlib.APIUsageError("FastTD3 requires a continuous float32 action space")
@@ -1855,7 +1854,6 @@ def load_fasttd3_policy(args, vecenv, env_name=""):
         sim_dimension=checkpoint_args["sim_dimension"],
         seq_len=checkpoint_args["actor_seq_len"],
         device=device,
-        **({"memory_horizon": checkpoint_args["rnn_sequence_length"]} if recurrent else {}),
     )
     actor.load_state_dict(actor_state)
     actor.eval()

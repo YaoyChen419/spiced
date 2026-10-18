@@ -117,11 +117,6 @@ class DistributionalQNetwork(nn.Module):
         q_support: torch.Tensor,
         device: torch.device,
     ) -> torch.Tensor:
-        return self.project_logits(
-            self.forward(obs, actions), rewards, bootstrap, discount, q_support, device
-        )
-
-    def project_logits(self, logits, rewards, bootstrap, discount, q_support, device):
         delta_z = (self.v_max - self.v_min) / (self.num_atoms - 1)
         batch_size = rewards.shape[0]
 
@@ -141,7 +136,7 @@ class DistributionalQNetwork(nn.Module):
         l = torch.where(l_mask, l - 1, l)
         u = torch.where(u_mask, u + 1, u)
 
-        next_dist = F.softmax(logits, dim=1)
+        next_dist = F.softmax(self.forward(obs, actions), dim=1)
         proj_dist = torch.zeros_like(next_dist)
         offset = (
             torch.linspace(
