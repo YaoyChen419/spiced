@@ -1046,7 +1046,12 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                             raw.reshape(-1, args.per_sequence_length, n_obs),
                             data["mask"].reshape(-1, args.per_sequence_length),
                         )
-                        data[key] = normalize_obs(raw, update=False)
+                        if not use_rnn:
+                            data[key] = normalize_obs(raw, update=False)
+                    if use_rnn:
+                        # Recurrent current/target histories must share one statistics snapshot.
+                        for key in ("observations", ("next", "observations")):
+                            data[key] = normalize_obs(data[key], update=False)
                 else:
                     data["observations"] = normalize_obs(data["observations"])
                     data["next"]["observations"] = normalize_obs(data["next"]["observations"])
