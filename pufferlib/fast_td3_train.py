@@ -230,15 +230,18 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     if type(train_interval) is not int or train_interval < 0:
         raise pufferlib.APIUsageError("train_interval_agent_steps must be a nonnegative integer")
     use_per_beta = use_per and per_beta_enabled
+    n_steps = train_config["num_steps"]
+    if type(n_steps) is not int or not 1 <= n_steps <= train_config["buffer_size"]:
+        raise pufferlib.APIUsageError("num_steps must be a positive integer <= buffer_size")
     if use_per:
         length = train_config["per_sequence_length"]
         if (type(length) is not int or length < 1
                 or train_config["buffer_size"] < length
                 or train_config["batch_size"] % length):
             raise pufferlib.APIUsageError("PER requires positive sequence length <= capacity and batch_size divisible by it")
-        if (train_config["agent"] != "fasttd3" or train_config["num_steps"] != 1
+        if (train_config["agent"] != "fasttd3"
                 or train_config["batch_size"] <= 0 or train_config["buffer_size"] <= 0):
-            raise pufferlib.APIUsageError("PER requires FastTD3, one-step replay, and positive batch/capacity")
+            raise pufferlib.APIUsageError("PER requires FastTD3 and positive batch/capacity")
         if not (0 <= train_config["per_alpha"] <= 1
                 and 0 <= train_config["per_beta0"] <= 1
                 and torch.finfo(torch.float32).tiny <= train_config["per_eps"] <= torch.finfo(torch.float32).max):
@@ -497,6 +500,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         per = PrioritizedReplay(
             num_workers, agents_per_worker, args.buffer_size, n_obs, n_act,
             device, args.per_alpha, args.per_eps, args.per_sequence_length,
+            n_steps=args.num_steps, gamma=args.gamma,
         )
     replay_buffers = [
         SimpleReplayBuffer(
@@ -507,7 +511,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             n_critic_obs=n_critic_obs,
             asymmetric_obs=envs.asymmetric_obs,
             playground_mode=env_type == "mujoco_playground",
-            n_steps=args.num_steps,
+            n_steps=1 if use_per else args.num_steps,
             gamma=args.gamma,
             device=device,
             valid_device="cpu",
@@ -522,7 +526,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     samples_per_agent = max(1, args.batch_size // vecenv.num_agents)
     full_batch_size = args.batch_size if use_per else vecenv.num_agents * samples_per_agent
     replay_batch = None
-    if args.num_steps == 1 and not envs.asymmetric_obs:
+    if (use_per or args.num_steps == 1) and not envs.asymmetric_obs:
         capacity = full_batch_size
         replay_batch = TensorDict({
             "observations": torch.empty(capacity, n_obs, device=device),
@@ -935,13 +939,6 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         if envs.asymmetric_obs:
             transition["critic_observations"] = critic_obs
             transition["next"]["critic_observations"] = true_next_critic_obs
-        if args.num_steps > 1:
-            # Invalid intermediate steps must stop multi-step returns.
-            valid_mask = torch.as_tensor(infos["valid_cpu"], device=device)
-            transition["next", "rewards"] = transition["next", "rewards"] * valid_mask
-            transition["next", "dones"] = transition["next", "dones"].masked_fill(
-                ~valid_mask, 1
-            )
         grouped_ids = previous[0].reshape(-1, agents_per_worker)
         worker_ids = grouped_ids[:, 0] // agents_per_worker
         expected_ids = worker_ids[:, None] * agents_per_worker + np.arange(agents_per_worker)

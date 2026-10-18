@@ -9,6 +9,17 @@ import torch.distributed as dist
 from tensordict import TensorDict
 
 
+def _n_step_returns(rewards, dones, truncations, valid, gamma):
+    """Accumulate a contiguous valid prefix, including its terminal/timeout reward."""
+    continues = valid & ~(dones.bool() | truncations.bool())
+    prefix = torch.cat((torch.ones_like(continues[..., :1]), continues[..., :-1]), dim=-1)
+    included = valid & prefix.long().cumprod(dim=-1).bool()
+    steps = included.sum(dim=-1)
+    discounts = gamma ** torch.arange(rewards.shape[-1], device=rewards.device)
+    returns = (rewards.masked_fill(~included, 0) * discounts).sum(dim=-1)
+    return returns, steps
+
+
 class SimpleReplayBuffer(nn.Module):
     def __init__(
         self,
@@ -37,6 +48,8 @@ class SimpleReplayBuffer(nn.Module):
         """
         super().__init__()
 
+        if type(n_steps) is not int or not 1 <= n_steps <= buffer_size:
+            raise ValueError("n_steps must be a positive integer <= replay capacity")
         self.n_env = n_env
         self.buffer_size = buffer_size
         self.n_obs = n_obs
@@ -225,32 +238,11 @@ class SimpleReplayBuffer(nn.Module):
                         self.next_critic_observations, 1, critic_obs_indices
                     ).reshape(self.n_env * batch_size, self.n_critic_obs)
         else:
-            # Sample base indices
-            if self.ptr >= self.buffer_size:
-                # When the buffer is full, there is no protection against sampling across different episodes
-                # We avoid this by temporarily setting self.pos - 1 to truncated = True if not done
-                # https://github.com/DLR-RM/stable-baselines3/blob/b91050ca94f8bce7a0285c91f85da518d5a26223/stable_baselines3/common/buffers.py#L857-L860
-                # TODO (Younggyo): Change the reference when this SB3 branch is merged
-                current_pos = self.ptr % self.buffer_size
-                curr_truncations = self.truncations[:, current_pos - 1].clone()
-                self.truncations[:, current_pos - 1] = torch.logical_not(
-                    self.dones[:, current_pos - 1]
-                )
-                indices = torch.randint(
-                    0,
-                    self.buffer_size,
-                    (self.n_env, batch_size),
-                    device=self.device,
-                )
-            else:
-                # Buffer not full - ensure n-step sequence doesn't exceed valid data
-                max_start_idx = max(1, self.ptr - self.n_steps + 1)
-                indices = torch.randint(
-                    0,
-                    max_start_idx,
-                    (self.n_env, batch_size),
-                    device=self.device,
-                )
+            # Every sampled start is written; shorten at the newest available transition.
+            indices = torch.randint(
+                0, min(self.ptr, self.buffer_size), (self.n_env, batch_size),
+                device=self.valid.device,
+            ).to(self.rewards.device)
             obs_indices = indices.unsqueeze(-1).expand(-1, -1, self.n_obs)
             act_indices = indices.unsqueeze(-1).expand(-1, -1, self.n_act)
 
@@ -284,78 +276,19 @@ class SimpleReplayBuffer(nn.Module):
                         self.critic_observations, 1, critic_obs_indices
                     ).reshape(self.n_env * batch_size, self.n_critic_obs)
 
-            # Create sequential indices for each sample
-            # This creates a [n_env, batch_size, n_step] tensor of indices
-            seq_offsets = torch.arange(self.n_steps, device=self.device).view(1, 1, -1)
-            all_indices = (
-                indices.unsqueeze(-1) + seq_offsets
-            ) % self.buffer_size  # [n_env, batch_size, n_step]
-
-            # Gather all rewards and terminal flags
-            # Using advanced indexing - result shapes: [n_env, batch_size, n_step]
-            all_rewards = torch.gather(
-                self.rewards.unsqueeze(-1).expand(-1, -1, self.n_steps), 1, all_indices
+            offsets = torch.arange(self.n_steps, device=self.rewards.device)
+            all_indices = (indices.unsqueeze(-1) + offsets) % self.buffer_size
+            rows = torch.arange(self.n_env, device=self.rewards.device)[:, None, None]
+            available = (self.ptr - 1 - indices) % self.buffer_size + 1
+            window_valid = self.valid.to(self.rewards.device)[rows, all_indices]
+            window_valid &= offsets < available.unsqueeze(-1)
+            n_step_rewards, effective_n_steps = _n_step_returns(
+                self.rewards[rows, all_indices], self.dones[rows, all_indices],
+                self.truncations[rows, all_indices], window_valid, self.gamma,
             )
-            all_dones = torch.gather(
-                self.dones.unsqueeze(-1).expand(-1, -1, self.n_steps), 1, all_indices
-            )
-            all_truncations = torch.gather(
-                self.truncations.unsqueeze(-1).expand(-1, -1, self.n_steps),
-                1,
-                all_indices,
-            )
-
-            # Create masks for rewards *after* first done
-            # This creates a cumulative product that zeroes out rewards after the first done
-            all_dones_shifted = torch.cat(
-                [torch.zeros_like(all_dones[:, :, :1]), all_dones[:, :, :-1]], dim=2
-            )  # First reward should not be masked
-            done_masks = torch.cumprod(
-                1.0 - all_dones_shifted, dim=2
-            )  # [n_env, batch_size, n_step]
-            effective_n_steps = done_masks.sum(2)
-
-            # Create discount factors
-            discounts = torch.pow(
-                self.gamma, torch.arange(self.n_steps, device=self.device)
-            )  # [n_steps]
-
-            # Apply masks and discounts to rewards
-            masked_rewards = all_rewards * done_masks  # [n_env, batch_size, n_step]
-            discounted_rewards = masked_rewards * discounts.view(
-                1, 1, -1
-            )  # [n_env, batch_size, n_step]
-
-            # Sum rewards along the n_step dimension
-            n_step_rewards = discounted_rewards.sum(dim=2)  # [n_env, batch_size]
-
-            # Find index of first done or truncation or last step for each sequence
-            first_done = torch.argmax(
-                (all_dones > 0).float(), dim=2
-            )  # [n_env, batch_size]
-            first_trunc = torch.argmax(
-                (all_truncations > 0).float(), dim=2
-            )  # [n_env, batch_size]
-
-            # Handle case where there are no dones or truncations
-            no_dones = all_dones.sum(dim=2) == 0
-            no_truncs = all_truncations.sum(dim=2) == 0
-
-            # When no dones or truncs, use the last index
-            first_done = torch.where(no_dones, self.n_steps - 1, first_done)
-            first_trunc = torch.where(no_truncs, self.n_steps - 1, first_trunc)
-
-            # Take the minimum (first) of done or truncation
-            final_indices = torch.minimum(
-                first_done, first_trunc
-            )  # [n_env, batch_size]
-
-            # Create indices to gather the final next observations
-            final_next_obs_indices = torch.gather(
-                all_indices, 2, final_indices.unsqueeze(-1)
-            ).squeeze(
-                -1
-            )  # [n_env, batch_size]
+            final_next_obs_indices = (
+                indices + (effective_n_steps - 1).clamp_min(0)
+            ) % self.buffer_size
 
             # Gather final values
             final_next_observations = self.next_observations.gather(
@@ -428,23 +361,23 @@ class SimpleReplayBuffer(nn.Module):
             },
             batch_size=self.n_env * batch_size,
         )
-        valid = self.valid.gather(1, valid_indices if self.n_steps == 1 else indices)
-        if self.n_steps > 1:
-            valid = valid & self.valid.gather(1, final_next_obs_indices)
+        valid = (self.valid.gather(1, valid_indices) if self.n_steps == 1 else
+                 effective_n_steps.reshape(self.n_env, batch_size) > 0)
         out["_valid"] = valid.reshape(self.n_env * batch_size)
         if self.asymmetric_obs:
             out["critic_observations"] = critic_observations
             out["next"]["critic_observations"] = next_critic_observations
 
-        if self.n_steps > 1 and self.ptr >= self.buffer_size:
-            # Roll back the truncation flags introduced for safe sampling
-            self.truncations[:, current_pos - 1] = curr_truncations
         return out
 
 
 class PrioritizedReplay:
-    """Proportional PER over completed per-agent segments; flat single-step training."""
-    def __init__(self, workers, agents, capacity, n_obs, n_act, device, alpha, eps, length=1):
+    """Proportional PER over completed per-agent segments with optional n-step targets."""
+    def __init__(self, workers, agents, capacity, n_obs, n_act, device, alpha, eps, length=1,
+                 n_steps=1, gamma=0.99):
+        if type(n_steps) is not int or not 1 <= n_steps <= capacity:
+            raise ValueError("n_steps must be a positive integer <= replay capacity")
+        self.n_steps, self.gamma = n_steps, gamma
         shape = (workers, capacity, agents)
         self.storage = {
             name: torch.zeros((*shape, *features), device=device, dtype=dtype)
@@ -467,6 +400,10 @@ class PrioritizedReplay:
         self.agents, self.capacity, self.length = agents, capacity, length
         self.alpha, self.eps = alpha, eps
         self.learn_offsets = torch.arange(length, device=device)
+        if n_steps > 1:
+            self.valid = torch.zeros(shape, device=device, dtype=torch.bool)
+            self.latest_slots = torch.zeros(workers, device=device, dtype=torch.long)
+            self.return_offsets = torch.arange(n_steps, device=device)
 
     def _finish(self, worker, selected):
         agents = selected.nonzero().flatten()
@@ -483,6 +420,9 @@ class PrioritizedReplay:
 
     @torch.no_grad()
     def record(self, worker, slot, valid, ends):
+        if self.n_steps > 1:
+            self.valid[worker, slot] = valid.to(self.mass.device)
+            self.latest_slots[worker] = slot
         self._finish(worker, ~valid & (self.lengths[worker] > 0))
         self.valid_count -= int(self.ready[worker, slot].sum())
         self.ready[worker, slot].zero_()
@@ -515,11 +455,34 @@ class PrioritizedReplay:
         times = slots[:, None] + torch.minimum(self.learn_offsets, lengths - 1)
         indices = ((workers * self.capacity * self.agents + agents)[:, None]
                    + times.remainder(self.capacity) * self.agents).flatten()
+        if self.n_steps > 1:
+            window_times = (times[..., None] + self.return_offsets) % self.capacity
+            window_workers, window_agents = workers[:, None, None], agents[:, None, None]
+            available = (self.latest_slots[workers, None] - times) % self.capacity + 1
+            window_valid = self.valid[window_workers, window_times, window_agents]
+            window_valid &= self.return_offsets < available[..., None]
+            returns, steps = _n_step_returns(
+                self.storage["rewards"][window_workers, window_times, window_agents],
+                self.storage["dones"][window_workers, window_times, window_agents],
+                self.storage["truncations"][window_workers, window_times, window_agents],
+                window_valid, self.gamma,
+            )
+            final_times = (times + (steps - 1).clamp_min(0)) % self.capacity
+            final_indices = ((workers * self.capacity * self.agents + agents)[:, None]
+                             + final_times * self.agents).flatten()
         for name, storage in self.storage.items():
             key = (name if name in ("observations", "actions") else
                    ("next", "observations" if name == "next_observations" else name))
-            torch.index_select(storage.flatten(0, 2), 0, indices, out=out[key])
-        out["next", "effective_n_steps"].fill_(1)
+            if self.n_steps > 1 and name == "rewards":
+                out[key].copy_(returns.flatten())
+                continue
+            read_indices = (final_indices if self.n_steps > 1
+                            and name not in ("observations", "actions") else indices)
+            torch.index_select(storage.flatten(0, 2), 0, read_indices, out=out[key])
+        if self.n_steps > 1:
+            out["next", "effective_n_steps"].copy_(steps.flatten())
+        else:
+            out["next", "effective_n_steps"].fill_(1)
         out["mask"] = mask.flatten()
         if beta is not None:
             probabilities = (mass[anchors].double() / total if self.alpha > 0 else
