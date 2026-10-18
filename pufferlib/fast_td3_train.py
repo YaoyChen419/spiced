@@ -220,6 +220,14 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     full_args["env"]["capture_final_observations"] = True
 
     train_config = full_args["train"]
+    actor_drive = train_config.get("actor_encoder", "mlp") == "drive"
+    critic_drive = train_config.get("critic_encoder", "mlp") == "drive"
+    for key in ("actor_encoder", "critic_encoder"):
+        if train_config.get(key, "mlp") not in ("mlp", "drive"):
+            raise pufferlib.APIUsageError(f"{key} must be mlp or drive")
+    use_drive = actor_drive or critic_drive
+    # Raw object semantics belong to Drive; only MLP paths use running statistics.
+    normalize_mlp_obs = train_config["obs_normalization"] and not (actor_drive and critic_drive)
     use_per = train_config.get("prioritized_replay", False)
     if not isinstance(use_per, bool):
         raise pufferlib.APIUsageError("prioritized_replay must be True or False")
@@ -315,7 +323,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         n_critic_obs = n_obs
     action_low, action_high = -1.0, 1.0
 
-    if args.obs_normalization:
+    if normalize_mlp_obs:
         obs_normalizer = EmpiricalNormalization(shape=n_obs, device=device)
         critic_obs_normalizer = EmpiricalNormalization(
             shape=n_critic_obs, device=device
@@ -361,6 +369,19 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         "hidden_dim": args.critic_hidden_dim,
         "device": device,
     }
+
+    args.actor_encoder_kwargs = args.critic_encoder_kwargs = None
+    if use_drive:
+        from pufferlib.drive_encoder import drive_encoder_config
+
+        if args.agent != "fasttd3" or envs.asymmetric_obs:
+            raise pufferlib.APIUsageError("Drive encoders require symmetric FastTD3 Drive observations")
+        encoder_kwargs = drive_encoder_config(
+            vecenv.driver_env, args.drive_encoder_input_size, args.drive_encoder_hidden_size)
+        if actor_drive:
+            args.actor_encoder_kwargs = actor_kwargs["encoder_kwargs"] = encoder_kwargs
+        if critic_drive:
+            args.critic_encoder_kwargs = critic_kwargs["encoder_kwargs"] = encoder_kwargs
 
     if env_type == "mtbench":
         actor_kwargs["n_obs"] = n_obs - envs.num_tasks + args.task_embedding_dim
@@ -441,11 +462,18 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         raise ValueError(f"Agent {args.agent} not supported")
 
     if isinstance(policy, tuple):
-        policy, obs_normalizer = policy
-        obs_normalizer = obs_normalizer.to(device)
+        policy, loaded_normalizer = policy
+        if actor_drive:
+            if not isinstance(loaded_normalizer, nn.Identity):
+                raise pufferlib.APIUsageError("Drive actor requires raw observations")
+        else:
+            obs_normalizer = loaded_normalizer.to(device)
     if policy is not None and not isinstance(policy, actor_cls):
         raise pufferlib.APIUsageError("FastTD3 training requires a native FastTD3 actor")
+    if policy is not None and getattr(policy, "encoder_kwargs", None) != args.actor_encoder_kwargs:
+        raise pufferlib.APIUsageError("Loaded actor encoder differs from the training configuration")
     actor = policy.to(device) if policy is not None else actor_cls(**actor_kwargs)
+    actor_obs_normalizer = nn.Identity() if actor_drive else obs_normalizer
 
     if env_type in ["mtbench"]:
         # Python 3.8 doesn't support 'from_module' in tensordict
@@ -461,6 +489,10 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     qnet = critic_cls(**critic_kwargs)
     qnet_target = critic_cls(**critic_kwargs)
     qnet_target.load_state_dict(qnet.state_dict())
+    prepare_observations = None
+    if use_drive:
+        encoder = actor.encoder if actor_drive else qnet.qnet1.encoder
+        prepare_observations = encoder.prepare_observations
 
     q_optimizer = optim.AdamW(
         list(qnet.parameters()),
@@ -554,7 +586,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 evaluator.rollout(
                     actor,
                     mode="human_replay",
-                    obs_normalizer=obs_normalizer,
+                    obs_normalizer=actor_obs_normalizer,
                 )
             except Exception as error:
                 print(f"Render failed (non-fatal): {error}")
@@ -568,7 +600,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 evaluator.rollout(
                     actor,
                     mode="self_play",
-                    obs_normalizer=obs_normalizer,
+                    obs_normalizer=actor_obs_normalizer,
                 )
             except Exception as error:
                 print(f"Render failed (non-fatal): {error}")
@@ -578,7 +610,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
         return evaluator.collect_stats()
 
-    def update_main(data):
+    def update_main(data, objects=None, next_objects=None):
         logs_dict = {}
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
@@ -606,7 +638,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             )
 
             with torch.no_grad():
-                next_state_actions = (actor(next_observations) + clipped_noise).clamp(
+                next_state_actions = (actor(next_observations, **({"objects": next_objects} if use_drive else {})) + clipped_noise).clamp(
                     action_low, action_high
                 )
                 discount = args.gamma ** data["next"]["effective_n_steps"]
@@ -617,6 +649,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                         rewards,
                         bootstrap,
                         discount,
+                        **({"objects": next_objects} if use_drive else {}),
                     )
                 )
                 qf1_next_target_value = qnet_target.get_value(qf1_next_target_projected)
@@ -635,7 +668,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                         qf2_next_target_projected,
                     )
 
-            qf1, qf2 = qnet(critic_observations, actions)
+            qf1, qf2 = qnet(critic_observations, actions, **({"objects": objects} if use_drive else {}))
             qf1_logprobs = F.log_softmax(qf1, dim=1)
             qf2_logprobs = F.log_softmax(qf2, dim=1)
             qf1_losses = -torch.sum(qf1_next_target_dist * qf1_logprobs, dim=1)
@@ -682,7 +715,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             logs_dict["per_td_error"] = (td_errors * data["mask"]).sum() / data["mask"].sum().clamp_min(1)
         return logs_dict
 
-    def update_pol(data):
+    def update_pol(data, objects=None):
         logs_dict = {}
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
@@ -693,7 +726,9 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 else data["observations"]
             )
 
-            qf1, qf2 = qnet(critic_observations, actor(data["observations"]))
+            qf1, qf2 = qnet(
+                critic_observations, actor(data["observations"], **({"objects": objects} if use_drive else {})),
+                **({"objects": objects} if use_drive else {}))
             qf1_value = qnet.get_value(F.softmax(qf1, dim=1))
             qf2_value = qnet.get_value(F.softmax(qf2, dim=1))
             if args.use_cdq:
@@ -750,7 +785,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             policy, mode="reduce-overhead" if use_cuda_graphs else None, dynamic=False
         )
         normalize_obs = torch.compile(obs_normalizer.forward, mode=None, dynamic=True)
-        if use_per and args.obs_normalization:
+        if use_per and normalize_mlp_obs:
             obs_normalizer.update_masked = torch.compile(obs_normalizer.update_masked, dynamic=True)
         normalize_critic_obs = torch.compile(critic_obs_normalizer.forward, mode=None, dynamic=True)
         if args.reward_normalization:
@@ -762,6 +797,9 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         if args.reward_normalization:
             update_stats = reward_normalizer.update_stats
         normalize_reward = reward_normalizer.forward
+
+    if args.compile and prepare_observations is not None:
+        prepare_observations = torch.compile(prepare_observations, dynamic=True)
 
     if envs.asymmetric_obs:
         obs, critic_obs = envs.reset_with_critic_obs()
@@ -778,6 +816,14 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         torch_checkpoint = torch.load(
             f"{args.checkpoint_path}", map_location=device, weights_only=False
         )
+        saved_args = torch_checkpoint["args"]
+        for key in ("actor_encoder_kwargs", "critic_encoder_kwargs"):
+            if saved_args.get(key) != getattr(args, key):
+                raise pufferlib.APIUsageError("Checkpoint encoder differs from the training configuration")
+        if saved_args.get("drive_encoder_kwargs") is not None:
+            raise pufferlib.APIUsageError("Legacy ft-driveencoder checkpoints use a different architecture")
+        if saved_args["obs_normalization"] != args.obs_normalization:
+            raise pufferlib.APIUsageError("Checkpoint observation normalization differs from training")
         actor.load_state_dict(torch_checkpoint["actor_state_dict"])
         obs_normalizer.load_state_dict(torch_checkpoint["obs_normalizer_state"])
         critic_obs_normalizer.load_state_dict(
@@ -858,16 +904,17 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
         ):
             current_ids = torch.as_tensor(envs.agent_ids, device=device, dtype=torch.long)
-            if args.obs_normalization:
+            if normalize_mlp_obs:
                 active_indices = np.flatnonzero(~envs.agent_dead[envs.agent_ids])
                 if active_indices.size == obs.shape[0]:
                     obs_normalizer.update(obs)
                 elif active_indices.size:
                     active_indices = torch.as_tensor(active_indices, device=device)
                     obs_normalizer.update(obs[active_indices])
-                norm_obs = normalize_obs(obs, update=False)
+                # Mixed MLP Critics retain their collection statistics.
+                norm_obs = obs if actor_drive else normalize_obs(obs, update=False)
             else:
-                norm_obs = normalize_obs(obs)
+                norm_obs = obs
             actor_detach.noise_scales.copy_(noise_scales_by_id[current_ids])
             if args.agent == "fasttd3":
                 actions = policy(obs=norm_obs, dones=dones, has_dones=envs.has_dones)
@@ -1008,7 +1055,12 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     data = data[sample_indices.to(device, non_blocking=True)]
                 if data.numel() == 0:
                     continue
-                if use_per and args.obs_normalization:
+                # Only parameter-free objects are shared; learned features are recomputed.
+                objects = next_objects = None
+                if prepare_observations is not None:
+                    objects = prepare_observations(data["observations"])
+                    next_objects = prepare_observations(data["next"]["observations"])
+                if use_per and normalize_mlp_obs:
                     for key in ("observations", ("next", "observations")):
                         raw = data[key]
                         obs_normalizer.update_masked(
@@ -1016,7 +1068,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                             data["mask"].reshape(-1, args.per_sequence_length),
                         )
                         data[key] = normalize_obs(raw, update=False)
-                else:
+                elif normalize_mlp_obs:
                     data["observations"] = normalize_obs(data["observations"])
                     data["next"]["observations"] = normalize_obs(data["next"]["observations"])
                 if envs.asymmetric_obs:
@@ -1044,7 +1096,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     data = data.to_dict()
 
                 # LeanRL-style updates return detached metrics instead of mutating a log input.
-                metrics = (graph_update_main if graph_update else update_main)(data)
+                metrics = (graph_update_main if graph_update else update_main)(data, objects, next_objects)
                 if use_per:
                     # Consume graph-owned errors before a later graph can overwrite them.
                     per.update(replay_indices, metrics.pop("td_errors"), data["mask"])
@@ -1059,7 +1111,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 )
                 if update_actor:
                     qnet.requires_grad_(False)
-                    metrics = (graph_update_pol if graph_update else update_pol)(data)
+                    metrics = (graph_update_pol if graph_update else update_pol)(data, objects)
                     logs_dict.update({
                         key: value.clone() if graph_update else value
                         for key, value in metrics.items()
