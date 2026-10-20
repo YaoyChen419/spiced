@@ -12,12 +12,13 @@ from pufferlib.fast_td3 import Actor, Critic
 
 class ObservationMemory(nn.Module):
     """SPICED LSTM/LSTMCell weight sharing and zero initial sequence state."""
-    def __init__(self, encoder, size, device):
+    def __init__(self, encoder, size, device, input_size=None):
         super().__init__()
         self.encoder = encoder
         self.hidden_size = size
-        self.lstm = nn.LSTM(size, size, batch_first=True, device=device)
-        self.cell = nn.LSTMCell(size, size, device='meta')
+        input_size = size if input_size is None else input_size
+        self.lstm = nn.LSTM(input_size, size, batch_first=True, device=device)
+        self.cell = nn.LSTMCell(input_size, size, device='meta')
         for name in ('weight_ih', 'weight_hh', 'bias_ih', 'bias_hh'):
             setattr(self.cell, name, getattr(self.lstm, name + '_l0'))
 
@@ -117,12 +118,14 @@ class RecurrentActor(Actor):
 class RecurrentCritic(Critic):
     def __init__(self, *args, **kwargs):
         n_obs = kwargs['n_obs']
-        size = kwargs['hidden_dim'] // 2
+        encoder_size = kwargs['hidden_dim'] // 2
+        # SPiCED uses 256 recurrent units; keep the FastTD3 encoder width.
+        size = 256
         kwargs['n_obs'] = size
         super().__init__(*args, **kwargs)
         for q in (self.qnet1, self.qnet2):
-            encoder = nn.Sequential(nn.Linear(n_obs, size, device=self.device), nn.ReLU())
-            q.memory = ObservationMemory(encoder, size, self.device)
+            encoder = nn.Sequential(nn.Linear(n_obs, encoder_size, device=self.device), nn.ReLU())
+            q.memory = ObservationMemory(encoder, size, self.device, input_size=encoder_size)
 
     def sequence_values(self, data, actions, successor=False):
         first = sequence_features(self.qnet1.memory, data, successor).flatten(0, 1)

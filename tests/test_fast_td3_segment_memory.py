@@ -4,12 +4,68 @@ import unittest
 import torch
 from torch import nn
 
-from pufferlib.fast_td3_recurrent import ObservationMemory, replay_successor_history
+from pufferlib.fast_td3_recurrent import (
+    ObservationMemory, RecurrentActor, RecurrentCritic, replay_successor_history,
+)
 from pufferlib.fast_td3_utils import PrioritizedReplay
 
 
 class SegmentMemoryTests(unittest.TestCase):
-    def test_three_step_successor_resets_at_next_segment_origin(self):
+    def test_spiced_width_preserves_encoder_and_head_widths(self):
+        actor = RecurrentActor(n_obs=3, n_act=2, num_envs=1, hidden_dim=512,
+                               init_scale=.01, device='cpu')
+        critic = RecurrentCritic(n_obs=3, n_act=2, hidden_dim=1024, num_atoms=101,
+                                 v_min=-250., v_max=250., sim_type='',
+                                 sim_dimension=64, seq_len=8, device='cpu')
+        self.assertEqual(actor.memory.hidden_size, 256)
+        self.assertEqual(actor.memory.encoder[2].out_features, 256)
+        self.assertEqual(actor.fc_head[0].out_features, 128)
+        for q in (critic.qnet1, critic.qnet2):
+            self.assertEqual(q.memory.encoder[0].out_features, 512)
+            self.assertEqual(q.memory.lstm.input_size, 512)
+            self.assertEqual(q.memory.lstm.hidden_size, 256)
+            self.assertEqual(q.net[0].in_features, 256 + 2)
+            self.assertEqual(q.net[0].out_features, 1024)
+            self.assertEqual(q.fc_head[0].out_features, 256)
+            self.assertEqual(q.fc_head[2].out_features, 101)
+            self.assertIs(q.memory.cell.weight_ih, q.memory.lstm.weight_ih_l0)
+        self.assertIsNot(critic.qnet1.memory.lstm.weight_ih_l0,
+                         critic.qnet2.memory.lstm.weight_ih_l0)
+
+    def test_distinct_encoder_and_memory_width_matches_spiced_wrapper(self):
+        import copy
+        from types import SimpleNamespace
+        from pufferlib.models import LSTMWrapper
+
+        class EncodedPolicy(nn.Module):
+            is_continuous = True
+
+            def __init__(self, encoder):
+                super().__init__()
+                self.encoder = encoder
+
+            def encode_observations(self, x, state=None):
+                return self.encoder(x)
+
+            def decode_actions(self, x):
+                return x, x.sum(-1, keepdim=True)
+
+        memory = ObservationMemory(nn.Linear(3, 5), 7, 'cpu', input_size=5)
+        wrapper = LSTMWrapper(
+            SimpleNamespace(single_observation_space=SimpleNamespace(shape=(3,))),
+            EncodedPolicy(copy.deepcopy(memory.encoder)), input_size=5, hidden_size=7)
+        wrapper.policy.encoder.load_state_dict(memory.encoder.state_dict())
+        wrapper.lstm.load_state_dict(memory.lstm.state_dict())
+        observations = torch.randn(2, 40, 3)
+        actual = memory.sequence(observations)
+        expected, _ = wrapper(observations, dict(lstm_h=None, lstm_c=None))
+        torch.testing.assert_close(actual.flatten(0, 1), expected)
+        state = None
+        for t in range(40):
+            state = memory.step(observations[:, t], state)
+            torch.testing.assert_close(state[0], actual[:, t])
+
+    def test_three_step_successor_continues_across_replay_segment_origin(self):
         torch.manual_seed(42)
         replay = PrioritizedReplay(1, 2, 64, 3, 1, 'cpu', .4, 1e-6,
                                    length=32, n_steps=3, track_memory=True)
@@ -20,8 +76,7 @@ class SegmentMemoryTests(unittest.TestCase):
             # Agent 1 starts a new segment after an earlier environment boundary.
             replay.record(0, t, torch.ones(2, dtype=torch.bool),
                           torch.tensor([False, t == 6]))
-        self.assertEqual(replay.memory_ends[0, :, 0].nonzero().flatten().tolist(), [31, 63])
-        self.assertEqual(replay.memory_ends[0, :, 1].nonzero().flatten().tolist(), [38])
+        self.assertFalse(replay.memory_ends.any())
         self.assertFalse(replay.storage['dones'].any())
         self.assertFalse(replay.storage['truncations'].any())
         successors, ends = replay_successor_history(replay, torch.tensor([0]), True)
@@ -29,14 +84,12 @@ class SegmentMemoryTests(unittest.TestCase):
         resets = torch.cat((torch.zeros(1, 1, dtype=torch.bool), ends), 1)
         memory = ObservationMemory(nn.Identity(), 3, 'cpu')
         actual = memory.sequence(history, resets, resets.any(0).nonzero().flatten())
-        expected = memory.sequence(observations[0:1, 32:35])
-        torch.testing.assert_close(actual[:, 32:35], expected)
-        # Ring overwrite clears the old marker, then records the new segment end.
+        expected = memory.sequence(observations[0:1, :35])
+        torch.testing.assert_close(actual[:, 32:35], expected[:, 32:35])
+        # Replay/BPTT cuts never introduce collector memory resets, even on wrap.
         for t in range(32):
             replay.record(0, t, torch.ones(2, dtype=torch.bool), torch.zeros(2, dtype=torch.bool))
-        self.assertTrue(replay.memory_ends[0, 31, 0])
-        self.assertFalse(replay.memory_ends[0, 6, 0])
-        self.assertTrue(replay.memory_ends[0, 6, 1])
+        self.assertFalse(replay.memory_ends.any())
 
     def test_terminal_and_timeout_do_not_reset_final_observation_history(self):
         for n_steps in (1, 3):

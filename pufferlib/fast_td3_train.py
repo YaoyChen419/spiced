@@ -904,8 +904,6 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             actor_detach.noise_scales.copy_(noise_scales_by_id[current_ids])
             if use_rnn:
                 resets = envs.memory_resets | envs.agent_dead[envs.agent_ids]
-                # Match the zero initial state of each completed replay segment.
-                resets |= per.lengths.numpy().reshape(-1)[envs.agent_ids] == 0
                 keep = ~torch.as_tensor(resets, device=device)[:, None]
                 memory = tuple(value[current_ids] * keep for value in memory_by_id)
                 actions, memory = policy(obs=norm_obs, state=memory, dones=dones, has_dones=envs.has_dones)

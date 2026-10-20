@@ -447,11 +447,6 @@ class PrioritizedReplay:
         new = valid & (self.lengths[worker] == 0)
         self.starts[worker, new] = slot
         self.lengths[worker] += valid.long()
-        if self.memory_ends is not None:
-            # The next collector decision starts a new zero-state segment.
-            self.memory_ends[worker, slot] |= (
-                valid & ~ends & (self.lengths[worker] == self.length)
-            ).to(self.mass.device)
         self._finish(worker, valid & (ends | (self.lengths[worker] == self.length)))
 
     @torch.no_grad()
