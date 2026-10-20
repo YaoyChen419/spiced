@@ -1045,7 +1045,12 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                             raw.reshape(-1, args.per_sequence_length, n_obs),
                             data["mask"].reshape(-1, args.per_sequence_length),
                         )
-                        data[key] = normalize_obs(raw, update=False)
+                        if not use_rnn:
+                            data[key] = normalize_obs(raw, update=False)
+                    if use_rnn:
+                        # Shared recurrent history must use the same statistics in both paths.
+                        for key in ("observations", ("next", "observations")):
+                            data[key] = normalize_obs(data[key], update=False)
                 else:
                     data["observations"] = normalize_obs(data["observations"])
                     data["next"]["observations"] = normalize_obs(data["next"]["observations"])
@@ -1111,6 +1116,11 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     qnet.requires_grad_(True)
 
                 soft_update(qnet, qnet_target, args.tau)
+
+            if use_rnn:
+                # Start the next collection window with memory from the updated actor.
+                for state in memory_by_id:
+                    state.zero_()
 
             if next_checkpoint_step is not None and agent_steps >= next_checkpoint_step:
                 print(f"Saving model at agent step {agent_steps}")
