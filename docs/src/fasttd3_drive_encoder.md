@@ -15,7 +15,9 @@ road/partner:    masked max over objects
 fusion:         concat(ego, road, partner) -> GELU -> Linear -> ReLU
 ```
 
-W=64, H=256 retain the agreed configuration. Widths are not tuned here.
+Actor object-stream/fusion widths remain 64/256. Drive training uses
+128/512 for each Critic encoder; the downstream FastTD3 head widths remain
+unchanged. This is a capacity experiment, not a demonstrated learning fix.
 The earlier extra object ReLU and second fusion Linear are removed to match the
 released code. Native seven-category road one-hot encoding is used directly.
 
@@ -27,7 +29,7 @@ The full FastTD3 downstream networks remain:
 
 ```
 Actor: E(obs):256 -> 512 -> 256 -> 128 -> action:3 -> tanh
-Q1/Q2: concat(E(obs):256, action:3) -> 1024 -> 512 -> 256 -> atoms:101
+Q1/Q2: concat(E(obs):512, action:3) -> 1024 -> 512 -> 256 -> atoms:101
 ```
 
 Actor, Q1 and Q2 own independent encoders; target Q includes its encoder in the
@@ -39,6 +41,25 @@ is reused; learned features are recomputed after optimizer updates.
 Set `actor_encoder` and `critic_encoder` independently to `mlp` or `drive`.
 Generic defaults are MLP/MLP; the Drive task defaults to Drive/Drive.
 Full head widths retain their original parameter meanings.
+
+`drive_encoder_input_size` / `drive_encoder_hidden_size` remain the shared
+defaults (64/256), used by the Actor. Critic-only overrides
+`critic_drive_encoder_input_size` / `critic_drive_encoder_hidden_size` default
+to 0 (inherit each shared width) outside the Drive task. Drive sets them to
+128/512. To reproduce the previous equal-width encoders, set both overrides
+to 0. For the high-capacity Critic candidate, set the Critic input size to 256
+while retaining its output size of 512. PPO policy options are separate.
+
+FastTD3 reports reduced sample/time efficiency with smaller standard MLPs;
+it does not prescribe Drive encoder widths. Prioritizing Critic capacity is
+also supported by [BRO](https://arxiv.org/html/2405.16158) and
+[SimBa, Section 7.2](https://arxiv.org/html/2410.09754#S7.SS2), in their own
+experimental settings. See [FastTD3 Section 2.1](https://arxiv.org/html/2505.22642v1#S2.SS1)
+and its [standard network source](https://github.com/younggyoseo/FastTD3/blob/229ed59bbf43ea2f7a2d5d90d1076314839944d7/fast_td3/fast_td3.py).
+The 128/512 choice is a testable configuration, not a literature-proven optimum.
+No ftLSTM changes are integrated. Changed Critic shapes require fresh training;
+the existing checkpoint encoder-metadata check rejects mismatched training
+widths. Actor-only evaluation still reconstructs the saved Actor widths.
 
 Replay stores raw observations. MLP paths retain ft-per running normalization;
 Drive receives native raw objects, including original category IDs. Mixed

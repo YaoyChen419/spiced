@@ -254,7 +254,7 @@ class FakeVecEnv:
 
 
 class TestTrainingIntegration(unittest.TestCase):
-    def run_training(self, actor_encoder, critic_encoder, per, beta=True, device='cpu', compile=False, policy=None):
+    def run_training(self, actor_encoder, critic_encoder, per, beta=True, device='cpu', compile=False, policy=None, critic_width=(0, 0)):
         from pufferlib.pufferl import load_config
         from pufferlib.fast_td3_train import train
         with mock.patch('sys.argv', ['test']):
@@ -266,6 +266,8 @@ class TestTrainingIntegration(unittest.TestCase):
                                train_interval_agent_steps=8, num_updates=2, policy_frequency=2,
                                actor_hidden_dim=32, critic_hidden_dim=64,
                                drive_encoder_input_size=8, drive_encoder_hidden_size=16,
+                               critic_drive_encoder_input_size=critic_width[0],
+                               critic_drive_encoder_hidden_size=critic_width[1],
                                num_atoms=11, v_min=-5., v_max=5., prioritized_replay=per,
                                per_beta_enabled=beta, checkpoint_interval=0)
         config['eval'].update(human_replay_eval=False, self_play_eval=False,
@@ -321,8 +323,10 @@ class TestTrainingIntegration(unittest.TestCase):
         expected_encoder = drive_encoder_config(env.driver_env, 8, 16)
         self.assertEqual(checkpoint['args'].get('actor_encoder_kwargs'),
                          expected_encoder if actor_encoder == 'drive' else None)
+        expected_critic_encoder = drive_encoder_config(
+            env.driver_env, critic_width[0] or 8, critic_width[1] or 16)
         self.assertEqual(checkpoint['args'].get('critic_encoder_kwargs'),
-                         expected_encoder if critic_encoder == 'drive' else None)
+                         expected_critic_encoder if critic_encoder == 'drive' else None)
 
         return checkpoint
 
@@ -372,6 +376,27 @@ class TestTrainingIntegration(unittest.TestCase):
                 for per in (False, True):
                     with self.subTest(actor=actor, critic=critic, per=per):
                         self.run_training(actor, critic, per)
+
+    def test_independent_critic_widths_and_actor_checkpoint(self):
+        from pufferlib.pufferl import load_fasttd3_policy
+        for widths in ((16, 32), (16, 0), (0, 32)):
+            with self.subTest(critic_width=widths):
+                checkpoint = self.run_training('drive', 'drive', True, critic_width=widths)
+                self.assertEqual(checkpoint['actor_state_dict']['encoder.ego_encoder.0.weight'].shape[0], 8)
+                for prefix in ('qnet1', 'qnet2'):
+                    key = prefix + '.encoder.ego_encoder.0.weight'
+                    self.assertEqual(checkpoint['qnet_state_dict'][key].shape[0], widths[0] or 8)
+                    self.assertEqual(checkpoint['qnet_target_state_dict'][key].shape,
+                                     checkpoint['qnet_state_dict'][key].shape)
+                actor, _ = networks()
+                actor.load_state_dict(checkpoint['actor_state_dict'])
+                with tempfile.TemporaryDirectory() as directory:
+                    path = str(Path(directory) / 'model.pt')
+                    torch.save(checkpoint, path)
+                    loaded, transform = load_fasttd3_policy(
+                        {'train': {'device': 'cpu'}, 'load_model_path': path, 'load_id': None}, FakeVecEnv())
+                raw = observations()
+                torch.testing.assert_close(loaded(transform(raw)), actor(raw))
 
     def test_per_without_beta(self):
         self.run_training('drive', 'drive', True, beta=False)

@@ -376,12 +376,14 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
         if args.agent != "fasttd3" or envs.asymmetric_obs:
             raise pufferlib.APIUsageError("Drive encoders require symmetric FastTD3 Drive observations")
-        encoder_kwargs = drive_encoder_config(
-            vecenv.driver_env, args.drive_encoder_input_size, args.drive_encoder_hidden_size)
         if actor_drive:
-            args.actor_encoder_kwargs = actor_kwargs["encoder_kwargs"] = encoder_kwargs
+            args.actor_encoder_kwargs = actor_kwargs["encoder_kwargs"] = drive_encoder_config(
+                vecenv.driver_env, args.drive_encoder_input_size, args.drive_encoder_hidden_size)
         if critic_drive:
-            args.critic_encoder_kwargs = critic_kwargs["encoder_kwargs"] = encoder_kwargs
+            args.critic_encoder_kwargs = critic_kwargs["encoder_kwargs"] = drive_encoder_config(
+                vecenv.driver_env,
+                args.critic_drive_encoder_input_size or args.drive_encoder_input_size,
+                args.critic_drive_encoder_hidden_size or args.drive_encoder_hidden_size)
 
     if env_type == "mtbench":
         actor_kwargs["n_obs"] = n_obs - envs.num_tasks + args.task_embedding_dim
