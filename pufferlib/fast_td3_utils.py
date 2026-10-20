@@ -374,7 +374,7 @@ class SimpleReplayBuffer(nn.Module):
 class PrioritizedReplay:
     """Proportional PER over completed per-agent segments with optional n-step targets."""
     def __init__(self, workers, agents, capacity, n_obs, n_act, device, alpha, eps, length=1,
-                 n_steps=1, gamma=0.99):
+                 n_steps=1, gamma=0.99, track_memory=False):
         if type(n_steps) is not int or not 1 <= n_steps <= capacity:
             raise ValueError("n_steps must be a positive integer <= replay capacity")
         self.n_steps, self.gamma = n_steps, gamma
@@ -387,6 +387,7 @@ class PrioritizedReplay:
                 ("truncations", (), torch.long), ("next_observations", (n_obs,), torch.float),
             )
         }
+        self.memory_ends = torch.zeros(shape, device=device, dtype=torch.bool) if track_memory else None
         self.mass = torch.zeros(shape, device=device)
         self.segment_lengths = torch.zeros(shape, device=device, dtype=torch.long)
         # Environment validity/boundaries already reside on CPU. Never copy sampled GPU indices back.
@@ -419,7 +420,22 @@ class PrioritizedReplay:
         self.lengths[worker, agents] = 0
 
     @torch.no_grad()
-    def record(self, worker, slot, valid, ends):
+    def end_memory(self, worker, slot):
+        """Close a collection window without making it an environment terminal."""
+        # Timeout bootstrap uses the pre-reset final observation and its old memory.
+        self.memory_ends[worker, slot] = ~(self.storage["dones"][worker, slot].bool()
+                                         | self.storage["truncations"][worker, slot].bool())
+        self._finish(worker, self.lengths[worker] > 0)
+
+    @torch.no_grad()
+    def record(self, worker, slot, valid, ends, memory_ends=None):
+        if memory_ends is not None:
+            memory_ends = memory_ends & ~ends
+        if self.memory_ends is not None:
+            self.memory_ends[worker, slot] = (False if memory_ends is None else
+                                             memory_ends.to(self.mass.device))
+        if memory_ends is not None:
+            ends = ends | memory_ends
         if self.n_steps > 1:
             self.valid[worker, slot] = valid.to(self.mass.device)
             self.latest_slots[worker] = slot
@@ -484,6 +500,8 @@ class PrioritizedReplay:
         else:
             out["next", "effective_n_steps"].fill_(1)
         out["mask"] = mask.flatten()
+        if self.memory_ends is not None:
+            out["_memory_ends"] = self.memory_ends.flatten()[indices] & mask.flatten()
         if beta is not None:
             probabilities = (mass[anchors].double() / total if self.alpha > 0 else
                              torch.full((count,), 1 / self.valid_count, device=mass.device, dtype=torch.float64))

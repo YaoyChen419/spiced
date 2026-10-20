@@ -24,22 +24,40 @@ class ObservationMemory(nn.Module):
     def step(self, observations, state=None):
         return self.cell(self.encoder(observations), state)
 
-    def sequence(self, observations):
+    def sequence(self, observations, resets=None, reset_steps=None):
         batch, length = observations.shape[:2]
         embedded = self.encoder(observations.flatten(0, 1)).reshape(batch, length, -1)
-        return self.unroll(embedded)
+        return self.unroll(embedded, resets, reset_steps)
 
     @torch.compiler.disable
-    def unroll(self, embedded):
-        output, _ = self.lstm(embedded)
-        return output.float()
+    def unroll(self, embedded, resets=None, reset_steps=None):
+        # Read positions outside Dynamo so varying reset locations do not specialize graphs.
+        reset_steps = [] if reset_steps is None else reset_steps.tolist()
+        if not reset_steps:
+            output, _ = self.lstm(embedded)
+            return output.float()
+        # Keep fused LSTM runs between actual memory resets, rather than stepping every time.
+        outputs, state, start = [], None, 0
+        for step in reset_steps:
+            if step > start:
+                output, state = self.lstm(embedded[:, start:step], state)
+                outputs.append(output)
+            if state is not None:
+                keep = (~resets[:, step]).reshape(1, embedded.shape[0], 1)
+                state = tuple(value * keep for value in state)
+            start = step
+        output, _ = self.lstm(embedded[:, start:], state)
+        return torch.cat((*outputs, output), dim=1).float()
 
 
 def sequence_features(memory, data, successor=False):
     length = data['_sequence_length']
     states = (data['_successor_states'] if successor else
               data['observations'].reshape(-1, length, data['observations'].shape[-1]))
-    output = memory.sequence(states)
+    output = memory.sequence(
+        states, data.get('_successor_memory_resets') if successor else None,
+        data.get('_successor_reset_steps') if successor else None,
+    )
     if successor and '_successor_indices' in data:
         indices = data['_successor_indices'].unsqueeze(-1).expand(-1, -1, output.shape[-1])
         return output.gather(1, indices)
@@ -47,7 +65,7 @@ def sequence_features(memory, data, successor=False):
 
 
 @torch.no_grad()
-def replay_successor_history(replay, anchors):
+def replay_successor_history(replay, anchors, with_memory_resets=False):
     """Replay the forward observations needed for n-step targets, from the segment origin."""
     workers = anchors // (replay.capacity * replay.agents)
     agents = anchors % replay.agents
@@ -64,7 +82,10 @@ def replay_successor_history(replay, anchors):
     lengths = (valid & prefix.long().cumprod(dim=1).bool()).sum(dim=1)
     # Repeat the last valid successor after a boundary; selected targets never use that tail.
     times = (starts[:, None] + torch.minimum(offsets, lengths[:, None] - 1)) % replay.capacity
-    return replay.storage['next_observations'][rows, times, columns]
+    observations = replay.storage['next_observations'][rows, times, columns]
+    if with_memory_resets:
+        return observations, replay.memory_ends[rows, times, columns]
+    return observations
 
 
 class RecurrentActor(Actor):
