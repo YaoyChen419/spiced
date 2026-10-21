@@ -112,7 +112,6 @@ class PufferDriveEnv:
         self.pending.clear()
         self.agent_dead.fill(False)
         self.has_dones = False
-        self.memory_resets = np.ones(self.num_envs, dtype=bool)
         self.observations = torch.as_tensor(observations.copy(), device=self.device, dtype=torch.float)
         return self.observations
 
@@ -176,10 +175,9 @@ class PufferDriveEnv:
             )
         self.has_dones = bool(transition_terminals.any() or truncations.any())
         sequence_ends_cpu = transition_terminals | truncations
-        self.memory_resets = sequence_ends_cpu | ~transition_ready | ~masks
 
         # Keep validity on the host, where the environment already produces done flags.
-        self.agent_dead[agent_ids] |= terminals & ~truncations
+        self.agent_dead[agent_ids] |= transition_terminals & ~truncations
         self.agent_dead[agent_ids] &= ~truncations
         # recv buffers stay unchanged until the next send; CUDA conversion is blocking.
         observations = torch.as_tensor(observations, device=self.device, dtype=torch.float)
@@ -207,6 +205,7 @@ class PufferDriveEnv:
             "observations": {"raw": {"obs": raw_observations}},
             "transition": previous,
             "received_count": received_count,
+            "transition_ready_cpu": transition_ready,
             "valid_cpu": valid_cpu,
             "sequence_ends_cpu": sequence_ends_cpu,
             "memory_ends_cpu": memory_ends_cpu,
@@ -237,6 +236,9 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     per_beta_enabled = train_config.get("per_beta_enabled", True)
     if not isinstance(per_beta_enabled, bool):
         raise pufferlib.APIUsageError("per_beta_enabled must be True or False")
+    for key in ("policy_frequency", "num_updates"):
+        if type(train_config[key]) is not int or train_config[key] < 1:
+            raise pufferlib.APIUsageError(f"{key} must be a positive integer")
     train_interval = train_config.get("train_interval_agent_steps", 0)
     if type(train_interval) is not int or train_interval < 0:
         raise pufferlib.APIUsageError("train_interval_agent_steps must be a nonnegative integer")
@@ -519,6 +521,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             num_workers, agents_per_worker, args.buffer_size, n_obs, n_act,
             device, args.per_alpha if use_per else 0, args.per_eps, args.per_sequence_length,
             n_steps=args.num_steps, gamma=args.gamma, track_memory=use_rnn,
+            keep_episode_memory=use_rnn,
         )
     replay_buffers = [
         SimpleReplayBuffer(
@@ -840,6 +843,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     last_log_agent_steps = agent_steps
     collected_since_update = 0
     memory_epoch = 0
+    critic_updates = 0
+    actor_updates = 0
     last_train_log_step = global_step
     interval_received = 0
     interval_valid = 0
@@ -902,9 +907,9 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 norm_obs = normalize_obs(obs)
             actor_detach.noise_scales.copy_(noise_scales_by_id[current_ids])
             if use_rnn:
-                resets = envs.memory_resets | envs.agent_dead[envs.agent_ids]
-                keep = ~torch.as_tensor(resets, device=device)[:, None]
-                memory = tuple(value[current_ids] * keep for value in memory_by_id)
+                # Original SPiCED carries memory through done/truncation and dead slots.
+                # Only the collection-window boundary below clears h/c.
+                memory = tuple(value[current_ids] for value in memory_by_id)
                 actions, memory = policy(obs=norm_obs, state=memory, dones=dones, has_dones=envs.has_dones)
                 for storage, value in zip(memory_by_id, memory):
                     storage.index_copy_(0, current_ids, value.float())
@@ -983,6 +988,10 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             worker_ids, transition.split(agents_per_worker),
             infos["valid_cpu"].reshape(-1, agents_per_worker),
         )):
+            # Initial async observations have no transition or recurrent history yet.
+            start = row * agents_per_worker
+            if use_rnn and not infos["transition_ready_cpu"][start]:
+                continue
             rb = replay_buffers[worker_id]
             valid_tensor = torch.from_numpy(worker_valid)
             rb.extend(worker_transition, valid=valid_tensor)
@@ -1015,8 +1024,9 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             if use_rnn:
                 # Returned workers have no pending action: their next decision starts from zero.
                 # Record this before targets are computed; in-flight workers are tagged on recv.
-                for worker_id in worker_ids:
-                    per.end_memory(int(worker_id), (replay_buffers[worker_id].ptr - 1) % args.buffer_size)
+                for row, worker_id in enumerate(worker_ids):
+                    if infos["transition_ready_cpu"][row * agents_per_worker]:
+                        per.end_memory(int(worker_id), (replay_buffers[worker_id].ptr - 1) % args.buffer_size)
             for i in range(args.num_updates):
                 if not ready_buffers:
                     break
@@ -1048,7 +1058,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 if data.numel() == 0:
                     continue
                 raw_successors = (replay_successor_history(per, replay_indices, with_memory_resets=True)
-                                  if use_rnn and args.num_steps > 1 else None)
+                                  if use_rnn else None)
                 if use_segments and args.obs_normalization:
                     for key in ("observations", ("next", "observations")):
                         raw = data[key]
@@ -1091,25 +1101,29 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 if use_rnn:
                     data["_sequence_length"] = args.per_sequence_length
                     current = data["observations"].reshape(-1, args.per_sequence_length, n_obs)
-                    if args.num_steps > 1:
-                        successor_obs, successor_resets = raw_successors
-                        successors = normalize_obs(
-                            successor_obs.flatten(0, 1), update=False,
-                        ).reshape_as(successor_obs) if args.obs_normalization else successor_obs
-                        data["_successor_indices"] = (
-                            torch.arange(args.per_sequence_length, device=device)[None, :]
-                            + data["next"]["effective_n_steps"].reshape(current.shape[:2])
-                        )
-                    else:
-                        successors = data["next"]["observations"].reshape_as(current)
-                        successor_resets = data["_memory_ends"].reshape(current.shape[:2])
+                    successor_obs, successor_resets, final_obs, branches = raw_successors
+                    successors = normalize_obs(
+                        successor_obs.flatten(0, 1), update=False,
+                    ).reshape_as(successor_obs) if args.obs_normalization else successor_obs
+                    final_obs = normalize_obs(
+                        final_obs.flatten(0, 1), update=False,
+                    ).reshape_as(final_obs) if args.obs_normalization else final_obs
+                    data["_successor_indices"] = (
+                        torch.arange(args.per_sequence_length, device=device)[None, :]
+                        + data["next"]["effective_n_steps"].reshape(current.shape[:2])
+                    )
+                    data["_successor_final_states"] = torch.cat((current[:, :1], final_obs), dim=1)
+                    data["_successor_branches"] = torch.cat((
+                        torch.zeros_like(branches[:, :1]), branches,
+                    ), dim=1)
                     data["_successor_states"] = torch.cat((current[:, :1], successors), dim=1)
                     data["_successor_memory_resets"] = torch.cat((
                         torch.zeros_like(successor_resets[:, :1]), successor_resets,
                     ), dim=1)
                     # Prepare sparse split points for the recurrent target-action path.
                     data["_successor_reset_steps"] = (
-                        data["_successor_memory_resets"].any(dim=0).nonzero().flatten().cpu()
+                        (data["_successor_memory_resets"] | data["_successor_branches"])
+                        .any(dim=0).nonzero().flatten().cpu()
                     )
 
                 # LeanRL-style updates return detached metrics instead of mutating a log input.
@@ -1121,11 +1135,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     key: value.clone() if graph_update else value
                     for key, value in metrics.items()
                 })
-                update_actor = (
-                    i % args.policy_frequency == 1
-                    if args.num_updates > 1
-                    else global_step % args.policy_frequency == 0
-                )
+                critic_updates += 1
+                update_actor = critic_updates % args.policy_frequency == 0
                 if update_actor:
                     qnet.requires_grad_(False)
                     metrics = (graph_update_pol if graph_update else update_pol)(data)
@@ -1134,6 +1145,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                         for key, value in metrics.items()
                     })
                     qnet.requires_grad_(True)
+                    actor_updates += 1
 
                 soft_update(qnet, qnet_target, args.tau)
 
@@ -1159,6 +1171,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 pbar.set_description(f"{sps: 4.4f} sps, " + desc)
                 with torch.no_grad():
                     logs = {
+                        "critic_updates": critic_updates,
+                        "actor_updates": actor_updates,
                         "actor_loss": logs_dict["actor_loss"].mean(),
                         "qf_loss": logs_dict["qf_loss"].mean(),
                         "qf_max": logs_dict["qf_max"].mean(),
@@ -1232,6 +1246,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         "SPS": (agent_steps - last_log_agent_steps) / (now - last_log_time),
         "agent_steps": agent_steps,
         "uptime": now - run_start_time,
+        "critic_updates": critic_updates,
+        "actor_updates": actor_updates,
         "critic_lr": q_scheduler.get_last_lr()[0],
         "actor_lr": actor_scheduler.get_last_lr()[0],
     })

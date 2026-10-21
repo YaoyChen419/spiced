@@ -261,10 +261,11 @@ class Drive(pufferlib.PufferEnv):
         self.num_envs = num_envs
         super().__init__(buf=buf)
         self.final_observations = (
-            np.empty_like(self.observations)
+            np.zeros_like(self.observations)
             if capture_final_observations
             else None
         )
+        self.final_terminals = np.zeros(self.num_agents, dtype=np.uint8) if capture_final_observations else None
         self.env_ids = []
         for i in range(num_envs):
             cur = agent_offsets[i]
@@ -310,6 +311,7 @@ class Drive(pufferlib.PufferEnv):
                 async_resets=self.async_resets,
                 dynamics_model=self._dynamics_model_flag,
                 final_observations=(self.final_observations[cur:nxt] if self.capture_final_observations else None),
+                final_terminals=(self.final_terminals[cur:nxt] if self.capture_final_observations else None),
             )
             self.env_ids.append(env_id)
 
@@ -336,8 +338,6 @@ class Drive(pufferlib.PufferEnv):
         binding.vec_reset(self.c_envs, seed)
         self.tick = 0
         self.truncations[:] = 0
-        if self.capture_final_observations:
-            self.terminals[:] = 0
         return self.observations, []
 
     def resample_maps(self):
@@ -409,6 +409,7 @@ class Drive(pufferlib.PufferEnv):
                 obs_partner_noise_speed=self.obs_partner_noise_speed,
                 async_resets=int(self.async_resets),
                 final_observations=(self.final_observations[cur:nxt] if self.capture_final_observations else None),
+                final_terminals=(self.final_terminals[cur:nxt] if self.capture_final_observations else None),
             )
             self.env_ids.append(env_id)
         self.c_envs = binding.vectorize(*self.env_ids)
@@ -432,10 +433,12 @@ class Drive(pufferlib.PufferEnv):
         )
         transition = None
         if self.capture_final_observations:
-            indices = np.flatnonzero(self.truncations)
+            transition_terminals = self.terminals | self.final_terminals
+            indices = np.flatnonzero(transition_terminals | self.truncations)
             if indices.size or resample:
                 transition = dict(
                     count=self.num_agents,
+                    terminals=transition_terminals.copy(),
                     indices=indices,
                     observations=self.final_observations[indices],
                 )
@@ -454,7 +457,6 @@ class Drive(pufferlib.PufferEnv):
             # Preserve the old-map transition before replacing the scenes.
             if transition is not None:
                 # resample_maps overwrites flags; retain the old transition's terminals.
-                transition["terminals"] = self.terminals.copy()
                 final_obs = self.observations.copy()
                 final_obs[transition["indices"]] = transition["observations"]
                 transition["indices"] = np.arange(self.num_agents)

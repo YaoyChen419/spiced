@@ -1,4 +1,4 @@
-"""SPICED-style zero-state sequence training on the unchanged ft-per replay.
+"""SPICED-style episode-continuing memory and zero-state sequence training.
 
 Collection uses shared-weight LSTMCells and explicit per-agent memory. Training
 unrolls each sampled segment from zero h/c, as in SPICED LSTMWrapper. No extra
@@ -25,13 +25,16 @@ class ObservationMemory(nn.Module):
     def step(self, observations, state=None):
         return self.cell(self.encoder(observations), state)
 
-    def sequence(self, observations, resets=None, reset_steps=None):
+    def sequence(self, observations, resets=None, reset_steps=None,
+                 final_observations=None, branches=None):
         batch, length = observations.shape[:2]
         embedded = self.encoder(observations.flatten(0, 1)).reshape(batch, length, -1)
-        return self.unroll(embedded, resets, reset_steps)
+        finals = (self.encoder(final_observations.flatten(0, 1)).reshape(batch, length, -1)
+                  if final_observations is not None else None)
+        return self.unroll(embedded, resets, reset_steps, finals, branches)
 
     @torch.compiler.disable
-    def unroll(self, embedded, resets=None, reset_steps=None):
+    def unroll(self, embedded, resets=None, reset_steps=None, finals=None, branches=None):
         # Read positions outside Dynamo so varying reset locations do not specialize graphs.
         reset_steps = [] if reset_steps is None else reset_steps.tolist()
         if not reset_steps:
@@ -43,12 +46,25 @@ class ObservationMemory(nn.Module):
             if step > start:
                 output, state = self.lstm(embedded[:, start:step], state)
                 outputs.append(output)
+            # A timeout's final observation belongs to the old episode. Evaluate it
+            # on a branch; carry only the real post-reset observation to later steps.
+            if finals is not None:
+                branch_state = None if state is None else tuple(value.squeeze(0) for value in state)
+                branch_h, _ = self.cell(finals[:, step], branch_state)
             if state is not None:
                 keep = (~resets[:, step]).reshape(1, embedded.shape[0], 1)
                 state = tuple(value * keep for value in state)
-            start = step
-        output, _ = self.lstm(embedded[:, start:], state)
-        return torch.cat((*outputs, output), dim=1).float()
+            if finals is not None:
+                output, state = self.lstm(embedded[:, step:step+1], state)
+                output = torch.where(branches[:, step, None, None], branch_h[:, None], output)
+                outputs.append(output)
+                start = step + 1
+            else:
+                start = step
+        if start < embedded.shape[1]:
+            output, _ = self.lstm(embedded[:, start:], state)
+            outputs.append(output)
+        return torch.cat(outputs, dim=1).float()
 
 
 def sequence_features(memory, data, successor=False):
@@ -58,6 +74,8 @@ def sequence_features(memory, data, successor=False):
     output = memory.sequence(
         states, data.get('_successor_memory_resets') if successor else None,
         data.get('_successor_reset_steps') if successor else None,
+        data.get('_successor_final_states') if successor else None,
+        data.get('_successor_branches') if successor else None,
     )
     if successor and '_successor_indices' in data:
         indices = data['_successor_indices'].unsqueeze(-1).expand(-1, -1, output.shape[-1])
@@ -75,6 +93,18 @@ def replay_successor_history(replay, anchors, with_memory_resets=False):
     times = (starts[:, None] + offsets) % replay.capacity
     rows, columns = workers[:, None], agents[:, None]
     available = (replay.latest_slots[workers] - starts) % replay.capacity + 1
+    if replay.keep_episode_memory:
+        # Use actual observations after auto-reset for continuing history; TD targets
+        # at the boundary itself still use the saved pre-reset final observation.
+        times = (starts[:, None] + torch.minimum(offsets, available[:, None] - 1)) % replay.capacity
+        finals = replay.storage['next_observations'][rows, times, columns]
+        next_times = (times + 1) % replay.capacity
+        following = replay.storage['observations'][rows, next_times, columns]
+        observations = torch.where((offsets + 1 < available[:, None])[..., None], following, finals)
+        resets = replay.memory_ends[rows, times, columns]
+        branches = (replay.storage['dones'][rows, times, columns].bool()
+                    | replay.storage['truncations'][rows, times, columns].bool())
+        return (observations, resets, finals, branches) if with_memory_resets else observations
     valid = replay.valid[rows, times, columns] & (offsets < available[:, None])
     ends = replay.storage['dones'][rows, times, columns].bool()
     ends |= replay.storage['truncations'][rows, times, columns].bool()
@@ -146,7 +176,11 @@ class RecurrentCritic(Critic):
 
 
 def recurrent_action(policy, observations, state, resets=None):
-    """The evaluation memory follows episode resets, never replay/BPTT boundaries."""
+    """Start each eval rollout at zero, then carry state as in original SPiCED.
+
+    Standard evaluators do not pass episode resets. Explicit resets remain available
+    to callers that deliberately want a different inference lifecycle.
+    """
     if not isinstance(policy, RecurrentActor):
         return policy(observations)
     if 'memory' not in state:
