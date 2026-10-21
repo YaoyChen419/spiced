@@ -46,7 +46,7 @@ from pufferlib.fast_td3_utils import (
     mark_step,
 )
 
-from pufferlib.fast_td3_recurrent import RecurrentActor, RecurrentCritic, replay_successor_history
+from pufferlib.fast_td3_recurrent import RecurrentActor, replay_successor_history
 
 torch.set_float32_matmul_precision("high")
 
@@ -394,7 +394,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             from pufferlib.fast_td3 import Actor, Critic
 
             actor_cls = RecurrentActor if use_rnn else Actor
-            critic_cls = RecurrentCritic if use_rnn else Critic
+            critic_cls = Critic
 
         actor_kwargs.update(
             {
@@ -634,18 +634,13 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     action_low, action_high
                 )
                 discount = args.gamma ** data["next"]["effective_n_steps"]
-                if use_rnn:
-                    qf1_next_target_projected, qf2_next_target_projected = qnet_target.sequence_projection(
-                        data, next_state_actions, rewards, bootstrap, discount,
-                    )
-                else:
-                    qf1_next_target_projected, qf2_next_target_projected = qnet_target.projection(
-                        next_critic_observations,
-                        next_state_actions,
-                        rewards,
-                        bootstrap,
-                        discount,
-                    )
+                qf1_next_target_projected, qf2_next_target_projected = qnet_target.projection(
+                    next_critic_observations,
+                    next_state_actions,
+                    rewards,
+                    bootstrap,
+                    discount,
+                )
                 qf1_next_target_value = qnet_target.get_value(qf1_next_target_projected)
                 qf2_next_target_value = qnet_target.get_value(qf2_next_target_projected)
                 if args.use_cdq:
@@ -662,7 +657,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                         qf2_next_target_projected,
                     )
 
-            qf1, qf2 = (qnet.sequence_values(data, actions) if use_rnn else qnet(critic_observations, actions))
+            qf1, qf2 = qnet(critic_observations, actions)
             qf1_logprobs = F.log_softmax(qf1, dim=1)
             qf2_logprobs = F.log_softmax(qf2, dim=1)
             qf1_losses = -torch.sum(qf1_next_target_dist * qf1_logprobs, dim=1)
@@ -721,7 +716,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             )
 
             actions = actor.sequence(data) if use_rnn else actor(data["observations"])
-            qf1, qf2 = (qnet.sequence_values(data, actions) if use_rnn else qnet(critic_observations, actions))
+            qf1, qf2 = qnet(critic_observations, actions)
             qf1_value = qnet.get_value(F.softmax(qf1, dim=1))
             qf2_value = qnet.get_value(F.softmax(qf2, dim=1))
             if args.use_cdq:
@@ -808,6 +803,10 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         )
         if torch_checkpoint["args"].get("use_rnn", False) != use_rnn:
             raise pufferlib.APIUsageError("Checkpoint and training recurrent architectures differ")
+        if any(".memory." in key for key in torch_checkpoint["qnet_state_dict"]):
+            raise pufferlib.APIUsageError(
+                "Actor-only recurrence requires MLP critics; start a fresh run instead of loading recurrent-Q checkpoints"
+            )
         actor.load_state_dict(torch_checkpoint["actor_state_dict"])
         obs_normalizer.load_state_dict(torch_checkpoint["obs_normalizer_state"])
         critic_obs_normalizer.load_state_dict(
@@ -1108,7 +1107,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     data["_successor_memory_resets"] = torch.cat((
                         torch.zeros_like(successor_resets[:, :1]), successor_resets,
                     ), dim=1)
-                    # Share the sparse split points across actor and both target critics.
+                    # Prepare sparse split points for the recurrent target-action path.
                     data["_successor_reset_steps"] = (
                         data["_successor_memory_resets"].any(dim=0).nonzero().flatten().cpu()
                     )
