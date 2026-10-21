@@ -40,8 +40,9 @@ probe = subprocess.run(compiler + ["-E", "-x", "c", "-"], input=
     text=True, capture_output=True, check=True)
 command += [str(source / "binding.c"), str(inih / "ini.c"), str(raylib / "lib/libraylib.a")]
 if "DRIVE_BUILD_EGL" in probe.stdout:
-    command += ["-lEGL"]
-command += ["-lGL", "-lm", "-ldl", "-lpthread", "-o", str(temporary)]
+    # Match main: only the EGL path directly references GL symbols.
+    command += ["-lEGL", "-lGL"]
+command += ["-lm", "-ldl", "-lpthread", "-o", str(temporary)]
 subprocess.run(command, cwd=root, check=True)
 temporary.replace(output)
 print("Built only Drive:", output)
