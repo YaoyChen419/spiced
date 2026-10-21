@@ -48,6 +48,8 @@ def load_config(argv=None):
     parser.add_argument("--buffer-min-transitions", type=int, default=10_000)
     parser.add_argument("--replay-steps", type=int, default=None, help="Explicit capacity per global vehicle")
     parser.add_argument("--sample-batch-size", type=int, default=2048)
+    parser.add_argument("--utd", type=float, default=4.0,
+                        help="Nominal critic samples per new vehicle transition; includes batch size")
     parser.add_argument("--per", type=literal, choices=(True, False), default=True)
     parser.add_argument("--per-alpha", type=float, default=0.4)
     parser.add_argument("--per-beta0", type=float, default=0.4)
@@ -85,6 +87,8 @@ def load_config(argv=None):
         parser.error("Keep the shared 32-step recurrent training convention")
     if args["sample_batch_size"] < 32 or args["sample_batch_size"] % 32:
         parser.error("sample-batch-size must be a positive multiple of 32")
+    if not math.isfinite(args["utd"]) or args["utd"] <= 0:
+        parser.error("utd must be finite and positive")
     if args["checkpoint_interval_agent_steps"] is None:
         args["checkpoint_interval_agent_steps"] = literal(cfg["train"]["checkpoint_interval"]) * args["train"]["batch_size"]
     if args["eval_interval_agent_steps"] is None:
@@ -166,10 +170,11 @@ def evaluate(args, actor, logger, step):
     return evaluator.collect_stats()
 
 
-def save_checkpoint(path, learner, args, global_step, rng):
+def save_checkpoint(path, learner, args, global_step, rng, update_credit=0.0):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     state = dict(learner=learner.state_dict(), full_args=args, global_step=global_step,
+                 update_credit=float(update_credit),
                  rng_numpy=rng.bit_generator.state, rng_torch=torch.get_rng_state(),
                  rng_cuda=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
                  rng_python=random.getstate(),
@@ -192,9 +197,10 @@ def main(argv=None):
     vec = load_env(args)
     collector = FlashSACCollector(vec)
     total = args["train"]["total_timesteps"]
-    estimated_interactions = max(1, math.ceil(total / vec.agents_per_batch))
-    cfg = Config(gamma=args["train"]["gamma"], decay_updates=estimated_interactions,
-                 warmup_updates=int(1e-6 * estimated_interactions),
+    estimated_updates = max(1, math.ceil(total * args["utd"] / args["sample_batch_size"]))
+    args["updates_per_interaction_step"] = vec.agents_per_batch * args["utd"] / args["sample_batch_size"]
+    cfg = Config(gamma=args["train"]["gamma"], decay_updates=estimated_updates,
+                 warmup_updates=int(1e-6 * estimated_updates),
                  use_amp=args["amp"], compile=args["compile"])
     learner = Learner(vec.driver_env, vec.num_agents, cfg, args["device"])
     from dataclasses import asdict
@@ -204,6 +210,7 @@ def main(argv=None):
         actor_bc_alpha=0.0, actor_noise_zeta_mu=2.0, actor_noise_zeta_max=16)
     rng = np.random.default_rng(seed)
     global_step = 0
+    update_credit = 0.0
     if args["load_model_path"]:
         state = torch.load(args["load_model_path"], map_location=learner.device, weights_only=False)
         global_step = state["global_step"]
@@ -214,6 +221,7 @@ def main(argv=None):
             args["flashsac"] = state["full_args"]["flashsac"]
         else:
             learner.load_state_dict(state["learner"])
+            update_credit = float(state.get("update_credit", 0.0))
             rng.bit_generator.state = state["rng_numpy"]
             torch.set_rng_state(state["rng_torch"].cpu())
             if state["rng_cuda"] is not None and torch.cuda.is_available():
@@ -224,6 +232,8 @@ def main(argv=None):
             learner.noise_count.zero_()
             print("Continuing learner with fresh simulation/replay; this is not exact rollout resumption.", flush=True)
     logger = Logger(args)
+    print(f"Target sample UTD: critic={args['utd']}, actor={args['utd'] / cfg.actor_period}; "
+          f"critic updates per full receive={args['updates_per_interaction_step']}", flush=True)
     try:
         if args["mode"] == "eval":
             if not args["load_model_path"]:
@@ -260,13 +270,23 @@ def main(argv=None):
             learner.observe(batch)
             if observed >= args["buffer_min_transitions"] and replay.ready_count:
                 beta = args["per_beta0"] + (1 - args["per_beta0"]) * min(1, global_step / total)
-                critic_sample = replay.sample(sample_sequences, rng=rng, beta=beta, prioritized=args["per"])
-                actor_sample = (replay.sample(sample_sequences, rng=rng, prioritized=False)
-                                if args["per"] and learner.update_step % 2 == 0 else None)
-                stats, errors = learner.update(critic_sample, actor_sample)
-                if args["per"]:
-                    replay.update_priorities(critic_sample["indices"], errors, critic_sample["mask"])
+                # Start credits only when replay can train; never catch up the warmup interval.
+                update_credit += count * args["utd"] / args["sample_batch_size"]
+                updates = int(update_credit)
+                update_credit -= updates
+                for _ in range(updates):
+                    if cfg.compile and learner.device.type == "cuda":
+                        # Graph iteration boundary only; collection LSTM h/c is unchanged.
+                        torch.compiler.cudagraph_mark_step_begin()
+                    critic_sample = replay.sample(sample_sequences, rng=rng, beta=beta, prioritized=args["per"])
+                    actor_sample = (replay.sample(sample_sequences, rng=rng, prioritized=False)
+                                    if args["per"] and learner.update_step % cfg.actor_period == 0 else None)
+                    stats, errors = learner.update(critic_sample, actor_sample)
+                    if args["per"]:
+                        replay.update_priorities(critic_sample["indices"], errors, critic_sample["mask"])
                 stats.update({"replay/beta": beta, "replay/ready_fragments": replay.ready_count,
+                              "train/critic_target_utd": args["utd"],
+                              "train/actor_target_utd": args["utd"] / cfg.actor_period,
                               "train/critic_sample_utd": learner.critic_samples / max(1, global_step),
                               "train/actor_sample_utd": learner.actor_samples / max(1, global_step)})
             if window_steps >= window_size:
@@ -291,11 +311,11 @@ def main(argv=None):
                 last_eval_step = global_step
                 next_eval = (global_step // eval_period + 1) * eval_period
             if global_step >= next_checkpoint:
-                save_checkpoint(args["checkpoint_path"], learner, args, global_step, rng)
+                save_checkpoint(args["checkpoint_path"], learner, args, global_step, rng, update_credit)
                 next_checkpoint = (global_step // checkpoint_period + 1) * checkpoint_period
         if last_eval_step != global_step and (args["eval"]["human_replay_eval"] or args["eval"]["self_play_eval"]):
             logger.log(evaluate(args, learner.actor, logger, global_step), global_step)
-        save_checkpoint(args["checkpoint_path"], learner, args, global_step, rng)
+        save_checkpoint(args["checkpoint_path"], learner, args, global_step, rng, update_credit)
     finally:
         collector.close()
         logger.close(args["load_model_path"] if args["mode"] == "eval" else args["checkpoint_path"])

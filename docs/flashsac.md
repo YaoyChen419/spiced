@@ -32,8 +32,12 @@ native/只纳入必要的网络层、分布、分类投影、奖励归一化和�
 - 保留tanh Gaussian及其Jacobian、双categorical Q的CE、含entropy的一阶TD投影。
 - 保留actor → temperature → critic → target EMA的顺序；actor每2次critic更新一次。
 - 温度目标来自sigma=.15，初值.01；Adam3e-4，cosine末值1.5e-4，tau=.01。
-- 默认一阶TD；每次向量recv后满足回放条件则更新1次。用户已明确确认。
-- 这不等于sample UTD=1：日志按有效采样位置/真实车辆步分别记录actor/critic sample UTD；
+- 保持此前确认的一阶TD；默认--utd 4，按用户口径“更新次数*batch size/新增车辆经验数”对齐官方并行脚本。
+  官方IsaacLab为2*2048/1024=4；本项目默认每recv4096条，因而做8次critic、4次actor更新。
+- 旧的每recv仅更新1次对应0.5/0.25，没有完成并行尺度换算，现已纠正。
+- 日志区分target UTD与有效采样位置/真实车辆步的sample UTD；padding、失效位置与warmup会令后者低于目标。
+  更新额度仅在回放就绪后积累，不追补warmup；不足一次更新的余数保留并随checkpoint保存。
+  学习率warmup/decay时长按新的总更新数重算，学习率端点不变。
   train/updates为更新调用数，另记录Adam成功step计数及AMP scale，区分overflow跳步。
 - 奖励归一化按在线有效车辆ID维护discounted return，统计只更新一次；回放采样不重复更新统计。
 - target的EMA仅更新参数；target BN在自身current+next交叉批次前向更新，与官方一致。
@@ -122,16 +126,21 @@ native/只纳入必要的网络层、分布、分类投影、奖励归一化和�
 
     python -m pufferlib.pufferl train puffer_drive --algorithm flashsac \\
       --wandb --wandb-project spiced_self_play --wandb-group flashSAC \\
-      --tag flashSAC_PER_DriveLSTM_seed42 \\
+      --tag flashSAC_PER_DriveLSTM_UTD4_seed42 \\
       --device cuda --amp True --compile True \\
+      --utd 4 \\
       --per True --per-alpha 0.4 --per-beta0 0.4 \\
       --checkpoint-interval-agent-steps 200000 \\
-      --checkpoint-path experiments/flashSAC_PER_seed42/latest.pt
+      --checkpoint-path experiments/flashSAC_PER_UTD4_seed42/latest.pt
 
 Drive/LSTM默认且强制共同结构，无需--rnn-name。容量1M、warmup10000、sample batch2048、
-每recv更新一次、actor每2次critic更新、Adam3e-4→1.5e-4、一阶TD、gamma=.99、
-奖励归一化、tau=.01、compile_mode=auto均按原生配置。20B预算、seed42及任务设置继承main。
+名义critic/actor样本UTD=4/2、actor每2次critic更新、Adam3e-4→1.5e-4、一阶TD、gamma=.99、
+奖励归一化、tau=.01、compile_mode=auto保持当前配置。此次仅对齐官方并行UTD，
+没有把IsaacLab脚本的三步TD或10M回放等其他参数一并带入。20B预算、seed42及任务设置继承main。
 PER开启为用户确认的扩展；主机numpy序列回放的数据放置与官方GPU replay不同，数学目标未因此更换。
 保存间隔200000车辆步沿用用户部署模板；达到阈值后的第一个完整向量批次保存，所以可略超过阈值。
 评估周期保持原PPO的262144000车辆步。不要带入旧FT的num-updates、train-interval、
 policy-frequency、buffer-size或batch-size参数。公平动作基线为ppo-continue；不能宣称等参数量。
+
+UTD=4的改动仅做静态检查；上文短训练结果对应此前旧调度，不能作为新UTD的运行验证。
+已经运行的进程不会随git pull改变更新频率；此次应重新启动新run，勿把旧UTD曲线当作UTD=4。
