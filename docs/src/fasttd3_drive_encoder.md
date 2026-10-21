@@ -15,9 +15,12 @@ road/partner:    masked max over objects
 fusion:         concat(ego, road, partner) -> GELU -> Linear -> ReLU
 ```
 
-Actor object-stream/fusion widths remain 64/256. Drive training uses
-128/512 for each Critic encoder; the downstream FastTD3 head widths remain
-unchanged. This is a capacity experiment, not a demonstrated learning fix.
+Drive training uses object-stream/fusion widths 256/512 for the Actor
+and each Critic. The configured delta_local observation remains 1125 dimensions
+(12 ego + 31*7 partner + 128*7 road features). Each object stream produces
+256 features; pooling and concatenation produce 768 features, fused to 512.
+The downstream FastTD3 hidden layers retain their original widths.
+Object slicing, masks, layer order, activations and training rules are unchanged.
 The earlier extra object ReLU and second fusion Linear are removed to match the
 released code. Native seven-category road one-hot encoding is used directly.
 
@@ -28,7 +31,7 @@ upstream unmasked pooling. Real category-zero/axis-zero objects remain valid.
 The full FastTD3 downstream networks remain:
 
 ```
-Actor: E(obs):256 -> 512 -> 256 -> 128 -> action:3 -> tanh
+Actor: E(obs):512 -> 512 -> 256 -> 128 -> action:3 -> tanh
 Q1/Q2: concat(E(obs):512, action:3) -> 1024 -> 512 -> 256 -> atoms:101
 ```
 
@@ -43,12 +46,24 @@ Generic defaults are MLP/MLP; the Drive task defaults to Drive/Drive.
 Full head widths retain their original parameter meanings.
 
 `drive_encoder_input_size` / `drive_encoder_hidden_size` remain the shared
-defaults (64/256), used by the Actor. Critic-only overrides
-`critic_drive_encoder_input_size` / `critic_drive_encoder_hidden_size` default
-to 0 (inherit each shared width) outside the Drive task. Drive sets them to
-128/512. To reproduce the previous equal-width encoders, set both overrides
-to 0. For the high-capacity Critic candidate, set the Critic input size to 256
-while retaining its output size of 512. PPO policy options are separate.
+defaults (64/256) outside the Drive task. Drive explicitly sets both shared
+widths and both Critic-specific widths to 256/512. Critic overrides of 0 inherit
+the respective shared width. PPO policy options are separate.
+
+For the light candidate, set both object-stream widths to 128 while retaining
+fusion width 512. For the wider-representation candidate, retain both object
+widths at 256 and set both fusion widths to 768. To reproduce the earlier
+64/256 Actor and 128/512 Critic configuration, set the shared widths to 64/256
+and the Critic-specific widths to 128/512.
+
+Parameter counts for the configured 1125 observations, 3 actions and 101 atoms:
+Actor 1,028,867 vs raw-MLP 741,123; each Q 1,812,069 vs raw-MLP 1,838,181.
+The online total is 4,653,005 vs raw-MLP 4,417,485 (about 5.3% more).
+These counts exclude target networks. Similar parameter counts do not imply
+equal compute: object layers execute once per object. A 512-dimensional fusion
+is a testable task representation, not a guarantee of lossless observation
+encoding. Keep training/evaluation settings matched for comparison; existing
+Drive raw-object and MLP running-normalization paths are retained.
 
 FastTD3 reports reduced sample/time efficiency with smaller standard MLPs;
 it does not prescribe Drive encoder widths. Prioritizing Critic capacity is
@@ -56,8 +71,10 @@ also supported by [BRO](https://arxiv.org/html/2405.16158) and
 [SimBa, Section 7.2](https://arxiv.org/html/2410.09754#S7.SS2), in their own
 experimental settings. See [FastTD3 Section 2.1](https://arxiv.org/html/2505.22642v1#S2.SS1)
 and its [standard network source](https://github.com/younggyoseo/FastTD3/blob/229ed59bbf43ea2f7a2d5d90d1076314839944d7/fast_td3/fast_td3.py).
-The 128/512 choice is a testable configuration, not a literature-proven optimum.
-No ftLSTM changes are integrated. Changed Critic shapes require fresh training;
+The 256/512 choice is a capacity experiment, not a literature-proven
+optimum or a demonstrated learning fix. No predictive auxiliary losses or
+attention modules are added.
+No ftLSTM changes are integrated. Changed Actor/Critic shapes require fresh training;
 the existing checkpoint encoder-metadata check rejects mismatched training
 widths. Actor-only evaluation still reconstructs the saved Actor widths.
 
