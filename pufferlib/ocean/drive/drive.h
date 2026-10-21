@@ -535,6 +535,7 @@ struct Drive {
     float *rewards;
     unsigned char *terminals;
     unsigned char *truncations;
+    float *final_observations; // Optional replay output; never replaces the public observation buffer.
     Log log;
     Log *logs;
     int num_agents;
@@ -2804,6 +2805,12 @@ void c_step(Drive *env) {
             env->truncations[i] = 1;
         }
         add_log(env);
+        if (env->final_observations) {
+            float *observations = env->observations;
+            env->observations = env->final_observations;
+            compute_observations(env);
+            env->observations = observations;
+        }
         if (env->async_resets) {
             // printf("[async_resets=1] Episode done at t=%d, resetting\n", env->timestep);
             c_reset(env);

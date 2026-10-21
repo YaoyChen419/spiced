@@ -918,10 +918,12 @@ class Evaluator:
 
         if mode == "self_play":
             self.self_play_stats = env_statistics
-            self.self_play_stats[0]["render_env_idx"] = render_env_idx
+            if self.self_play_stats:
+                self.self_play_stats[0]["render_env_idx"] = render_env_idx
         elif mode == "human_replay":
             self.human_replay_stats = env_statistics
-            self.human_replay_stats[0]["render_env_idx"] = render_env_idx
+            if self.human_replay_stats:
+                self.human_replay_stats[0]["render_env_idx"] = render_env_idx
 
     def _run_rollout(self, policy, env, mode, render_env_idx=None, per_env_logs=False, view_mode=None):
         """Run a single rollout. If render_env_idx is not None, render that env."""
@@ -948,7 +950,7 @@ class Evaluator:
 
         info_list = []
         for time_idx in range(self.sim_steps):
-            if mode == "human_replay" and not terminals[render_env_idx]:
+            if mode == "human_replay" and render_env_idx is not None and not terminals[render_env_idx]:
                 driver.render(view_mode=view_mode, env_idx=render_env_idx)
             elif mode == "self_play" and render_env_idx is not None:
                 driver.render(view_mode=view_mode, env_idx=render_env_idx)
@@ -956,13 +958,14 @@ class Evaluator:
             # Get action from policy
             with torch.no_grad():
                 ob_tensor = torch.as_tensor(obs).to(device)
-                logits, value = policy.forward_eval(ob_tensor, state)
-                action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
-                action_np = action.cpu().numpy().reshape(env.action_space.shape)
-
-            # Clip continuous actions to valid range
-            if isinstance(logits, torch.distributions.Normal):
-                action_np = np.clip(action_np, env.action_space.low, env.action_space.high)
+                if hasattr(policy, "sample_eval_actions"):
+                    action_np = policy.sample_eval_actions(ob_tensor, state).cpu().numpy().reshape(env.action_space.shape)
+                else:
+                    logits, value = policy.forward_eval(ob_tensor, state)
+                    action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
+                    action_np = action.cpu().numpy().reshape(env.action_space.shape)
+                    if isinstance(logits, torch.distributions.Normal):
+                        action_np = np.clip(action_np, env.action_space.low, env.action_space.high)
 
             # Step environment
             obs, rewards, terminals, truncated, info_list = env.step(action_np, per_env_logs=per_env_logs)
@@ -1100,7 +1103,11 @@ class Evaluator:
         for p in video_files:
             scenario_id = os.path.splitext(os.path.basename(p))[0]
             caption = f"scene_{scenario_id}_epoch_{epoch}_select_{render_mode}"
-            self.logger.wandb.log({f"render/{eval_mode}": wandb.Video(p, format="mp4", caption=caption)})
+            video = {f"render/{eval_mode}": wandb.Video(p, format="mp4", caption=caption)}
+            if hasattr(self.logger, "log_media"):
+                self.logger.log_media(video, epoch)
+            else:
+                self.logger.wandb.log(video)
 
         # Clean up
         for p in video_files:

@@ -9,6 +9,15 @@ warnings.filterwarnings("error", category=RuntimeWarning)
 
 import os
 import sys
+
+# Dispatch FlashSAC before importing PPO's C/CUDA advantage kernel.
+if __name__ == "__main__" and "--algorithm" in sys.argv:
+    algorithm_index = sys.argv.index("--algorithm")
+    if sys.argv[algorithm_index + 1:algorithm_index + 2] == ["flashsac"]:
+        del sys.argv[algorithm_index:algorithm_index + 2]
+        from pufferlib.flash_sac_train import main as flashsac_main
+        flashsac_main()
+        raise SystemExit(0)
 import glob
 import ast
 import time
