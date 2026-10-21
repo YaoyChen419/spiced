@@ -108,7 +108,6 @@ def load_env(args):
 class Logger:
     def __init__(self, args):
         self.wandb = None
-        self.last_step = 0
         if args["wandb"]:
             import wandb
             self.wandb = wandb
@@ -120,7 +119,6 @@ class Logger:
 
     def log(self, values, step):
         values = dict(values, agent_steps=step)
-        self.last_step = step
         print(json.dumps(values), flush=True)
         if self.wandb is not None:
             # W&B's internal row counter is independent of the shared vehicle-step x-axis.
@@ -129,8 +127,12 @@ class Logger:
     def close(self, checkpoint):
         if self.wandb is not None:
             if Path(checkpoint).is_file():
+                saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
+                metadata = {"agent_steps": int(saved["global_step"]),
+                            "update_calls": int(saved["learner"]["update_step"])}
+                del saved
                 artifact = self.wandb.Artifact("flashsac-" + self.wandb.run.id, type="model",
-                                              metadata={"agent_steps": self.last_step})
+                                              metadata=metadata)
                 artifact.add_file(str(checkpoint))
                 self.wandb.run.log_artifact(artifact)
             self.wandb.finish()
