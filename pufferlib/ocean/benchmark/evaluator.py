@@ -1102,7 +1102,8 @@ class Evaluator:
         render_mode = self.render_select_mode
         for p in video_files:
             scenario_id = os.path.splitext(os.path.basename(p))[0]
-            caption = f"scene_{scenario_id}_epoch_{epoch}_select_{render_mode}"
+            step_name = "agent_steps" if hasattr(self.logger, "log_media") else "epoch"
+            caption = f"scene_{scenario_id}_{step_name}_{epoch}_select_{render_mode}"
             video = {f"render/{eval_mode}": wandb.Video(p, format="mp4", caption=caption)}
             if hasattr(self.logger, "log_media"):
                 self.logger.log_media(video, epoch)

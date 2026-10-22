@@ -108,6 +108,10 @@ learner.py只打包数据、配置、计数、checkpoint和日志，不包含自
 
 ## 资源与验证边界
 
+2026-10-22已对直接迁入官方源码的v3版本完成本地运行及指标核对；
+最新结果、真实指标定义和原项目Delta-V口径限制见[flashsac_validation.md](flashsac_validation.md)。
+下方“此前步骤”的结果保留作历史记录，不能代替v3验证。
+
 回放默认目标容量1,000,000条；按车辆数向上取整为每车容量，且不少于32。
 1125维双观测float32约需9GB内存，另加模型、优化器、批次及其他开销。
 --replay-steps可显式控制每车容量；不能把训练内存占用当作算法性能结论。
@@ -130,7 +134,7 @@ learner.py只打包数据、配置、计数、checkpoint和日志，不包含自
 7. 默认compile+AMP+PER与Multiprocessing合用：256车辆步、23次更新调用，成功actor/critic步数7/22；
    公共eval命令也能读取本格式checkpoint输出原SP/HR字段。
 
-以上运行验证属于此前步骤。本轮只做静态核对，不执行测试、编译、仿真或训练。
+以上运行验证属于此前步骤；v3最新运行与指标验证见本文上方flashsac_validation.md。
 此前验证脚本/日志保存在Windows项目目录work/flashsac_migration_20261021/validation。
 
 ## AutoDL 正式训练
@@ -164,5 +168,5 @@ PER开启为用户确认的扩展；主机numpy序列回放的数据放置与官
 评估周期保持原PPO的262144000车辆步。不要带入旧FT的num-updates、train-interval、
 policy-frequency、buffer-size或batch-size参数。公平动作基线为ppo-continue；不能宣称等参数量。
 
-UTD=4的改动仅做静态检查；上文短训练结果对应此前旧调度，不能作为新UTD的运行验证。
+UTD=4已通过本次v3有界短测；上文旧调度结果不能替代v3验证，也不代表正式20B预算的学习结果。
 已经运行的进程不会随git pull改变更新频率；此次应重新启动新run，勿把旧UTD曲线当作UTD=4。

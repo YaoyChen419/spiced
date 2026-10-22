@@ -147,7 +147,7 @@ class Learner:
                  "actor/mean_action": "data/mean_action", "temperature/value": "ent_coef",
                  "temperature/loss": "losses/temperature_loss", "critic/loss": "losses/critic_loss",
                  "critic/max_entropy_bonus": "data/max_entropy_bonus"}
-        logs = {names[key]: float(value) for key, value in values.items()}
+        logs = {names[key]: float(value.detach()) for key, value in values.items()}
         logs.update({"learning_rate": self.optimizers[1].param_groups[0]["lr"],
                      "data/critic_updates": self.update_step, "data/amp_scale": self.scaler.get_scale()})
         for index, name in ((0, "actor"), (1, "critic")):

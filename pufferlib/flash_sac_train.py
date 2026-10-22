@@ -149,6 +149,7 @@ class Logger:
 
 
 def evaluate(args, actor, logger, step):
+    started = time.monotonic()
     from pufferlib.ocean.benchmark.evaluator import Evaluator
     config = copy.deepcopy(args)
     config["env"]["capture_final_observations"] = False
@@ -168,7 +169,7 @@ def evaluate(args, actor, logger, step):
             env.close()
         if config["eval"]["render_" + mode + "_eval"]:
             evaluator.log_videos(mode, step)
-    return evaluator.collect_stats()
+    return dict(evaluator.collect_stats(), **{"performance/benchmark": time.monotonic() - started})
 
 
 def save_checkpoint(path, learner, args, global_step, rng, update_credit=0.0):
@@ -264,12 +265,16 @@ def main(argv=None):
         log_slots = log_valid = 0
         environment_stats = defaultdict(list)
         while global_step < total:
-            collection_start = time.monotonic()
+            forward_start = time.monotonic()
             if cfg.compile and learner.device.type == "cuda":
                 torch.compiler.cudagraph_mark_step_begin()
             actions = learner.act(collector.observations, collector.agent_ids, collector.memory_starts)
+            profile["eval_forward"] += time.monotonic() - forward_start
+            env_start = time.monotonic()
             collector.send(actions)
             batch = collector.recv()
+            profile["env"] += time.monotonic() - env_start
+            copy_start = time.monotonic()
             count = len(batch["agent_ids"])
             global_step += count
             window_steps += count
@@ -278,7 +283,7 @@ def main(argv=None):
             log_valid += int(batch["valid"].sum())
             replay.add(batch)
             learner.observe(batch)
-            profile["env"] += time.monotonic() - collection_start
+            profile["eval_copy"] += time.monotonic() - copy_start
             train_start = time.monotonic()
             if observed >= args["buffer_min_transitions"] and replay.ready_count:
                 beta = args["per_beta0"] + (1 - args["per_beta0"]) * min(1, global_step / total)
@@ -337,9 +342,7 @@ def main(argv=None):
                 log_slots = log_valid = 0
                 last_log, last_log_step = now, global_step
             if global_step >= next_eval:
-                eval_start = time.monotonic()
                 logger.log(evaluate(args, learner.actor, logger, global_step), global_step)
-                profile["benchmark"] += time.monotonic() - eval_start
                 last_eval_step = global_step
                 next_eval = (global_step // eval_period + 1) * eval_period
             if global_step >= next_checkpoint:
