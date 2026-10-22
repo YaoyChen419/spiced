@@ -237,6 +237,12 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     normalize_mlp_obs = train_config["obs_normalization"] and not (actor_drive and critic_drive)
     use_per = train_config.get("prioritized_replay", False)
     use_rnn = train_config.get("use_rnn", False)
+    shared_memory = train_config.get("shared_drive_memory", False)
+    if not isinstance(shared_memory, bool):
+        raise pufferlib.APIUsageError("shared_drive_memory must be True or False")
+    use_shared_memory = shared_memory and use_rnn
+    if use_shared_memory and not (actor_drive and critic_drive):
+        raise pufferlib.APIUsageError("Shared Drive memory requires Drive for both Actor and Critic")
     use_segments = use_per or use_rnn
     if not isinstance(use_per, bool):
         raise pufferlib.APIUsageError("prioritized_replay must be True or False")
@@ -478,6 +484,15 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     else:
         raise ValueError(f"Agent {args.agent} not supported")
 
+    if use_shared_memory:
+        from pufferlib.fast_td3_recurrent import SharedRecurrentActor, SharedRecurrentCritic
+
+        if args.actor_encoder_kwargs != args.critic_encoder_kwargs:
+            raise pufferlib.APIUsageError("Shared Drive memory requires identical encoder widths")
+        actor_cls, critic_cls = SharedRecurrentActor, SharedRecurrentCritic
+    # Save the effective architecture, including explicit feedforward overrides.
+    args.shared_drive_memory = use_shared_memory
+
     if isinstance(policy, tuple):
         policy, loaded_normalizer = policy
         if actor_drive:
@@ -507,7 +522,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         from_module(actor).data.to_module(actor_detach)
         policy = actor_detach.explore
 
-    qnet = critic_cls(**critic_kwargs)
+    qnet = critic_cls(**critic_kwargs, **(
+        dict(encoder=actor.encoder, memory=actor.memory) if use_shared_memory else {}))
     qnet_target = critic_cls(**critic_kwargs)
     qnet_target.load_state_dict(qnet.state_dict())
     prepare_observations = None
@@ -521,8 +537,9 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         weight_decay=args.weight_decay,
         fused=device.type == "cuda",
     )
+    actor_parameters = list(actor.policy_parameters() if use_shared_memory else actor.parameters())
     actor_optimizer = optim.AdamW(
-        list(actor.parameters()),
+        actor_parameters,
         lr=torch.tensor(args.actor_learning_rate, device=device),
         weight_decay=args.weight_decay,
         fused=device.type == "cuda",
@@ -662,18 +679,23 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             )
 
             with torch.no_grad():
-                next_state_actions = ((actor.sequence(data, successor=True) if use_rnn else actor(next_observations, **({"objects": next_objects} if use_drive else {}))) + clipped_noise).clamp(
-                    action_low, action_high
-                )
+                # RSAC-Share: the target backbone supplies the next history to both
+                # the live policy head and target Q heads (no target policy head).
+                target_features = (qnet_target.sequence_features(data, successor=True)
+                                   if use_shared_memory else None)
+                next_actions = (actor.decode(target_features) if use_shared_memory else
+                                actor.sequence(data, successor=True) if use_rnn else
+                                actor(next_observations, **({"objects": next_objects} if use_drive else {})))
+                next_state_actions = (next_actions + clipped_noise).clamp(action_low, action_high)
                 discount = args.gamma ** data["next"]["effective_n_steps"]
                 qf1_next_target_projected, qf2_next_target_projected = (
                     qnet_target.projection(
-                        next_critic_observations,
+                        target_features if use_shared_memory else next_critic_observations,
                         next_state_actions,
                         rewards,
                         bootstrap,
                         discount,
-                        **({"objects": next_objects} if use_drive else {}),
+                        **({"objects": next_objects} if use_drive and not use_shared_memory else {}),
                     )
                 )
                 qf1_next_target_value = qnet_target.get_value(qf1_next_target_projected)
@@ -692,7 +714,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                         qf2_next_target_projected,
                     )
 
-            qf1, qf2 = qnet(critic_observations, actions, **({"objects": objects} if use_drive else {}))
+            features = qnet.sequence_features(data) if use_shared_memory else critic_observations
+            qf1, qf2 = qnet(features, actions, **({"objects": objects} if use_drive and not use_shared_memory else {}))
             qf1_logprobs = F.log_softmax(qf1, dim=1)
             qf2_logprobs = F.log_softmax(qf2, dim=1)
             qf1_losses = -torch.sum(qf1_next_target_dist * qf1_logprobs, dim=1)
@@ -750,9 +773,17 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 else data["observations"]
             )
 
-            actions = (actor.sequence(data) if use_rnn else
-                       actor(data["observations"], **({"objects": objects} if use_drive else {})))
-            qf1, qf2 = qnet(critic_observations, actions, **({"objects": objects} if use_drive else {}))
+            if use_shared_memory:
+                # Recompute after the critic step; both branches read this one
+                # detached history. Only policy-head parameters receive gradients.
+                with torch.no_grad():
+                    features = qnet.sequence_features(data)
+                actions = actor.decode(features)
+            else:
+                features = critic_observations
+                actions = (actor.sequence(data) if use_rnn else
+                           actor(data["observations"], **({"objects": objects} if use_drive else {})))
+            qf1, qf2 = qnet(features, actions, **({"objects": objects} if use_drive and not use_shared_memory else {}))
             qf1_value = qnet.get_value(F.softmax(qf1, dim=1))
             qf2_value = qnet.get_value(F.softmax(qf2, dim=1))
             if args.use_cdq:
@@ -772,7 +803,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         scaler.unscale_(actor_optimizer)
         if args.use_grad_norm_clipping:
             actor_grad_norm = torch.nn.utils.clip_grad_norm_(
-                actor.parameters(),
+                actor.policy_parameters() if use_shared_memory else actor.parameters(),
                 max_norm=args.max_grad_norm if args.max_grad_norm > 0 else float("inf"),
             )
         else:
@@ -849,7 +880,9 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             raise pufferlib.APIUsageError("Checkpoint observation normalization differs from training")
         if torch_checkpoint["args"].get("use_rnn", False) != use_rnn:
             raise pufferlib.APIUsageError("Checkpoint and training recurrent architectures differ")
-        if any(".memory." in key for key in torch_checkpoint["qnet_state_dict"]):
+        if saved_args.get("shared_drive_memory", False) != use_shared_memory:
+            raise pufferlib.APIUsageError("Checkpoint and training shared-memory architectures differ")
+        if not use_shared_memory and any(".memory." in key for key in torch_checkpoint["qnet_state_dict"]):
             raise pufferlib.APIUsageError(
                 "Actor-only recurrence requires MLP critics; start a fresh run instead of loading recurrent-Q checkpoints"
             )
@@ -1107,7 +1140,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     data["_actor_observations"] = data["observations"]
                 # Only parameter-free objects are shared; learned features are recomputed.
                 objects = next_objects = None
-                if prepare_observations is not None:
+                if prepare_observations is not None and not use_shared_memory:
                     objects = prepare_observations(data["observations"], dtype=amp_dtype if amp_enabled else None)
                     next_objects = prepare_observations(data["next"]["observations"], dtype=amp_dtype if amp_enabled else None)
                 if use_segments and normalize_mlp_obs:

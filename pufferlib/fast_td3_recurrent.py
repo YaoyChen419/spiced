@@ -150,6 +150,64 @@ class RecurrentActor(Actor):
         return actions + torch.randn_like(actions) * self.noise_scales, state
 
 
+class SharedRecurrentActor(RecurrentActor):
+    """Shared Drive/LSTM representation with a full, independently trained policy head.
+
+    Critic-only representation gradients follow RSAC-Share (Yang & Nguyen, 2021).
+    The recurrent state size remains SPiCED's 256; native FastTD3 head widths stay.
+    """
+    def __init__(self, *, encoder_kwargs, n_obs, **kwargs):
+        from pufferlib.drive_encoder import DriveEncoder
+
+        if encoder_kwargs is None or n_obs != encoder_kwargs['observation_size']:
+            raise ValueError("Shared memory requires matching Drive observations")
+        Actor.__init__(self, n_obs=256, **kwargs)
+        self.encoder_kwargs = encoder_kwargs
+        self.encoder = DriveEncoder(**encoder_kwargs).to(self.device)
+        self.hidden_size = 256
+        self.memory = ObservationMemory(nn.Identity(), self.hidden_size, self.device,
+                                        input_size=self.encoder.hidden_size)
+
+    def decode(self, features):
+        return self.fc_mu(self.fc_head(self.net(features)))
+
+    def forward(self, observations, state=None):
+        with torch.no_grad():
+            h, c = self.memory.step(self.encoder(observations), state)
+        return self.decode(h), (h, c)
+
+    def policy_parameters(self):
+        for module in (self.net, self.fc_head, self.fc_mu):
+            yield from module.parameters()
+
+    def sequence(self, data, successor=False):
+        with torch.no_grad():
+            features = sequence_features(self.memory, data, successor, self.encoder)
+        return self.decode(features.flatten(0, 1))
+
+
+class SharedRecurrentCritic(Critic):
+    """Two independent distributional Q heads over one Drive/LSTM backbone.
+
+    Online modules alias the Actor's backbone; targets construct their own copy.
+    A single critic optimizer owns both the backbone and Q heads.
+    """
+    def __init__(self, *, n_obs, encoder_kwargs, encoder=None, memory=None, **kwargs):
+        from pufferlib.drive_encoder import DriveEncoder
+
+        if encoder_kwargs is None or n_obs != encoder_kwargs['observation_size']:
+            raise ValueError("Shared memory requires matching Drive observations")
+        super().__init__(n_obs=256, **kwargs)
+        self.encoder = (DriveEncoder(**encoder_kwargs).to(self.device)
+                        if encoder is None else encoder)
+        self.memory = (ObservationMemory(nn.Identity(), 256, self.device,
+                                        input_size=self.encoder.hidden_size)
+                       if memory is None else memory)
+
+    def sequence_features(self, data, successor=False):
+        return sequence_features(self.memory, data, successor, self.encoder).flatten(0, 1)
+
+
 class RecurrentCritic(Critic):
     def __init__(self, *args, **kwargs):
         n_obs = kwargs['n_obs']

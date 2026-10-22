@@ -1,14 +1,13 @@
-# Actor-only memory integration
+# Drive memory integration
 
-The current merged implementation and its exact lifecycle are documented in
-[fasttd3_lstm.md](fasttd3_lstm.md). Source branch: ftLSTM@3e5f508c.
+Current architecture and replay lifecycle are documented in
+[fasttd3_lstm.md](fasttd3_lstm.md).
 
-Actor memory follows the source collection-window lifecycle, not per-episode
-resets or burn-in. Both critics remain feedforward and retain their independent
-Drive encoders. Historical recurrent-Q classes are kept for reference tests;
-the training factory does not select them.
+Drive defaults to shared Drive128/fusion512 + LSTM256 for the Actor and both Qs.
+Only the critic losses train this backbone; policy/Q heads remain independent.
+Use --train.shared-drive-memory False for the earlier Actor-only recurrent
+control, or --rnn-name None for independent feedforward encoders.
 
-The merge keeps ft-drive buffer64, two updates per 65536 collected slots,
-batch32768 and summed segment priorities. The former ftLSTM buffer96/64-update
-experiment configuration is not imported. No better convergence or production
-throughput is inferred from this merge.
+Memory continues within a collection window and resets between learning windows;
+training fragments start from zero. This change does not introduce burn-in,
+per-episode memory reset or previous-action/reward history inputs.

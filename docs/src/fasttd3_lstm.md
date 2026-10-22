@@ -1,73 +1,92 @@
-# Drive + Actor-only LSTM on FastTD3
+# Shared Drive + LSTM on FastTD3
 
-Merged source: ftLSTM 3e5f508c. Configuration baseline: ft-drive 05220550.
-Only the Actor is recurrent. Q1/Q2 and target Qs retain the existing independent
-Drive encoders and full feedforward FastTD3 heads. No auxiliary model losses,
-attention, burn-in or replayed hidden-state snapshots are introduced.
+Updated 2026-10-22. Drive defaults to shared_drive_memory=True and Recurrent.
+The shared representation is trained by the two Q losses only. There are no
+auxiliary model losses, attention, burn-in or replayed hidden-state snapshots.
 
-## Actual network order
+## Network and gradient ownership
 
 ```
-Actor: raw objects -> Drive256/fusion512 -> Linear512/ReLU -> Linear256/ReLU
-       -> LSTM256 -> Linear128/ReLU -> action3/tanh
-Q1/Q2: raw objects -> Drive256/fusion512 -> concat(action3)
-       -> 1024 -> 512 -> 256 -> 101 distribution logits
+raw ego/partner/road objects -> shared Drive128/fusion512 -> shared LSTM256
+  -> Actor: 256 -> 512 -> 256 -> 128 -> action3/tanh
+  -> Q1: concat(memory256, action3) -> 1024 -> 512 -> 256 -> 101 logits
+  -> Q2: concat(memory256, action3) -> 1024 -> 512 -> 256 -> 101 logits
 ```
 
-This preserves the ftLSTM Actor placement and width; it does not put an additional
-LSTM directly after Drive and then retain a second complete Actor MLP. Collection
-uses an LSTMCell sharing the sequence LSTM weights. Drive is applied frame by
-frame before the original Actor observation MLP. Current, successor and final
-Actor histories retain raw road categories even with MLP critics. Critic-only
-running normalization remains separate from those raw Actor histories.
+The original PPO also shares Drive/LSTM before its action and V heads. FastTD3
+retains two independent distributional Q heads and its full native hidden widths;
+only the observation/history backbone is shared. LSTM256 follows SPiCED, not a
+claim that 256 is a lossless history representation or an optimal FastTD3 width.
 
-## Memory and replay semantics inherited from the source implementation
+The online Actor and Critic reference the exact same encoder and memory modules.
+The critic optimizer owns the backbone and both Q heads exactly once. The Actor
+optimizer owns only its 512/256/128 policy head. Actor optimization recomputes one
+current history after the critic step, detaches it, and passes it to both policy
+and frozen Q heads. The action-to-Q gradient remains intact. No learned features
+are cached across optimizer steps.
 
-Collection memory is indexed by persistent agent IDs and is cleared after each
-learning window. It continues through done/truncation/dead slots within that
-window, as in the source SPiCED-style experiment. Each sampled training fragment
-starts with zero h/c; sequence length remains 32, without burn-in. This is not
-episode-reset memory or a guaranteed 32-step collector horizon. The remaining
-collection/replay context mismatch is an inherited experiment choice, not repaired
-by this encoder merge. Evaluation starts from zero and carries state for the rollout.
+The target critic has a separate shared Drive/LSTM and two target Q heads. As in
+RSAC-Share, its reconstructed successor history supplies both the live policy
+head (with FastTD3 target-action noise) and target Q heads. FastTD3 still has no
+target policy head. This differs from the old Actor-only control, which used the
+online Actor history and feedforward target Qs. All target backbone/Q parameters
+follow the existing Polyak update, once per critic update.
 
-Episode-aware TD targets use real final observations at resets. A final-observation
-branch reads the old Actor state without contaminating subsequent reset-scene
-history. Q targets need the successor Actor history, not a recurrent Q history.
-Invalid positions do not contribute to losses or priorities, but can remain in
-recurrent context according to the source lifecycle. Learned features are recomputed
-after updates; critic parameters are frozen during Actor optimization while the
-action gradient remains intact.
+At the configured dimensions: Drive 251,904 parameters; LSTM 788,480;
+policy head 296,195; each Q head 948,325. Unique online total: 3,233,229,
+excluding target networks. Do not sum Actor and Critic totals without deduplicating
+the shared modules. Lower parameter count does not predict SPS or learning gains.
 
-PER retains ft-drive's summed valid TD-error priority, not a new R2D2 aggregation.
-Uniform recurrent replay samples completed segments using alpha=0. Standard
-nonrecurrent replay and the existing one-step PER restriction are preserved.
-The source persistent critic-update counter controls Actor delay across blocks.
+## Memory/replay semantics retained from ftLSTM 3e5f508c
+
+Collection state is indexed by persistent agent IDs, continues through
+termination/truncation/dead slots within a learning window, and is cleared after
+that window. Sampled fragments start at zero h/c, length32, without burn-in.
+Evaluation starts at zero and carries state for the rollout. This preserves the
+existing lifecycle rather than introducing episode-reset memory. Collection and
+replay context can still differ; shared representation does not fix that issue.
+Only observation history is used, as in the supplied PPO; previous action/reward
+inputs have not been added.
+
+Successor histories retain real final observations at TD boundaries. Final-state
+branches read old history without contaminating following reset-scene context.
+Both target Qs now use that history. Invalid positions remain excluded from
+loss/priority, but can remain in history under the existing lifecycle.
+
+Replay/PER, summed valid TD-error priority, importance correction, one-step TD,
+reward/noise rules, delayed policy updates and simulator sources are unchanged.
+Uniform recurrent replay still uses segments with alpha=0.
 
 ## Configuration and loading
 
-Drive now defaults to rnn_name=Recurrent. Use --rnn-name None for the feedforward
-control. Object/fusion widths stay 256/512; buffer64, batch32768, num_updates2,
-policy_frequency2 and train_interval_agent_steps65536 are unchanged. Width128
-remains an explicit CLI option, not another default change in this merge.
+- Default: shared_drive_memory=True, rnn_name=Recurrent, Drive128/fusion512.
+- --train.shared-drive-memory False: retain the old Actor-only recurrent control.
+- --rnn-name None: retain independent feedforward Drive encoders; sharing is inactive.
+- Shared mode requires both encoders to be Drive and their widths to match.
 
-Start a new run. Recurrent/nonrecurrent and Drive width/layout mismatches are
-rejected on training load. Evaluation reconstructs both recurrence and the Drive
-encoder from checkpoint metadata. Checkpoints remain weight warm-starts, not exact
-optimizer/replay/RNG/collector resumes.
+Buffer64, batch32768, num_updates2, policy_frequency2 and collection interval65536
+are retained. The shared model requires a fresh run. Training rejects old
+Actor-only/shared architecture mismatches. Evaluation reconstructs the saved
+architecture and widths, including older nonshared policies. Checkpoints remain
+weight warm-starts, not exact optimizer/replay/RNG/collector resumes.
 
-The imported C-binding changes isolate replay final observations/terminal flags
-from platform outputs and use independent RNG state for side-channel noise. They
-do not change reward or motion rules. Rebuild the Drive binding after updating.
+## Evidence and verification
 
-## Focused verification
+The sharing/critic-only gradients and target-history choice follow
+[RSAC-Share, section6.3](https://arxiv.org/html/2110.12628#S6.SS3) and its
+[official implementation](https://github.com/zhihanyang2022/off-policy-continuous-control/blob/pub/offpcc/algorithms_recurrent/recurrent_sac_sharing.py).
+The independent policy and Q widths follow
+[FastTD3](https://arxiv.org/html/2505.22642v1#S2.SS1).
+This is a shared recurrent adaptation of FastTD3, not an unchanged native baseline
+or a claim that the SAC sharing results transfer automatically.
 
 ```
-python -m unittest tests.test_fast_td3_drive_lstm tests.test_fast_td3_drive_encoder tests.test_fast_td3_actor_only tests.test_fast_td3_recurrent tests.test_fast_td3_segment_memory tests.test_fast_td3_spiced_lifecycle tests.test_drive_final_observations tests.test_fast_td3_normalization -q
-PYTHONPATH=. python scripts/smoke_fasttd3_recurrent.py --device cuda --async-workers --horizon 32 --full-size
+python -m unittest tests.test_fast_td3_shared_memory tests.test_fast_td3_drive_lstm tests.test_fast_td3_drive_encoder tests.test_fast_td3_actor_only tests.test_fast_td3_recurrent tests.test_fast_td3_segment_memory tests.test_fast_td3_spiced_lifecycle tests.test_drive_final_observations tests.test_fast_td3_normalization -q
+PYTHONPATH=. python scripts/smoke_fasttd3_recurrent.py --device cuda --async-workers --horizon 32 --full-size --compile
 ```
 
-Coverage includes encoder combinations, PER on/off and beta off, cell/sequence
-agreement, encoder/LSTM gradients, policy reload and the real final-observation
-side channel. Small real-environment CUDA BF16 smoke checks use batch64 and eight
-agents, not the production batch. Production speed, memory and learning are unverified.
+Tests cover actual uniform/PER updates, beta on/off, shared optimizer ownership,
+critic-only backbone learning, action gradients, history-sensitive Q values,
+target EMA, cell/sequence agreement and saved-policy reload. Real-environment
+CUDA BF16 smoke uses batch64/eight agents. Production batch32768 speed/memory and
+multi-seed learning remain unverified.

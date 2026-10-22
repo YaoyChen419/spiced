@@ -86,7 +86,7 @@ class ActorOnlyTests(unittest.TestCase):
                     torch=torch, F=F, autocast=autocast, amp_device_type='cpu',
                     amp_dtype=torch.bfloat16, amp_enabled=False,
                     actor=actor, qnet=qnet, qnet_target=target,
-                    envs=SimpleNamespace(asymmetric_obs=False), use_rnn=True, use_drive=False,
+                    envs=SimpleNamespace(asymmetric_obs=False), use_rnn=True, use_drive=False, use_shared_memory=False,
                     use_per=True, use_per_beta=True, use_segments=True,
                     policy_noise=.001, noise_clip=.5, action_low=-1., action_high=1.,
                     scaler=GradScaler(enabled=False),

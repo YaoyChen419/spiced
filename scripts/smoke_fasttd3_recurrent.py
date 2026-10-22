@@ -24,7 +24,7 @@ sys.argv = sys.argv[:1]
 import torch
 from pufferlib.pufferl import NoLogger, load_config, load_env, load_fasttd3_policy
 from pufferlib.fast_td3_train import train
-from pufferlib.fast_td3_recurrent import RecurrentActor, recurrent_action
+from pufferlib.fast_td3_recurrent import RecurrentActor, SharedRecurrentActor, recurrent_action
 from pufferlib.ocean.drive.drive import save_map_binary
 
 
@@ -54,7 +54,9 @@ with tempfile.TemporaryDirectory(prefix='ftper-lstm-smoke-') as folder:
                          num_atoms=101 if options.full_size else 11,
                          per_sequence_length=options.horizon,
                          actor_encoder=options.encoder, critic_encoder=options.encoder,
-                         use_rnn=not options.mlp, prioritized_replay=not options.uniform,
+                         use_rnn=not options.mlp,
+                         shared_drive_memory=not options.mlp and options.encoder == 'drive',
+                         prioritized_replay=not options.uniform,
                          learning_starts=0, train_interval_agent_steps=32,
                          checkpoint_interval=0, data_dir=str(folder / 'checkpoints'))
     args['rnn_name'] = None if options.mlp else 'Recurrent'
@@ -97,7 +99,8 @@ with tempfile.TemporaryDirectory(prefix='ftper-lstm-smoke-') as folder:
         torch.manual_seed(42)
         encoder = saved['args'].get('actor_encoder_kwargs')
         n_obs = encoder['observation_size'] if encoder else saved['actor_state_dict']['memory.encoder.0.weight'].shape[1]
-        initial = RecurrentActor(n_obs=n_obs,
+        actor_cls = SharedRecurrentActor if saved['args'].get('shared_drive_memory', False) else RecurrentActor
+        initial = actor_cls(n_obs=n_obs,
                                   n_act=saved['actor_state_dict']['fc_mu.0.weight'].shape[0],
                                   num_envs=8, hidden_dim=args['train']['actor_hidden_dim'],
                                   init_scale=.01, device=options.device, encoder_kwargs=encoder)

@@ -254,12 +254,12 @@ class FakeVecEnv:
 
 
 class TestTrainingIntegration(unittest.TestCase):
-    def run_training(self, actor_encoder, critic_encoder, per, beta=True, device='cpu', compile=False, policy=None, critic_width=(0, 0), recurrent=False):
+    def run_training(self, actor_encoder, critic_encoder, per, beta=True, device='cpu', compile=False, policy=None, critic_width=(0, 0), recurrent=False, shared=False):
         from pufferlib.pufferl import load_config
         from pufferlib.fast_td3_train import train
         with mock.patch('sys.argv', ['test']):
             config = load_config('puffer_drive')
-        config['train'].update(use_rnn=recurrent, actor_encoder=actor_encoder, critic_encoder=critic_encoder,
+        config['train'].update(shared_drive_memory=shared, use_rnn=recurrent, actor_encoder=actor_encoder, critic_encoder=critic_encoder,
                                device=device, compile=compile, amp=device == 'cuda',
                                total_timesteps=96, learning_starts=0, measure_burnin=0,
                                batch_size=16, buffer_size=8, per_sequence_length=4,
@@ -284,8 +284,13 @@ class TestTrainingIntegration(unittest.TestCase):
             expected_target = []
             optimizer_step = torch.optim.AdamW.step
 
+            from pufferlib.fast_td3_recurrent import SharedRecurrentCritic
+
             def make_critic(**kwargs):
-                model = Critic(**kwargs)
+                if shared:
+                    model = SharedRecurrentCritic(**kwargs)
+                else:
+                    model = Critic(**kwargs)
                 if not live_critic:
                     live_critic.append(model)
                     expected_target.extend(p.detach().clone() for p in model.parameters())
@@ -304,7 +309,8 @@ class TestTrainingIntegration(unittest.TestCase):
                 stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
                 if device == 'cpu':
-                    stack.enter_context(mock.patch('pufferlib.fast_td3.Critic', side_effect=make_critic))
+                    stack.enter_context(mock.patch('pufferlib.fast_td3_recurrent.SharedRecurrentCritic' if shared else
+                                                  'pufferlib.fast_td3.Critic', side_effect=make_critic))
                     stack.enter_context(mock.patch.object(torch.optim.AdamW, 'step', record_step))
                 logs = train('puffer_drive', config, env, policy=policy, logger=logger)
             checkpoint = torch.load(logger.close.call_args.args[0], weights_only=False, map_location='cpu')

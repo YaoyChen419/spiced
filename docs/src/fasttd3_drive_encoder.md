@@ -15,10 +15,11 @@ road/partner:    masked max over objects
 fusion:         concat(ego, road, partner) -> GELU -> Linear -> ReLU
 ```
 
-Drive training uses object-stream/fusion widths 256/512 for the Actor
-and each Critic. The configured delta_local observation remains 1125 dimensions
+Drive training uses object-stream/fusion widths 128/512 for the Actor
+and the shared recurrent backbone. With --rnn-name None, Actor and each Critic
+retain independent encoders of those widths. The configured delta_local observation remains 1125 dimensions
 (12 ego + 31*7 partner + 128*7 road features). Each object stream produces
-256 features; pooling and concatenation produce 768 features, fused to 512.
+128 features; pooling and concatenation produce 384 features, fused to 512.
 The downstream FastTD3 hidden layers retain their original widths.
 Object slicing, masks, layer order, activations and training rules are unchanged.
 The earlier extra object ReLU and second fusion Linear are removed to match the
@@ -28,14 +29,14 @@ The requested padding correction masks zero-filled missing objects before max;
 an empty set gives a zero pooled vector. This explicitly differs from the
 upstream unmasked pooling. Real category-zero/axis-zero objects remain valid.
 
-The full FastTD3 downstream networks remain:
+The feedforward control retains the following FastTD3 downstream networks:
 
 ```
 Actor: E(obs):512 -> 512 -> 256 -> 128 -> action:3 -> tanh
 Q1/Q2: concat(E(obs):512, action:3) -> 1024 -> 512 -> 256 -> atoms:101
 ```
 
-Actor, Q1 and Q2 own independent encoders; target Q includes its encoder in the
+The feedforward control has independent Actor/Q1/Q2 encoders; target Q includes its encoder in the
 existing parameter Polyak update. Only parameter-free raw object preparation
 is reused; learned features are recomputed after optimizer updates.
 
@@ -47,18 +48,18 @@ Full head widths retain their original parameter meanings.
 
 `drive_encoder_input_size` / `drive_encoder_hidden_size` remain the shared
 defaults (64/256) outside the Drive task. Drive explicitly sets both shared
-widths and both Critic-specific widths to 256/512. Critic overrides of 0 inherit
+widths and both Critic-specific widths to 128/512. Critic overrides of 0 inherit
 the respective shared width. PPO policy options are separate.
 
-For the light candidate, set both object-stream widths to 128 while retaining
-fusion width 512. For the wider-representation candidate, retain both object
+The current speed-oriented configuration uses object-stream width 128 and
+fusion width 512; the previous configuration used 256/512. For the wider-representation candidate, retain both object
 widths at 256 and set both fusion widths to 768. To reproduce the earlier
 64/256 Actor and 128/512 Critic configuration, set the shared widths to 64/256
 and the Critic-specific widths to 128/512.
 
 Parameter counts for the configured 1125 observations, 3 actions and 101 atoms:
-Actor 1,028,867 vs raw-MLP 741,123; each Q 1,812,069 vs raw-MLP 1,838,181.
-The online total is 4,653,005 vs raw-MLP 4,417,485 (about 5.3% more).
+Actor 679,171 vs raw-MLP 741,123; each Q 1,462,373 vs raw-MLP 1,838,181.
+The online total is 3,603,917 vs raw-MLP 4,417,485 (about 18.4% fewer).
 These counts exclude target networks. Similar parameter counts do not imply
 equal compute: object layers execute once per object. A 512-dimensional fusion
 is a testable task representation, not a guarantee of lossless observation
@@ -71,12 +72,16 @@ also supported by [BRO](https://arxiv.org/html/2405.16158) and
 [SimBa, Section 7.2](https://arxiv.org/html/2410.09754#S7.SS2), in their own
 experimental settings. See [FastTD3 Section 2.1](https://arxiv.org/html/2505.22642v1#S2.SS1)
 and its [standard network source](https://github.com/younggyoseo/FastTD3/blob/229ed59bbf43ea2f7a2d5d90d1076314839944d7/fast_td3/fast_td3.py).
-The 256/512 choice is a capacity experiment, not a literature-proven
+The 128/512 choice is a capacity/speed experiment, not a literature-proven
 optimum or a demonstrated learning fix. No predictive auxiliary losses or
 attention modules are added.
-Actor-only ftLSTM integration is described in [fasttd3_lstm.md](fasttd3_lstm.md).
-The diagrams and parameter counts above describe the feedforward control
-(--rnn-name None); the recurrent Actor adds LSTM256 after its observation MLP.
+Shared Drive/LSTM integration is described in [fasttd3_lstm.md](fasttd3_lstm.md).
+The diagrams/counts above describe the feedforward control (--rnn-name None).
+Default recurrent mode shares Drive128/fusion512 -> LSTM256, then independent
+full Actor512/256/128 and Q1024/512/256 heads. Only Q losses train the backbone;
+unique online count is 3,233,229. The old Actor-only control remains available
+with --train.shared-drive-memory False. Width alone does not establish fairness;
+report sharing, gradient ownership and history availability in comparisons.
 Changed Actor/Critic shapes require fresh training;
 the existing checkpoint encoder-metadata check rejects mismatched training
 widths. Actor-only evaluation still reconstructs the saved Actor widths.
@@ -95,9 +100,9 @@ ft-per MLP checkpoints remain loadable. Resume keeps ft-per weights-only behavio
 
 Production batch=32768 and capacity=64 per agent are preserved. The capacity64
 setting is the user's confirmed stable-run configuration; checked-in ft-per had
-256. Other algorithm/environment defaults are unchanged. The original Actor
-delay expression is restored verbatim; fast_td3_utils.py is byte-identical to
-ft-per, including replay/PER, n-step, masks, serialization and normalization.
+256. Other algorithm/environment defaults are unchanged. The existing persistent critic-update counter still controls Actor delay.
+This shared-backbone change does not modify replay/PER, n-step, masks,
+serialization or normalization implementation.
 
 There is no activation checkpointing, lookup-table replacement, microbatching,
 gradient accumulation, optimizer change or generic normalizer-mode repair.

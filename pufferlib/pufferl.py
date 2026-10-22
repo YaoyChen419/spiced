@@ -1819,7 +1819,7 @@ def resolve_fasttd3_checkpoint_path(args, env_name=""):
 
 def load_fasttd3_policy(args, vecenv, env_name=""):
     from pufferlib.fast_td3 import Actor
-    from pufferlib.fast_td3_recurrent import RecurrentActor
+    from pufferlib.fast_td3_recurrent import RecurrentActor, SharedRecurrentActor
     from pufferlib.fast_td3_utils import EmpiricalNormalization
 
     device = args["train"]["device"]
@@ -1852,7 +1852,9 @@ def load_fasttd3_policy(args, vecenv, env_name=""):
             f"{vecenv.single_action_space.shape}"
         )
 
-    actor = (RecurrentActor if recurrent else Actor)(
+    actor_cls = (SharedRecurrentActor if checkpoint_args.get("shared_drive_memory", False)
+                 else RecurrentActor if recurrent else Actor)
+    actor = actor_cls(
         n_obs=n_obs,
         n_act=n_act,
         num_envs=checkpoint_args["num_envs"],
