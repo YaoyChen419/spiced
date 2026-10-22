@@ -290,6 +290,38 @@ static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
     env->timestep = init_steps;
     env->async_resets = conf.async_resets;
     init(env);
+
+    // Optional buffers are owned by Python and retained by the Drive instance.
+    PyObject *final_obs_obj = PyDict_GetItemString(kwargs, "final_observations");
+    PyObject *final_valid_obj = PyDict_GetItemString(kwargs, "final_observation_valid");
+    if (final_obs_obj || final_valid_obj) {
+        if (!final_obs_obj || !final_valid_obj ||
+            !PyArray_Check(final_obs_obj) || !PyArray_Check(final_valid_obj)) {
+            PyErr_SetString(PyExc_TypeError,
+                            "Both final-observation buffers must be NumPy arrays");
+            return -1;
+        }
+
+        PyArrayObject *final_obs = (PyArrayObject *)final_obs_obj;
+        PyArrayObject *final_valid = (PyArrayObject *)final_valid_obj;
+        int ego_dim = env->dynamics_model == JERK ? EGO_FEATURES_JERK : EGO_FEATURES;
+        int obs_dim = ego_dim + PARTNER_FEATURES * (MAX_AGENTS - 1)
+            + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS;
+        if (PyArray_TYPE(final_obs) != NPY_FLOAT32 ||
+            PyArray_NDIM(final_obs) != 2 || !PyArray_ISCARRAY(final_obs) ||
+            PyArray_DIM(final_obs, 0) != env->active_agent_count ||
+            PyArray_DIM(final_obs, 1) != obs_dim ||
+            PyArray_TYPE(final_valid) != NPY_UINT8 ||
+            PyArray_NDIM(final_valid) != 1 || !PyArray_ISCARRAY(final_valid) ||
+            PyArray_DIM(final_valid, 0) != env->active_agent_count) {
+            PyErr_SetString(PyExc_ValueError,
+                            "Invalid final-observation buffer dtype, shape or layout");
+            return -1;
+        }
+
+        env->final_observations = PyArray_DATA(final_obs);
+        env->final_observation_valid = PyArray_DATA(final_valid);
+    }
     return 0;
 }
 

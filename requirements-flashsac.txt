@@ -1,0 +1,8 @@
+# Add only the FlashSAC integration dependencies to the working SPiCED env.
+# Keep existing Torch, Gymnasium, W&B and CUDA. No simulator extras are needed.
+numpy<2
+hydra-core==1.3.2
+omegaconf==2.3.0
+# CPU JAX is imported only by the untouched upstream types.py in this path.
+jax==0.4.30
+jaxlib==0.4.30

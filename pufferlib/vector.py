@@ -8,6 +8,7 @@ import psutil
 from pufferlib.emulation import GymnasiumPufferEnv, PettingZooPufferEnv
 from pufferlib import PufferEnv, set_buffers
 import pufferlib.spaces
+from pufferlib.drive_transition import transition_buffers, transition_layout
 
 RESET = 0
 STEP = 1
@@ -71,6 +72,9 @@ class Serial:
         self.observation_space = pufferlib.spaces.joint_space(self.single_observation_space, self.agents_per_batch)
 
         set_buffers(self, buf)
+        if getattr(self.driver_env, "capture_final_observations", False):
+            self.transition_data = transition_buffers(
+                (self.num_agents,), self.single_observation_space.shape, buf)
 
         self.envs = []
         ptr = 0
@@ -84,6 +88,8 @@ class Serial:
                 masks=self.masks[ptr:end],
                 actions=self.actions[ptr:end],
             )
+            if hasattr(self, "transition_data"):
+                buf_i.update({key: value[ptr:end] for key, value in self.transition_data.items()})
             ptr = end
             seed_i = seed + i if seed is not None else None
             env = env_creators[i](*env_args[i], buf=buf_i, seed=seed_i, **env_kwargs[i])
@@ -209,6 +215,9 @@ def _worker_process(
         actions=atn_arr,
     )
     buf["masks"][:] = True
+    if "final_observations" in shm:
+        exports = transition_buffers(shape, obs_shape, shm)
+        buf.update({key: value[worker_idx] for key, value in exports.items()})
 
     if is_native and num_envs == 1:
         envs = env_creators[0](*env_args[0], **env_kwargs[0], buf=buf, seed=seed)
@@ -348,6 +357,9 @@ class Multiprocessing:
             semaphores=RawArray("c", num_workers),
             notify=RawArray("b", num_workers),
         )
+        if getattr(driver_env, "capture_final_observations", False):
+            for key, dtype, export_shape in transition_layout((num_agents,), obs_shape):
+                self.shm[key] = RawArray(np.ctypeslib.as_ctypes_type(dtype), int(np.prod(export_shape)))
         shape = (num_workers, agents_per_worker)
         self.obs_batch_shape = (self.agents_per_batch, *obs_shape)
         self.atn_batch_shape = (self.workers_per_batch, agents_per_worker, *atn_shape)
@@ -361,6 +373,9 @@ class Multiprocessing:
             semaphores=np.ndarray(num_workers, dtype=np.uint8, buffer=self.shm["semaphores"]),
             notify=np.ndarray(num_workers, dtype=bool, buffer=self.shm["notify"]),
         )
+        if "final_observations" in self.shm:
+            self._transition_buffers = transition_buffers(shape, obs_shape, self.shm)
+            self.transition_data = {}
         self.buf["semaphores"][:] = MAIN
 
         from multiprocessing import Pipe, Process
@@ -492,6 +507,12 @@ class Multiprocessing:
         agent_ids = self.agent_ids[w_slice].ravel()
         m = buf["masks"][w_slice].ravel()
         self.batch_mask = m
+        if hasattr(self, "_transition_buffers"):
+            # Same worker selection and row order as observations and global agent IDs.
+            self.transition_data = {
+                key: value[w_slice].reshape((-1, *value.shape[2:]))
+                for key, value in self._transition_buffers.items()
+            }
 
         return o, r, d, t, infos, agent_ids, m
 

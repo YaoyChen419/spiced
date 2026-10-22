@@ -6,6 +6,7 @@ import os
 
 import torch
 import pufferlib
+from pufferlib.drive_transition import transition_buffers
 import math
 from enum import IntEnum
 from pufferlib.ocean.drive import binding
@@ -86,6 +87,7 @@ class Drive(pufferlib.PufferEnv):
         obs_partner_noise_speed=0.0,
         obs_partner_noise_pos=0.0,
         async_resets=True,
+        capture_final_observations=False,
     ):
         # env
         self.dt = dt
@@ -119,7 +121,13 @@ class Drive(pufferlib.PufferEnv):
         self.obs_partner_noise_pos = obs_partner_noise_pos
         self._dynamics_model_flag = DYNAMICS_MODEL_MAP[dynamics_model]
         self.async_resets = bool(async_resets)
-
+        self.capture_final_observations = bool(capture_final_observations)
+        if self.capture_final_observations and (
+            obs_partner_noise_pos != 0 or obs_partner_noise_speed != 0
+        ):
+            raise ValueError(
+                "Final-observation capture currently requires zero observation noise"
+            )
         # Observation space calculation
         self.ego_features = binding.EGO_FEATURES_JERK if dynamics_model == "jerk" else binding.EGO_FEATURES
 
@@ -215,7 +223,8 @@ class Drive(pufferlib.PufferEnv):
             else:
                 raise ValueError(f"dynamics_model must be 'classic', 'delta_local' or 'jerk'. Got: {dynamics_model}")
         elif action_type == "continuous":
-            self.single_action_space = gymnasium.spaces.Box(low=-1, high=1, shape=(2,), dtype=np.float32)
+            action_dim = 3 if dynamics_model == "delta_local" else 2
+            self.single_action_space = gymnasium.spaces.Box(low=-1, high=1, shape=(action_dim,), dtype=np.float32)
         else:
             raise ValueError(f"action_space must be 'discrete' or 'continuous'. Got: {action_type}")
 
@@ -257,6 +266,11 @@ class Drive(pufferlib.PufferEnv):
         self.map_ids = map_ids
         self.num_envs = num_envs
         super().__init__(buf=buf)
+        if self.capture_final_observations:
+            self.transition_data = transition_buffers(
+                (self.num_agents,), self.single_observation_space.shape, buf)
+            self.final_observations = self.transition_data["final_observations"]
+            self.final_observation_valid = self.transition_data["final_observation_valid"]
         self.env_ids = []
         for i in range(num_envs):
             cur = agent_offsets[i]
@@ -301,6 +315,7 @@ class Drive(pufferlib.PufferEnv):
                 fix_reward=self.fix_rewards,
                 async_resets=self.async_resets,
                 dynamics_model=self._dynamics_model_flag,
+                **self._final_observation_kwargs(cur, nxt),
             )
             self.env_ids.append(env_id)
 
@@ -325,9 +340,20 @@ class Drive(pufferlib.PufferEnv):
 
     def reset(self, seed=0):
         binding.vec_reset(self.c_envs, seed)
+        if self.capture_final_observations:
+            for array in self.transition_data.values():
+                array.fill(0)
         self.tick = 0
         self.truncations[:] = 0
         return self.observations, []
+
+    def _final_observation_kwargs(self, cur, nxt):
+        if not self.capture_final_observations:
+            return {}
+        return {
+            "final_observations": self.final_observations[cur:nxt],
+            "final_observation_valid": self.final_observation_valid[cur:nxt],
+        }
 
     def resample_maps(self):
         """Resample environment maps."""
@@ -397,6 +423,7 @@ class Drive(pufferlib.PufferEnv):
                 obs_partner_noise_pos=self.obs_partner_noise_pos,
                 obs_partner_noise_speed=self.obs_partner_noise_speed,
                 async_resets=int(self.async_resets),
+                **self._final_observation_kwargs(cur, nxt),
             )
             self.env_ids.append(env_id)
         self.c_envs = binding.vectorize(*self.env_ids)
@@ -411,6 +438,11 @@ class Drive(pufferlib.PufferEnv):
         self.truncations[:] = 0
         self.actions[:] = actions
         binding.vec_step(self.c_envs)
+        if self.capture_final_observations:
+            # Preserve transition outputs before Python map resampling overwrites buffers.
+            self.transition_data["transition_rewards"][:] = self.rewards
+            self.transition_data["transition_terminals"][:] = self.terminals
+            self.transition_data["transition_truncations"][:] = self.truncations
 
         self.tick += 1
         info = []
@@ -426,6 +458,12 @@ class Drive(pufferlib.PufferEnv):
 
         if self.needs_resampling:
             if self.tick > 0 and self.resample_frequency > 0 and self.tick % self.resample_frequency == 0:
+                # Retain natural-reset snapshots; otherwise the current observation is final.
+                if self.capture_final_observations:
+                    missing = self.final_observation_valid == 0
+                    self.final_observations[missing] = self.observations[missing]
+                    self.final_observation_valid.fill(1)
+                    self.transition_data["transition_truncations"].fill(True)
                 # Resample batch of scenes used for training
                 self.resample_maps()
 

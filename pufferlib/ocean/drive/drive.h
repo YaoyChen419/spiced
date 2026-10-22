@@ -535,6 +535,8 @@ struct Drive {
     float *rewards;
     unsigned char *terminals;
     unsigned char *truncations;
+    float *final_observations;
+    unsigned char *final_observation_valid;
     Log log;
     Log *logs;
     int num_agents;
@@ -2452,6 +2454,21 @@ void sample_new_goal(Drive *env, int agent_idx) {
     agent->goals_sampled_this_episode += 1;
 }
 
+// Optional export uses the same observation formula without overwriting policy observations.
+// Python enables this path only with zero observation noise, preserving the RNG stream.
+static void capture_final_observations(Drive *env) {
+    if (!env->final_observations || !env->final_observation_valid) {
+        return;
+    }
+
+    float *original_observations = env->observations;
+    env->observations = env->final_observations;
+    compute_observations(env);
+    env->observations = original_observations;
+    memset(env->final_observation_valid, 1,
+           env->active_agent_count * sizeof(unsigned char));
+}
+
 void c_reset(Drive *env) {
     env->timestep = env->init_steps;
     set_start_position(env);
@@ -2611,6 +2628,10 @@ static void move_agent_with_controller(Drive *env, int action_idx, int agent_idx
 }
 
 void c_step(Drive *env) {
+    if (env->final_observation_valid) {
+        memset(env->final_observation_valid, 0,
+               env->active_agent_count * sizeof(unsigned char));
+    }
     memset(env->rewards, 0, env->active_agent_count * sizeof(float));
     memset(env->terminals, 0, env->active_agent_count * sizeof(unsigned char));
     memset(env->truncations, 0, env->active_agent_count * sizeof(unsigned char));
@@ -2804,6 +2825,7 @@ void c_step(Drive *env) {
             env->truncations[i] = 1;
         }
         add_log(env);
+        capture_final_observations(env);
         if (env->async_resets) {
             // printf("[async_resets=1] Episode done at t=%d, resetting\n", env->timestep);
             c_reset(env);

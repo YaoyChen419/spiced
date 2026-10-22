@@ -122,16 +122,16 @@ class WOSACEvaluator:
             if len(files_sampled) >= num_target_maps:
                 break
 
-            # Combine batch results into single dataframe
-            df_combined = pd.concat(combined_results)
+        # Combine batch results into single dataframe
+        df_combined = pd.concat(combined_results)
 
-            # Optionally drop duplicate scenarios (keep first occurrence)
-            if drop_scene_duplicates:
-                initial_count = len(df_combined)
-                df_combined = df_combined[~df_combined.index.duplicated(keep="first")]
-                dropped = initial_count - len(df_combined)
-                if dropped > 0:
-                    print(f"\nDropped {dropped} duplicate scenarios.")
+        # Optionally drop duplicate scenarios (keep first occurrence)
+        if drop_scene_duplicates:
+            initial_count = len(df_combined)
+            df_combined = df_combined[~df_combined.index.duplicated(keep="first")]
+            dropped = initial_count - len(df_combined)
+            if dropped > 0:
+                print(f"\nDropped {dropped} duplicate scenarios.")
 
         print(f"\nCollected {len(df_combined)} agent records from {batch_idx} batches")
 
@@ -236,8 +236,12 @@ class WOSACEvaluator:
                     else:
                         with torch.no_grad():
                             ob_tensor = torch.as_tensor(obs).to(device)
-                            logits, value = policy.forward_eval(ob_tensor, state)
-                            action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
+                            if hasattr(policy, "sample_eval_actions"):
+                                action = policy.sample_eval_actions(ob_tensor, state)
+                                logits = None
+                            else:
+                                logits, value = policy.forward_eval(ob_tensor, state)
+                                action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
                             action_np = action.cpu().numpy().reshape(puffer_env.action_space.shape)
 
                         if isinstance(logits, torch.distributions.Normal):
@@ -901,7 +905,7 @@ class Evaluator:
         needs_stats_first = render_eval and self.render_select_mode not in (self.RENDER_FIRST, self.RENDER_RANDOM)
 
         if needs_stats_first:
-            env_logs = self._run_rollout(policy, env, per_env_logs=True)
+            env_logs = self._run_rollout(policy, env, mode, per_env_logs=True)
             render_env_idx = self.select_render_env(env_logs)
 
         else:
@@ -948,7 +952,7 @@ class Evaluator:
 
         info_list = []
         for time_idx in range(self.sim_steps):
-            if mode == "human_replay" and not terminals[render_env_idx]:
+            if mode == "human_replay" and render_env_idx is not None and not terminals[render_env_idx]:
                 driver.render(view_mode=view_mode, env_idx=render_env_idx)
             elif mode == "self_play" and render_env_idx is not None:
                 driver.render(view_mode=view_mode, env_idx=render_env_idx)
@@ -956,8 +960,12 @@ class Evaluator:
             # Get action from policy
             with torch.no_grad():
                 ob_tensor = torch.as_tensor(obs).to(device)
-                logits, value = policy.forward_eval(ob_tensor, state)
-                action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
+                if hasattr(policy, "sample_eval_actions"):
+                    action = policy.sample_eval_actions(ob_tensor, state)
+                    logits = None  # Adapter already returns bounded native actions.
+                else:
+                    logits, value = policy.forward_eval(ob_tensor, state)
+                    action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
                 action_np = action.cpu().numpy().reshape(env.action_space.shape)
 
             # Clip continuous actions to valid range
@@ -1078,20 +1086,20 @@ class Evaluator:
         self.logger.wandb.log({"eval/collision_reward_effect": wandb.Image(fig)})
         plt.close(fig)
 
-    def log_videos(self, eval_mode, epoch):
+    def log_videos(self, eval_mode, epoch, *, video_dir=".", step=None):
         """Log all mp4s in local path to wandb after env close has flushed ffmpeg pipes."""
         import os
         import glob
 
         if not (self.logger and hasattr(self.logger, "wandb") and self.logger.wandb):
             # Still clean up even if not logging
-            for p in glob.glob("*.mp4"):
+            for p in glob.glob(os.path.join(video_dir, "*.mp4")):
                 os.remove(p)
             return
 
         import wandb
 
-        video_files = glob.glob("*.mp4")
+        video_files = glob.glob(os.path.join(video_dir, "*.mp4"))
         if not video_files:
             print("Warning: no render videos found in local path")
             return
@@ -1100,7 +1108,8 @@ class Evaluator:
         for p in video_files:
             scenario_id = os.path.splitext(os.path.basename(p))[0]
             caption = f"scene_{scenario_id}_epoch_{epoch}_select_{render_mode}"
-            self.logger.wandb.log({f"render/{eval_mode}": wandb.Video(p, format="mp4", caption=caption)})
+            log_kwargs = {} if step is None else {"step": step}
+            self.logger.wandb.log({f"render/{eval_mode}": wandb.Video(p, format="mp4", caption=caption)}, **log_kwargs)
 
         # Clean up
         for p in video_files:

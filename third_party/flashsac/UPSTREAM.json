@@ -1,0 +1,216 @@
+{
+  "repository": "https://github.com/Holiday-Robot/FlashSAC",
+  "commit": "87edc9061150ae9e962dd84e6544e27a1554b3ab",
+  "scope": "Pristine algorithm modules and configuration references; not a complete simulator framework",
+  "selected_training_recipe": null,
+  "files": [
+    {
+      "path": "flash_rl/agents/__init__.py",
+      "git_blob_sha": "8dcd468fd364b5860c7719e79109d9af6810bd71",
+      "sha256": "921bf41fd77b2efdd7714dc966f69a0fbb3208f6feb4cb9088f7b1289cca81b8",
+      "bytes": 1256
+    },
+    {
+      "path": "flash_rl/agents/base_agent.py",
+      "git_blob_sha": "839dc04c87050380ab07e763e392b30517a23527",
+      "sha256": "d58f98e02eed8887c16f5f7d83d97f16e4a7ac0d104dc40d1809bf3832a72dfc",
+      "bytes": 1933
+    },
+    {
+      "path": "flash_rl/agents/flashSAC/__init__.py",
+      "git_blob_sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "flash_rl/agents/flashSAC/agent.py",
+      "git_blob_sha": "254e6f5a1f02956a95997adf4c0759594c36adee",
+      "sha256": "e1bb9c49cdf1b72507705403801a5dc993471a89f69dbcee973f14949895595a",
+      "bytes": 19258
+    },
+    {
+      "path": "flash_rl/agents/flashSAC/layer.py",
+      "git_blob_sha": "0c9f4fe8ad64f37fb24ceb7d28026a5708b7b58a",
+      "sha256": "7af7b2954c22a5ae56595b8d3139017e2a44b17dbd63c2f54c4e65dbd17ef7cc",
+      "bytes": 10886
+    },
+    {
+      "path": "flash_rl/agents/flashSAC/network.py",
+      "git_blob_sha": "7ce086d35861cbc0369f15cf01a694a83dc18405",
+      "sha256": "4068098466f195fac2c7d91e3cb1abe0c4daf42c4d1cd85f3940dca9edfd4c98",
+      "bytes": 3432
+    },
+    {
+      "path": "flash_rl/agents/flashSAC/update.py",
+      "git_blob_sha": "2686b0638cf07d49a7ecb623a61c4795e3e5e7c2",
+      "sha256": "6134612e4ad43089dd44ce06cb6644546e864a3de13bb12525cb631e65aa30ef",
+      "bytes": 9944
+    },
+    {
+      "path": "flash_rl/agents/random_agent.py",
+      "git_blob_sha": "047007e7b171f58359c5c5958e282f8cabb59ef2",
+      "sha256": "be5760680b5de76d1cd540ca88f5c77ae0967c2a4773646e8224a0904b63a445",
+      "bytes": 1674
+    },
+    {
+      "path": "flash_rl/agents/utils/__init__.py",
+      "git_blob_sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "flash_rl/agents/utils/distribution.py",
+      "git_blob_sha": "8617da197ad4b18bf5aa8843205fdc14bb62a423",
+      "sha256": "30c2987d80238ccc9c59dd6f7a9dd4056ed01773901d3d08a0db8c40f61b76ed",
+      "bytes": 458
+    },
+    {
+      "path": "flash_rl/agents/utils/metric.py",
+      "git_blob_sha": "5c54bcdc5833b4bdebce2ad363172ebc170d8726",
+      "sha256": "832d8a38ef3a681141afaa59fc432c76eb45c90680655a0deb113ce6fca8fecd",
+      "bytes": 24885
+    },
+    {
+      "path": "flash_rl/agents/utils/network.py",
+      "git_blob_sha": "4bdd0881cefcd452a119f51021d9e21d70e4b9c8",
+      "sha256": "02b1e8c27ae2d75ba39969a5ea6b21e1bc596dbab71fdd6c5dc9cd5d7aab1d69",
+      "bytes": 6946
+    },
+    {
+      "path": "flash_rl/agents/utils/reward_normalization.py",
+      "git_blob_sha": "5e2fe74f1019b1c329e965ae9395251c18a2a774",
+      "sha256": "b673f5fba40468f6bb183d3cc82daa05111e95407ccb6b73de854f338c7b70b8",
+      "bytes": 5712
+    },
+    {
+      "path": "flash_rl/agents/utils/scheduler.py",
+      "git_blob_sha": "a4b6712429708d96ad724ee32293d801664dfa83",
+      "sha256": "b3732509dbe01a01d76b3018d062386287bf7cb669973e2a465192c584030811",
+      "bytes": 2662
+    },
+    {
+      "path": "flash_rl/agents/utils/tree.py",
+      "git_blob_sha": "7d349fa223d7ac5c2a8c47767f703f34912a90f6",
+      "sha256": "753cfbefdf652ff29b45cf74eaf3fc145bf66e106fe6b3230de6cbdf8a08417e",
+      "bytes": 1639
+    },
+    {
+      "path": "flash_rl/buffers/__init__.py",
+      "git_blob_sha": "9b81a9428941654cb828e6ac00db2d3f8c64ae32",
+      "sha256": "b2dac97cf5043c9b533c694035194d9a7eb3a31056255f50e45fd54a70331438",
+      "bytes": 1244
+    },
+    {
+      "path": "flash_rl/buffers/base_buffer.py",
+      "git_blob_sha": "c9a23c41e14092a982d3b2efcc1da551dcb4cc91",
+      "sha256": "75a067a6d8a3d4d6098961a557d78bbb42e73bfd5e6e1e37b41c9d70fb263699",
+      "bytes": 1835
+    },
+    {
+      "path": "flash_rl/buffers/numpy_buffer.py",
+      "git_blob_sha": "e39fe33e6e3e838b0c87f29e56c8eba97773ec93",
+      "sha256": "aa7fdac8d09120e96afde15b4e1cb4d6c59f8e670fdd98c13d7d0ca05d925e81",
+      "bytes": 9631
+    },
+    {
+      "path": "flash_rl/buffers/torch_buffer.py",
+      "git_blob_sha": "f6e39432e4ce285982419cac23fc1081db447059",
+      "sha256": "663ec003992ebda3c029c963eb93db8b902bc666cdd76f451e7cb348d37439a9",
+      "bytes": 9678
+    },
+    {
+      "path": "flash_rl/buffers/utils.py",
+      "git_blob_sha": "ebe064604b7b5ebacd1d4bb9179bf3514f3e76a3",
+      "sha256": "3916ae95ac7aecf949936c7baf998261e98a77ca7bf3f9e83e7b9c3bf476871f",
+      "bytes": 4544
+    },
+    {
+      "path": "flash_rl/types.py",
+      "git_blob_sha": "4ce8bdfa946bf2038eada6a867b7db941a4fddd2",
+      "sha256": "0c1944097870ab47f5180a09ab979923a4de22b39b4a1314f35c4135bc278cd1",
+      "bytes": 230
+    },
+    {
+      "path": "configs/flashSAC_base.yaml",
+      "git_blob_sha": "d9bdf2924c0fdbd842b9101d86924a49e69a6779",
+      "sha256": "f3377a73170a3562f071295d58a5ca2adb303ac672cc9448cd7b76f45e16c9db",
+      "bytes": 1950
+    },
+    {
+      "path": "configs/agent/flashSAC.yaml",
+      "git_blob_sha": "c584cf2bce2cb80e702e2769961200d42ab8f782",
+      "sha256": "4dabed9818df0a6529cfce40925d40e384c01d9f6287fb6d9170a0c5a50582a8",
+      "bytes": 1446
+    },
+    {
+      "path": "configs/env/mujoco.yaml",
+      "git_blob_sha": "5645a1815f8bb8d189de7f5be8ac2b55e21de78c",
+      "sha256": "2551d0b7e0a9eea650a8a296d0a76f204b5997e57fd7860fa918af77c1688038",
+      "bytes": 415
+    },
+    {
+      "path": "configs/env/isaaclab.yaml",
+      "git_blob_sha": "7ded03e86cb3905af2b72d3d9d8b4bb29f7ab620",
+      "sha256": "63bc636dcffc9078a039859872ac34262d935602ea854476923f3cad36a909d6",
+      "bytes": 431
+    },
+    {
+      "path": "scripts/run_mujoco.sh",
+      "git_blob_sha": "e79a1c61bf7bf495645db72aeb1ca5547b18b9d8",
+      "sha256": "22244131afe3f865f26804f219ede2385dc3f07a06d3d81ea8b950244686875f",
+      "bytes": 1574
+    },
+    {
+      "path": "scripts/run_isaaclab.sh",
+      "git_blob_sha": "36fa5292ac57ce60e7909fc232abeb22239b0dcf",
+      "sha256": "9a43c8a6df8c73b0a76a9f852dcd4c4b22b03f19d2e0128cca84960bcf15a952",
+      "bytes": 1934
+    },
+    {
+      "path": "README.md",
+      "git_blob_sha": "11082219836013d3cff61fe91b5926a1cf6f1358",
+      "sha256": "19f19f72039eb18fbd316c6f7217f07f5a28e0d685b0c57dd4a25f8efea6d8d3",
+      "bytes": 9861
+    },
+    {
+      "path": "LICENSE",
+      "git_blob_sha": "f6dc81718bae4855f0ca97031ba53be935dc9f4f",
+      "sha256": "5e7a0ca5f1955091e476af95148f32b48b58feb851a36e09b5c89a0c05bd4421",
+      "bytes": 1073
+    },
+    {
+      "path": "pyproject.toml",
+      "git_blob_sha": "2f4d00f9c5f952f5a83b4bfdbdbc99d9e4dbdc38",
+      "sha256": "6849d5f4e5ea4eaea56145ca139e905b716d58e02807f2baccd62489afef1f3c",
+      "bytes": 5013
+    },
+    {
+      "path": "train.py",
+      "git_blob_sha": "ae979485a09c75f43181a0e1b9e86e34bfcff6bd",
+      "sha256": "bb33137c5dd7e6cc778860b933997ecb3579a1f4551ae9db38529962947b1943",
+      "bytes": 7994
+    }
+  ],
+  "external_import_roots_including_reference_train": [
+    "abc",
+    "argparse",
+    "collections",
+    "dataclasses",
+    "datetime",
+    "flash_rl",
+    "gymnasium",
+    "hydra",
+    "jax",
+    "math",
+    "numpy",
+    "omegaconf",
+    "os",
+    "pickle",
+    "random",
+    "re",
+    "sys",
+    "torch",
+    "tqdm",
+    "typing"
+  ]
+}
