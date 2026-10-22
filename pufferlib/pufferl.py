@@ -1326,6 +1326,8 @@ def eval(env_name, args=None, vecenv=None, policy=None):
     args = args or load_config(env_name)
     args["env"]["termination_mode"] = 0
     fasttd3 = args["train"].get("agent") == "fasttd3"
+    if fasttd3:
+        from pufferlib.fast_td3_recurrent import recurrent_action
 
     wosac_enabled = args["eval"]["wosac_realism_eval"]
 
@@ -1434,7 +1436,7 @@ def eval(env_name, args=None, vecenv=None, policy=None):
                         normalized_ob = obs_normalizer(ob)
                     else:
                         normalized_ob = obs_normalizer(ob, update=False)
-                    action = policy(normalized_ob)
+                    action = recurrent_action(policy, normalized_ob, state)
                 else:
                     logits, value = policy.forward_eval(ob, state)
                     action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
@@ -1817,6 +1819,7 @@ def resolve_fasttd3_checkpoint_path(args, env_name=""):
 
 def load_fasttd3_policy(args, vecenv, env_name=""):
     from pufferlib.fast_td3 import Actor
+    from pufferlib.fast_td3_recurrent import RecurrentActor
     from pufferlib.fast_td3_utils import EmpiricalNormalization
 
     device = args["train"]["device"]
@@ -1825,6 +1828,7 @@ def load_fasttd3_policy(args, vecenv, env_name=""):
     checkpoint = torch.load(load_path, map_location=device, weights_only=False)
     checkpoint_args = checkpoint["args"]
     actor_state = checkpoint["actor_state_dict"]
+    recurrent = checkpoint_args.get("use_rnn", False)
     encoder_kwargs = checkpoint_args.get("actor_encoder_kwargs")
     if checkpoint_args.get("drive_encoder_kwargs") is not None:
         raise pufferlib.APIUsageError("Legacy ft-driveencoder checkpoints use a different architecture")
@@ -1837,7 +1841,7 @@ def load_fasttd3_policy(args, vecenv, env_name=""):
             raise pufferlib.APIUsageError("Drive checkpoint does not match the environment or encoder version")
         n_obs = encoder_kwargs["observation_size"]
     else:
-        n_obs = actor_state["net.0.weight"].shape[-1]
+        n_obs = actor_state["memory.encoder.0.weight" if recurrent else "net.0.weight"].shape[-1]
     n_act = actor_state["fc_mu.0.weight"].shape[0]
     if vecenv.single_action_space.dtype != np.float32:
         raise pufferlib.APIUsageError("FastTD3 requires a continuous float32 action space")
@@ -1848,7 +1852,7 @@ def load_fasttd3_policy(args, vecenv, env_name=""):
             f"{vecenv.single_action_space.shape}"
         )
 
-    actor = Actor(
+    actor = (RecurrentActor if recurrent else Actor)(
         n_obs=n_obs,
         n_act=n_act,
         num_envs=checkpoint_args["num_envs"],

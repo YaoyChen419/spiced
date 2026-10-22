@@ -196,6 +196,7 @@ static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
 }
 
 static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
+    env->final_observation_rng = (unsigned int)unpack(kwargs, "seed");
     env->human_agent_idx = unpack(kwargs, "human_agent_idx");
     env->ini_file = unpack_str(kwargs, "ini_file");
     env_init_config conf = {0};
@@ -295,6 +296,18 @@ static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
             return -1;
         }
         env->final_observations = PyArray_DATA((PyArrayObject *)final_obs);
+    }
+    PyObject *final_terminals = PyDict_GetItemString(kwargs, "final_terminals");
+    if (final_terminals && final_terminals != Py_None) {
+        if (!env->final_observations || !PyArray_Check(final_terminals) ||
+            PyArray_TYPE((PyArrayObject *)final_terminals) != NPY_UINT8 ||
+            !PyArray_ISCARRAY((PyArrayObject *)final_terminals) ||
+            PyArray_NDIM((PyArrayObject *)final_terminals) != 1 ||
+            PyArray_DIM((PyArrayObject *)final_terminals, 0) != max_agents) {
+            PyErr_SetString(PyExc_ValueError, "final_terminals requires final_observations and a writable contiguous uint8 [agents] array");
+            return -1;
+        }
+        env->final_terminals = PyArray_DATA((PyArrayObject *)final_terminals);
     }
     char map_file[512];
     snprintf(map_file, sizeof(map_file), "%s/map_%03d.bin", map_dir, map_id);

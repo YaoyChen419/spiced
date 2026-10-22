@@ -74,7 +74,10 @@ and its [standard network source](https://github.com/younggyoseo/FastTD3/blob/22
 The 256/512 choice is a capacity experiment, not a literature-proven
 optimum or a demonstrated learning fix. No predictive auxiliary losses or
 attention modules are added.
-No ftLSTM changes are integrated. Changed Actor/Critic shapes require fresh training;
+Actor-only ftLSTM integration is described in [fasttd3_lstm.md](fasttd3_lstm.md).
+The diagrams and parameter counts above describe the feedforward control
+(--rnn-name None); the recurrent Actor adds LSTM256 after its observation MLP.
+Changed Actor/Critic shapes require fresh training;
 the existing checkpoint encoder-metadata check rejects mismatched training
 widths. Actor-only evaluation still reconstructs the saved Actor widths.
 

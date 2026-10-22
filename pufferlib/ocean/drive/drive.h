@@ -411,12 +411,16 @@ static float compute_delta_v(const Entity *ego, const Entity *other) {
     return (m2 / (m1 + m2)) * (1.0f + e_rest) * closing;
 }
 
-static float gaussian_noise(float sigma) {
+static float observation_noise(float sigma, unsigned int *state) {
     if (sigma <= 0.0f)
         return 0.0f;
-    float u1 = ((float)rand() + 1.0f) / ((float)RAND_MAX + 1.0f);
-    float u2 = ((float)rand() + 1.0f) / ((float)RAND_MAX + 1.0f);
+    float u1 = ((float)(state ? rand_r(state) : rand()) + 1.0f) / ((float)RAND_MAX + 1.0f);
+    float u2 = ((float)(state ? rand_r(state) : rand()) + 1.0f) / ((float)RAND_MAX + 1.0f);
     return sigma * sqrtf(-2.0f * logf(u1)) * cosf(2.0f * M_PI * u2);
+}
+
+static float gaussian_noise(float sigma) {
+    return observation_noise(sigma, NULL);
 }
 
 float relative_distance_2d(float x1, float y1, float x2, float y2) {
@@ -537,6 +541,8 @@ struct Drive {
     unsigned char *terminals;
     unsigned char *truncations;
     float *final_observations; // Optional caller-owned pre-reset observations for replay learners.
+    unsigned char *final_terminals; // Replay-only immediate removal flags.
+    unsigned int final_observation_rng; // Side-channel noise must not advance the platform RNG.
     Log log;
     Log *logs;
     int num_agents;
@@ -2232,18 +2238,15 @@ void c_get_road_edge_polylines(Drive *env, float *x_out, float *y_out, int *leng
     }
 }
 
-static void compute_observations_range(Drive *env, int start, int end) {
+static void compute_observations_range(Drive *env, float *output, int start, int end,
+                                       unsigned int *noise_state) {
     int ego_dim = (env->dynamics_model == JERK) ? EGO_FEATURES_JERK : EGO_FEATURES;
     int max_obs = ego_dim + PARTNER_FEATURES * (MAX_AGENTS - 1) + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS;
-    memset(env->observations + start * max_obs, 0, max_obs * (end - start) * sizeof(float));
-    float (*observations)[max_obs] = (float (*)[max_obs])env->observations;
+    memset(output + start * max_obs, 0, max_obs * (end - start) * sizeof(float));
+    float (*observations)[max_obs] = (float (*)[max_obs])output;
     for (int i = start; i < end; i++) {
         float *obs = &observations[i][0];
         Entity *ego_entity = &env->entities[env->active_agent_indices[i]];
-        if (env->final_observations && ego_entity->removed) {
-            memcpy(obs, env->final_observations + i * max_obs, max_obs * sizeof(float));
-            continue;
-        }
         if (ego_entity->type > 3)
             break;
 
@@ -2319,10 +2322,10 @@ static void compute_observations_range(Drive *env, int start, int end) {
             float rel_x = dx * cos_heading + dy * sin_heading;
             float rel_y = -dx * sin_heading + dy * cos_heading;
             // Store observations with correct indexing
-            obs[obs_idx] = rel_x * 0.02f + gaussian_noise(env->obs_partner_noise_pos);
-            obs[obs_idx + 1] = rel_y * 0.02f + gaussian_noise(env->obs_partner_noise_pos);
-            obs[obs_idx + 2] = other_entity->width / MAX_VEH_WIDTH + gaussian_noise(env->obs_partner_noise_pos);
-            obs[obs_idx + 3] = other_entity->length / MAX_VEH_LEN + gaussian_noise(env->obs_partner_noise_pos);
+            obs[obs_idx] = rel_x * 0.02f + observation_noise(env->obs_partner_noise_pos, noise_state);
+            obs[obs_idx + 1] = rel_y * 0.02f + observation_noise(env->obs_partner_noise_pos, noise_state);
+            obs[obs_idx + 2] = other_entity->width / MAX_VEH_WIDTH + observation_noise(env->obs_partner_noise_pos, noise_state);
+            obs[obs_idx + 3] = other_entity->length / MAX_VEH_LEN + observation_noise(env->obs_partner_noise_pos, noise_state);
             // relative heading
             float rel_heading_x =
                 other_entity->heading_x * ego_entity->heading_x +
@@ -2340,7 +2343,7 @@ static void compute_observations_range(Drive *env, int start, int end) {
             float other_v_dot_heading =
                 other_entity->vx * other_entity->heading_x + other_entity->vy * other_entity->heading_y;
             float other_signed_speed = copysignf(other_speed_magnitude, other_v_dot_heading);
-            obs[obs_idx + 6] = other_signed_speed / MAX_SPEED + gaussian_noise(env->obs_partner_noise_speed);
+            obs[obs_idx + 6] = other_signed_speed / MAX_SPEED + observation_noise(env->obs_partner_noise_speed, noise_state);
             cars_seen++;
             obs_idx += 7; // Move to next observation slot
         }
@@ -2412,18 +2415,15 @@ static void compute_observations_range(Drive *env, int start, int end) {
 }
 
 void compute_observations(Drive *env) {
-    compute_observations_range(env, 0, env->active_agent_count);
+    compute_observations_range(env, env->observations, 0, env->active_agent_count, NULL);
 }
 
 static void capture_final_observation(Drive *env, int i) {
-    if (!env->final_observations || i < 0)
+    if (!env->final_observations || i < 0 || i >= env->active_agent_count ||
+        env->entities[env->active_agent_indices[i]].removed)
         return;
-    compute_observations_range(env, i, i + 1);
-    int ego_dim = (env->dynamics_model == JERK) ? EGO_FEATURES_JERK : EGO_FEATURES;
-    int obs_dim = ego_dim + PARTNER_FEATURES * (MAX_AGENTS - 1) +
-                  ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS;
-    memcpy(env->final_observations + i * obs_dim, env->observations + i * obs_dim,
-           obs_dim * sizeof(float));
+    compute_observations_range(env, env->final_observations, i, i + 1,
+                               &env->final_observation_rng);
 }
 
 void sample_new_goal(Drive *env, int agent_idx) {
@@ -2641,6 +2641,8 @@ void c_step(Drive *env) {
     memset(env->rewards, 0, env->active_agent_count * sizeof(float));
     memset(env->terminals, 0, env->active_agent_count * sizeof(unsigned char));
     memset(env->truncations, 0, env->active_agent_count * sizeof(unsigned char));
+    if (env->final_terminals)
+        memset(env->final_terminals, 0, env->active_agent_count * sizeof(unsigned char));
 
     // If async_resets is off and we already finished, just re-assert done signals
     if (!env->async_resets && (env->timestep + 1) >= env->episode_length) {
@@ -2787,13 +2789,13 @@ void c_step(Drive *env) {
         }
     }
 
-    // Finalize removal signals after rewards; capture goal observations before removal.
+    // Capture goals without changing the platform removal signals or observations.
     if (env->final_observations) {
         for (int i = 0; i < env->active_agent_count; i++) {
             Entity *agent = &env->entities[env->active_agent_indices[i]];
-            if (agent->removed)
-                env->terminals[i] = 1;
-            else if (env->goal_behavior == GOAL_REMOVE && agent->current_goal_reached)
+            if (env->final_terminals)
+                env->final_terminals[i] = agent->removed;
+            if (!agent->removed && env->goal_behavior == GOAL_REMOVE && agent->current_goal_reached)
                 capture_final_observation(env, i);
         }
     }
@@ -2843,12 +2845,8 @@ void c_step(Drive *env) {
         }
         add_log(env);
         if (env->final_observations) {
-            compute_observations(env);
-            int ego_dim = (env->dynamics_model == JERK) ? EGO_FEATURES_JERK : EGO_FEATURES;
-            int obs_dim = ego_dim + PARTNER_FEATURES * (MAX_AGENTS - 1) +
-                          ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS;
-            memcpy(env->final_observations, env->observations,
-                   env->active_agent_count * obs_dim * sizeof(float));
+            for (int i = 0; i < env->active_agent_count; i++)
+                capture_final_observation(env, i);
         }
         if (env->async_resets) {
             // printf("[async_resets=1] Episode done at t=%d, resetting\n", env->timestep);

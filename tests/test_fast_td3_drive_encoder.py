@@ -254,12 +254,12 @@ class FakeVecEnv:
 
 
 class TestTrainingIntegration(unittest.TestCase):
-    def run_training(self, actor_encoder, critic_encoder, per, beta=True, device='cpu', compile=False, policy=None, critic_width=(0, 0)):
+    def run_training(self, actor_encoder, critic_encoder, per, beta=True, device='cpu', compile=False, policy=None, critic_width=(0, 0), recurrent=False):
         from pufferlib.pufferl import load_config
         from pufferlib.fast_td3_train import train
         with mock.patch('sys.argv', ['test']):
             config = load_config('puffer_drive')
-        config['train'].update(actor_encoder=actor_encoder, critic_encoder=critic_encoder,
+        config['train'].update(use_rnn=recurrent, actor_encoder=actor_encoder, critic_encoder=critic_encoder,
                                device=device, compile=compile, amp=device == 'cuda',
                                total_timesteps=96, learning_starts=0, measure_burnin=0,
                                batch_size=16, buffer_size=8, per_sequence_length=4,

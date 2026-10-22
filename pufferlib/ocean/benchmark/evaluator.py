@@ -12,6 +12,7 @@ from tqdm import tqdm
 import configparser
 import os
 import pufferlib
+from pufferlib.fast_td3_recurrent import recurrent_action
 
 # WOSAC eval
 from pufferlib.ocean.benchmark import metrics
@@ -267,7 +268,7 @@ class WOSACEvaluator:
                                         ob_tensor,
                                         update=False,
                                     )
-                                action = policy(normalized_obs)
+                                action = recurrent_action(policy, normalized_obs, state)
                             else:
                                 logits, value = policy.forward_eval(ob_tensor, state)
                                 action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
@@ -1022,7 +1023,7 @@ class Evaluator:
                         normalized_obs = obs_normalizer(ob_tensor)
                     else:
                         normalized_obs = obs_normalizer(ob_tensor, update=False)
-                    action = policy(normalized_obs)
+                    action = recurrent_action(policy, normalized_obs, state)
                 else:
                     logits, value = policy.forward_eval(ob_tensor, state)
                     action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
