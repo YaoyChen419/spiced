@@ -221,7 +221,8 @@ def run_training(args):
             args['recipe'], seed, args['train']['total_timesteps'],
             receive_size=vecenv.agents_per_batch, updates_per_receive=updates,
             device=args['train']['device'],
-            buffer_max_transitions=args['buffer_max_transitions'])['resolved']
+            buffer_max_transitions=args['buffer_max_transitions'],
+            compile_mode=args['compile_mode'])['resolved']
         models = create_models(vecenv, args)
         replay = create_replay(vecenv, args)
         collection = create_collection(vecenv, models, args, replay)

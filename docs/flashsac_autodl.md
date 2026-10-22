@@ -79,13 +79,14 @@ python tools/build_flashsac_drive.py
 ```bash
 python -m pufferlib.flashsac_train train puffer_drive \
   --recipe isaaclab \
+  --compile-mode default \
   --buffer-max-transitions 262144 \
   --per True \
   --per-sequence-length 32 \
   --per-alpha 0.4 \
   --per-beta0 0.4 \
   --per-eps 1e-6 \
-  --updates-per-receive 2 \
+  --updates-per-receive 8 \
   --wandb \
   --wandb-project spiced_self_play \
   --wandb-group flashSAC-manual \
@@ -106,7 +107,7 @@ rollout_horizon=32、总预算200亿、保存和评估间隔500采集窗口由�
 容量262144与PER属于授权扩展。片段内空位不进入网络，实际有效critic样本数另记。
 不传PPO的minibatch-size/update-epochs，也不传旧分支的algorithm/utd参数。
 
-每recv更新2次；若实际recv=4096行，名义UTD=1，**不是官方1024并行时的UTD=4**。
+本例按用户当前要求每recv更新8次；若实际recv=4096行，名义UTD=4。原配方的每recv更新2次默认值未改。
 无效/未成熟位置剔除后的实际样本比例看 `flashsac/samples_per_valid_transition`。
 PER关闭对照只改 `--per False`；保存完整回放需另加 `--save-replay`，默认不写大体积回放。
 
@@ -114,3 +115,17 @@ PER关闭对照只改 `--per False`；保存完整回放需另加 `--save-replay
 ppo-continue eval仍为采样动作，确定性评估对齐和PPO全局seed修正尚未实施。
 所以当前能提供算法训练入口，不能称两边eval协议已完全一致。
 本地仅完成静态检查，尚无AutoDL依赖、编译、显存、训练或保存恢复的运行验证结果。
+
+
+## 动态PER/LSTM的CUDA Graph显存修复
+
+用户运行日志在163840步发生OOM：GPU23.52 GiB、进程23.04 GiB，
+其中CUDA Graph等私有池占13.72 GiB，并报告至少51种不同输入形状。
+当前PER剔除空位后B变化、上下文T变化；reduce-overhead/max-autotune会不断捕获新CUDA图。
+迁移入口现在默认`--compile-mode default`，保留torch.compile，但不启用上述模式的CUDA图缓存。
+这是执行后端适配：不更改Drive/LSTM、2048名义位置、PER规则、3-step、学习率、UTD或回放容量。
+CLI参数同时进入初始配方和真实训练配方，W&B配置与checkpoint的实际模式也随之记录。
+官方源码和Torch环境未改，不采用仅隐藏警告或盲目缩小batch的处理。
+必须重启Python进程才能释放原CUDA Graph私有池；不需要重编C、重装依赖或清理编译缓存目录。
+本修复仅完成静态检查，尚未验证AutoDL峰值显存，不能保证其他显存瓶颈不存在。
+参考：https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_cudagraph_trees.html

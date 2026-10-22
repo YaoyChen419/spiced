@@ -16,7 +16,8 @@ TRAIN_KEYS = {'seed', 'torch_deterministic', 'total_timesteps', 'batch_size',
 
 
 def load_native_recipe(name, seed, total_steps, *, receive_size=None,
-                       updates_per_receive=None, device=None, buffer_max_transitions=262144):
+                       updates_per_receive=None, device=None, buffer_max_transitions=262144,
+                       compile_mode='default'):
     """Compose untouched upstream YAML with the chosen official script overrides."""
     from hydra import compose, initialize_config_dir
     from omegaconf import OmegaConf
@@ -33,7 +34,8 @@ def load_native_recipe(name, seed, total_steps, *, receive_size=None,
                     overrides.append(value)
     # Shared experiment seed and interaction budget; native schedule formulas stay unchanged.
     overrides.extend((f'seed={seed}', f'num_env_steps={total_steps}',
-                      f'agent.buffer_max_length={buffer_max_transitions}'))
+                      f'agent.buffer_max_length={buffer_max_transitions}',
+                      f'agent.compile_mode={compile_mode}'))
     if receive_size is not None:
         overrides.extend((f'num_train_envs={receive_size}',
                           f'updates_per_interaction_step={updates_per_receive}',
@@ -76,6 +78,10 @@ def load_args(argv=None):
                                      add_help=False)
     parser.add_argument('--recipe', default='isaaclab', choices=('base', 'mujoco', 'isaaclab'),
                         help='Official config source; user-selected default: isaaclab')
+    parser.add_argument('--compile-mode', default='default',
+                        choices=('default', 'auto', 'reduce-overhead', 'max-autotune',
+                                 'max-autotune-no-cudagraphs'),
+                        help='Execution mode: default avoids CUDA Graph pools for variable PER/LSTM shapes')
     parser.add_argument('--buffer-max-transitions', type=int, default=262144,
                         help='Project replay capacity; native warmup and learning batch stay unchanged')
     parser.add_argument('--per', type=_boolean, default=True)
@@ -132,7 +138,8 @@ def load_args(argv=None):
     args['algorithm'] = 'FlashSAC'
     args['native_reference'] = load_native_recipe(
         args['recipe'], args['train']['seed'], args['train']['total_timesteps'],
-        buffer_max_transitions=args['buffer_max_transitions'])
+        buffer_max_transitions=args['buffer_max_transitions'],
+        compile_mode=args['compile_mode'])
     if args['updates_per_receive'] is None:
         args['updates_per_receive'] = args['native_reference']['resolved']['updates_per_interaction_step']
         args['update_frequency_source'] = 'selected official recipe'
