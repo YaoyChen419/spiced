@@ -84,7 +84,7 @@ class Learner:
         self.h = torch.zeros(num_agents, 256, device=self.device)
         self.c = torch.zeros_like(self.h)
         self.noise = torch.randn(num_agents, env.single_action_space.shape[0], device=self.device)
-        self.noise_count = torch.zeros(num_agents, 1, dtype=torch.int32, device=self.device)
+        self.noise_count = torch.tensor(0, dtype=torch.int32, device=self.device)
         self.noise_n = torch.ones_like(self.noise_count)
         ns = torch.arange(1, 17, dtype=torch.float32, device=self.device)
         pmf = ns.pow(-2.0)
@@ -101,16 +101,18 @@ class Learner:
         h, c = self.actor.memory.step(obs, (h, c))
         self.h[ids], self.c[ids] = h, c
         mean, std = self.actor.head.get_mean_and_std(h, training=False)
-        count, repeat = self.noise_count[ids], self.noise_n[ids]
+        # Upstream uses one scalar repeat schedule per vector interaction.
+        # Only the noise cache is indexed by vehicle for the asynchronous interface.
+        count, repeat = self.noise_count, self.noise_n
         reinit = (count == 0) | (count >= repeat)
-        new_noise = torch.randn_like(mean)
+        new_noise = torch.randn_like(self.noise)
         # Same truncated-zeta law and one common repeat draw per vector interaction as upstream.
         new_n = (torch.argmax((torch.rand((), device=self.device) < self.zeta_cdf).int()) + 1).int()
-        noise = torch.where(reinit, new_noise, self.noise[ids])
-        self.noise[ids] = noise
-        self.noise_n[ids] = torch.where(reinit, new_n, repeat)
-        self.noise_count[ids] = torch.where(reinit, torch.zeros_like(count), count) + 1
-        return torch.tanh(mean + std * noise).cpu().numpy()
+        # Refresh every slot together so asynchronously returned vehicles cannot keep stale noise.
+        self.noise = torch.where(reinit, new_noise, self.noise)
+        self.noise_n = torch.where(reinit, new_n, repeat)
+        self.noise_count = torch.where(reinit, torch.zeros_like(count), count) + 1
+        return torch.tanh(mean + std * self.noise[ids]).cpu().numpy()
 
     @torch.no_grad()
     def observe(self, batch):
@@ -226,7 +228,7 @@ class Learner:
 
     def state_dict(self):
         rms = self.normalizer.G_rms
-        return dict(format="spiced-flashsac-v1", upstream=UPSTREAM_COMMIT, config=asdict(self.config),
+        return dict(format="spiced-flashsac-v2", upstream=UPSTREAM_COMMIT, config=asdict(self.config),
             actor=self.actor.state_dict(), critic=self.critic.state_dict(), target=self.target.state_dict(),
             temperature=self.temperature.state_dict(), optimizers=[o.state_dict() for o in self.optimizers],
             schedulers=[s.state_dict() for s in self.schedulers], scaler=self.scaler.state_dict(),
@@ -236,8 +238,8 @@ class Learner:
             runtime=dict(h=self.h, c=self.c, noise=self.noise, count=self.noise_count, n=self.noise_n))
 
     def load_state_dict(self, state):
-        if state["format"] != "spiced-flashsac-v1" or state["upstream"] != UPSTREAM_COMMIT:
-            raise ValueError("Unsupported FlashSAC checkpoint")
+        if state["format"] != "spiced-flashsac-v2" or state["upstream"] != UPSTREAM_COMMIT:
+            raise ValueError("Training requires a v2 checkpoint: older runs used reward clipping/per-agent noise repeats")
         if state["config"] != asdict(self.config):
             raise ValueError("Training configuration differs from checkpoint")
         if state["runtime"]["h"].shape != self.h.shape:

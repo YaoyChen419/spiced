@@ -33,8 +33,8 @@ FlashSACCollector. reset() receives initial observations. For each batch:
 
 The caller owns LSTM state; the collector records memory boundaries and never adds hidden-state
 inputs or changes the component. Results are paired by global vehicle ID. Initial worker responses
-do not become transitions. raw_rewards retains simulator rewards; rewards applies the common
-[-1, 1] learning clamp. A terminal transition is valid; later dead-slot positions remain real
+do not become transitions. raw_rewards and rewards both retain the simulator rewards without clipping.
+The step-3 learner applies only the official FlashSAC reward normalizer. A terminal transition is valid; later dead-slot positions remain real
 context but are excluded from loss until the world resets. Missing pre-reset observations fail fast.
 
 ## Replay

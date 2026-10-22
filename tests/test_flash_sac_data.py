@@ -64,7 +64,7 @@ class CollectorTests(unittest.TestCase):
         data = c.recv()
         np.testing.assert_array_equal(data["observations"][:, 0], [30, 0])
         np.testing.assert_allclose(data["actions"][:, 0], [0.2, 0.4])
-        np.testing.assert_array_equal(data["rewards"], [1, -1])
+        np.testing.assert_array_equal(data["rewards"], [3, -3])
         np.testing.assert_array_equal(data["raw_rewards"], [3, -3])
         c.send(np.zeros((2, 3)))
         data = c.recv()

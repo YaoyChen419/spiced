@@ -18,7 +18,7 @@
 | 记忆 | 采集仅按原524288车辆步窗口清零；训练32步零初态；评估每次rollout零初态后持续携带 |
 | 下一状态 | 从当前位置的同一历史分支计算final_obs；不能把next_obs另从零展开 |
 | 失效数据 | 真实失效观测仍参与历史展开；padding/失效位置不进入原生BN或学习loss |
-| 环境 | main的奖励、动力学、场景、终止/换图条件不变；学习前保留共同[-1,1]奖励clip |
+| 环境 | main的奖励、动力学、场景、终止/换图条件不变；原始奖励直接进入官方奖励归一化，不额外clip |
 
 可训练参数：actor889734，双Q3475158，温度1，共4364893；
 PPO共享组件版本592647。独立双Q与原生后端属于算法结构差异，不宣称等容量公平。
@@ -28,6 +28,26 @@ PPO共享组件版本592647。独立双Q与原生后端属于算法结构差异�
 来源：Holiday-Robot/FlashSAC@87edc9061150ae9e962dd84e6544e27a1554b3ab。
 native/只纳入必要的网络层、分布、分类投影、奖励归一化和调度函数，
 保留MIT许可证；修改只有包内导入和编译执行入口，没有搬入上游完整框架。
+
+### 原生性复核（2026-10-22）
+
+此前接入还有两处超出组件适配的差异，现已纠正：
+
+- 删除采集器额外的[-1,1]奖励裁剪；仿真奖励不改，保留官方RewardNormalizer。
+- 探索噪声重复周期恢复官方的全批共享标量count/n，按一次向量交互推进；
+  异步接口只按车辆ID保存噪声值，周期切换时所有车辆的缓存一起刷新，避免未返回车辆保留旧周期噪声。
+
+对GitHub固定提交的静态AST比较：network、layer、distribution、reward_normalization、
+warmup_cosine_decay_scheduler、两个分类TD核的数值代码与官方一致。
+比较仅忽略导入路径、注释和torch.compile装饰器；不运行任何算法代码。
+人工逐项对照learner：actor/温度/critic目标、优化器、AMP、更新顺序、参数投影及target EMA保留官方规则；
+PER加权/独立actor采样及Drive/LSTM序列mask是明确批准的扩展。
+CPU回放与异步车辆ID分发是平台接口适配，UTD=4/2是此前选定的官方并行配方；
+一阶TD来自官方base配置，不能称为整套IsaacLab实验配置的复刻。
+
+检查点格式升级到v2；旧v1训练采用了额外奖励裁剪和逐车噪声计数，不能静默续训成新实验。
+旧模型仍可单独评估。新版本应使用新run和新的checkpoint路径。
+此次仅静态检查，旧短测不覆盖这两项修正，不声称运行数值或收敛已经验证。
 
 - 保留tanh Gaussian及其Jacobian、双categorical Q的CE、含entropy的一阶TD投影。
 - 保留actor → temperature → critic → target EMA的顺序；actor每2次critic更新一次。
@@ -71,7 +91,10 @@ native/只纳入必要的网络层、分布、分类投影、奖励归一化和�
 - PPO独有的GAE、clip、value系数、旧PPO学习率等不会作为可调FlashSAC参数暴露或写进日志。
 - --wandb启用日志；算法名、来源commit、真实配置和车辆步均记录。
 - environment/*仍为原仿真统计；eval/*仍由原Evaluator.collect_stats生成。
-- actor/*、critic/*、temperature/*、replay/*使用SAC含义，不伪造PPO的KL/value/entropy系数。
+- 公共指标采用SPiCED的SPS、uptime、epoch、learning_rate、ent_coef；
+  actor损失写入losses/policy_loss，Q的CE写入losses/critic_loss，熵与温度损失写入losses/*。
+  SAC/PER诊断写入data/*，不伪造PPO的KL、clipfrac或value loss。
+  losses按日志区间汇总，避免最后一次critic更新覆盖actor指标；epoch只计采集窗口。
 - 评估/保存间隔从原epoch间隔换算为相同车辆步阈值；确定性评估采用tanh(mean)。
 - 可用--eval-interval-agent-steps、--checkpoint-interval-agent-steps直接指定车辆步间隔。
   未指定时两者继承main的500*524288=262144000车辆步；不会把SAC更新次数当PPO epoch。

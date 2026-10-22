@@ -99,7 +99,7 @@ class FlashSACCollector:
             observations=self._observations[agent_ids].copy(),
             actions=self._actions[agent_ids].copy(),
             raw_rewards=raw_rewards,
-            rewards=np.clip(raw_rewards, -1, 1),
+            rewards=raw_rewards.copy(),
             next_observations=next_obs[rows].copy(),
             terminated=terminals[rows].copy(),
             truncated=truncated[rows].copy(),
