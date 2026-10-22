@@ -209,7 +209,8 @@ def main(argv=None):
     args["flashsac"].update(n_step=1, actor_hidden_dim=128, critic_hidden_dim=256,
         num_blocks=2, num_bins=101, min_v=-5.0, max_v=5.0, normalized_G_max=5.0,
         actor_bc_alpha=0.0, actor_noise_zeta_mu=2.0, actor_noise_zeta_max=16,
-        reward_preprocessing="native_reward_normalizer_only", exploration_repeat_scope="vector_interaction")
+        reward_preprocessing="native_reward_normalizer_only", exploration_repeat_scope="vector_interaction",
+        implementation="official_source_direct_call", native_config=vars(learner.native_config))
     rng = np.random.default_rng(seed)
     global_step = 0
     update_credit = 0.0

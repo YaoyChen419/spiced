@@ -31,6 +31,7 @@ class PrioritizedSequenceReplay(SequenceReplay):
             indices = rng.choice(candidates, size=num_sequences, replace=True, p=probabilities)
         result = super().sample(num_sequences, rng=rng, indices=indices)
         positions = np.searchsorted(candidates, result["indices"])
+        result["prioritized"] = bool(prioritized)
         result["probabilities"] = probabilities[positions].copy()
         result["weights"] = (len(candidates) * result["probabilities"]) ** (-beta) if prioritized else np.ones(num_sequences)
         return result

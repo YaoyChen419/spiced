@@ -1,5 +1,5 @@
-# Vendored from Holiday-Robot/FlashSAC @ 87edc9061150ae9e962dd84e6544e27a1554b3ab.
-# MIT: see LICENSE. Only import paths / eager execution are adapted.
+# Directly migrated from Holiday-Robot/FlashSAC @ 87edc9061150ae9e962dd84e6544e27a1554b3ab.
+# MIT: see LICENSE. Local changes are listed in docs/flashsac_upstream.md.
 import math
 
 import torch
@@ -97,8 +97,12 @@ class FlashSACDoubleCritic(nn.Module):
         actions: torch.Tensor,
         training: bool,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        x = torch.cat((observations, actions), dim=-1)  # [B, in_dim]
-        x = x.unsqueeze(0).expand(self.num_qs, -1, -1)  # [num_qs, B, in_dim]
+        # Input-layout adapter: independent Drive/LSTM representations already carry the Q axis.
+        if observations.ndim == 3:
+            x = torch.cat((observations, actions.unsqueeze(0).expand(self.num_qs, -1, -1)), dim=-1)
+        else:
+            x = torch.cat((observations, actions), dim=-1)  # [B, in_dim]
+            x = x.unsqueeze(0).expand(self.num_qs, -1, -1)  # [num_qs, B, in_dim]
         x = self.embedder(x, training)
         for block in self.encoder:
             x = block(x, training)

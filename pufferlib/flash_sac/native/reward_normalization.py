@@ -1,5 +1,5 @@
-# Vendored from Holiday-Robot/FlashSAC @ 87edc9061150ae9e962dd84e6544e27a1554b3ab.
-# MIT: see LICENSE. Only import paths / eager execution are adapted.
+# Directly migrated from Holiday-Robot/FlashSAC @ 87edc9061150ae9e962dd84e6544e27a1554b3ab.
+# MIT: see LICENSE. Local changes are listed in docs/flashsac_upstream.md.
 import os
 from typing import TypeVar
 
@@ -8,6 +8,7 @@ import torch
 Config = TypeVar("Config")
 
 
+@torch.compile
 def _update_reward_stats(
     reward: torch.Tensor,
     terminated: torch.Tensor,
@@ -22,6 +23,7 @@ def _update_reward_stats(
     return new_G_r, new_G_r_max
 
 
+@torch.compile
 def _scale_reward(
     rewards: torch.Tensor,
     G_var: torch.Tensor,
@@ -35,6 +37,7 @@ def _scale_reward(
     return rewards / denominator
 
 
+@torch.compile
 def _update_mean_var_count_from_moments(
     samples: torch.Tensor,
     running_mean: torch.Tensor,

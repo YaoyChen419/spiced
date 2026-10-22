@@ -1,0 +1,109 @@
+--- upstream/flash_rl/agents/flashSAC/update.py
++++ pufferlib/flash_sac/native/update.py
+@@ -0,0 +1,2 @@
++# Directly migrated from Holiday-Robot/FlashSAC @ 87edc9061150ae9e962dd84e6544e27a1554b3ab.
++# MIT: see LICENSE. Local changes are listed in docs/flashsac_upstream.md.
+@@ -6,2 +8,2 @@
+-from flash_rl.agents.utils.network import Network
+-from flash_rl.buffers import Batch
++from .network_wrapper import Network
++Batch = dict[str, torch.Tensor]
+@@ -108,0 +111 @@
++            context=batch, observation_mode="both",
+@@ -120,0 +124 @@
++            context=batch, observation_mode="current",
+@@ -205,0 +210 @@
++                context=batch, observation_mode="next",
+@@ -222,0 +228 @@
++                context=batch, observation_mode="both",
+@@ -245,0 +252 @@
++            context=batch, observation_mode="both",
+@@ -250 +257,3 @@
+-        critic_loss = ce_loss.mean()
++        # Approved PER extension; the uniform branch is the unmodified upstream loss.
++        critic_loss = ((ce_loss * batch["_per_weights"].unsqueeze(0)).mean()
++                       if "_per_weights" in batch else ce_loss.mean())
+@@ -274,0 +284,5 @@
++    # Approved PER diagnostic, detached from the native learning objective.
++    if "_per_weights" in batch:
++        with torch.no_grad():
++            target_entropy = -(target_probs.float() * target_probs.float().clamp_min(1e-30).log()).sum(-1)
++            update_info["per_kl"] = (ce_loss.detach().float().mean(0) - target_entropy).clamp_min(0)
+--- upstream/flash_rl/agents/flashSAC/agent.py
++++ pufferlib/flash_sac/native/agent.py
+@@ -0,0 +1,15 @@
++# Directly migrated from Holiday-Robot/FlashSAC @ 87edc9061150ae9e962dd84e6544e27a1554b3ab.
++# MIT: see LICENSE. Local changes are listed in docs/flashsac_upstream.md.
++from dataclasses import dataclass
++from typing import Any, Optional
++
++import torch
++import torch.optim as optim
++from torch.amp.grad_scaler import GradScaler
++
++from ..models import Actor as FlashSACActor, Critic as FlashSACDoubleCritic
++from .network import FlashSACTemperature
++from .network_wrapper import Network
++from .scheduler import warmup_cosine_decay_scheduler
++from .update import update_actor, update_critic, update_target_network, update_temperature
++
+@@ -57,0 +73 @@
++    env: Any,
+@@ -69,0 +86 @@
++        env=env,
+@@ -95,0 +113 @@
++        env=env,
+@@ -123,0 +142 @@
++        env=env,
+@@ -240,0 +260 @@
++    actor_batch: Optional[dict[str, torch.Tensor]] = None,
+@@ -248 +268 @@
+-            batch=batch,  # type: ignore
++            batch=actor_batch if actor_batch is not None else batch,  # approved PER uniform actor sample
+@@ -305 +324,0 @@
+-
+--- upstream/flash_rl/agents/flashSAC/network.py
++++ pufferlib/flash_sac/native/network.py
+@@ -0,0 +1,2 @@
++# Directly migrated from Holiday-Robot/FlashSAC @ 87edc9061150ae9e962dd84e6544e27a1554b3ab.
++# MIT: see LICENSE. Local changes are listed in docs/flashsac_upstream.md.
+@@ -6 +8 @@
+-from flash_rl.agents.flashSAC.layer import (
++from .layer import (
+@@ -98,2 +100,6 @@
+-        x = torch.cat((observations, actions), dim=-1)  # [B, in_dim]
+-        x = x.unsqueeze(0).expand(self.num_qs, -1, -1)  # [num_qs, B, in_dim]
++        # Input-layout adapter: independent Drive/LSTM representations already carry the Q axis.
++        if observations.ndim == 3:
++            x = torch.cat((observations, actions.unsqueeze(0).expand(self.num_qs, -1, -1)), dim=-1)
++        else:
++            x = torch.cat((observations, actions), dim=-1)  # [B, in_dim]
++            x = x.unsqueeze(0).expand(self.num_qs, -1, -1)  # [num_qs, B, in_dim]
+--- upstream/flash_rl/agents/utils/network.py
++++ pufferlib/flash_sac/native/network_wrapper.py
+@@ -0,0 +1,2 @@
++# Directly migrated from Holiday-Robot/FlashSAC @ 87edc9061150ae9e962dd84e6544e27a1554b3ab.
++# MIT: see LICENSE. Local changes are listed in docs/flashsac_upstream.md.
+--- upstream/flash_rl/agents/flashSAC/layer.py
++++ pufferlib/flash_sac/native/layer.py
+@@ -0,0 +1,2 @@
++# Vendored from Holiday-Robot/FlashSAC @ 87edc9061150ae9e962dd84e6544e27a1554b3ab.
++# MIT: see LICENSE. Only import paths / eager execution are adapted.
+@@ -7 +9 @@
+-from flash_rl.agents.utils.distribution import safe_tanh_log_det_jacobian
++from .distribution import safe_tanh_log_det_jacobian
+--- upstream/flash_rl/agents/utils/distribution.py
++++ pufferlib/flash_sac/native/distribution.py
+@@ -0,0 +1,2 @@
++# Vendored from Holiday-Robot/FlashSAC @ 87edc9061150ae9e962dd84e6544e27a1554b3ab.
++# MIT: see LICENSE. Only import paths / eager execution are adapted.
+--- upstream/flash_rl/agents/utils/reward_normalization.py
++++ pufferlib/flash_sac/native/reward_normalization.py
+@@ -0,0 +1,2 @@
++# Directly migrated from Holiday-Robot/FlashSAC @ 87edc9061150ae9e962dd84e6544e27a1554b3ab.
++# MIT: see LICENSE. Local changes are listed in docs/flashsac_upstream.md.
+--- upstream/flash_rl/agents/utils/scheduler.py
++++ pufferlib/flash_sac/native/scheduler.py
+@@ -0,0 +1,2 @@
++# Directly migrated from Holiday-Robot/FlashSAC @ 87edc9061150ae9e962dd84e6544e27a1554b3ab.
++# MIT: see LICENSE. Local changes are listed in docs/flashsac_upstream.md.

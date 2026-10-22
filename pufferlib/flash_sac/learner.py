@@ -1,15 +1,12 @@
-"""Native FlashSAC update equations behind the SPiCED recurrent data adapter."""
-import copy
+"""SPiCED data/config/checkpoint adapter; learning runs in native/ upstream source."""
 import math
 from dataclasses import asdict, dataclass
+from types import SimpleNamespace
 
-import numpy as np
 import torch
-from .models import Actor, Critic
-from .native.network import FlashSACTemperature
-from .native.reward_normalization import RewardNormalizer, _update_reward_stats
-from .native.scheduler import warmup_cosine_decay_scheduler
-from .native.targets import _compute_categorical_td_target, _select_min_q_log_probs
+from .native.agent import (_init_flashsac_networks, _update_networks,
+                           _build_truncated_zeta_cdf, _sample_flashsac_actions, _resolve_compile_mode)
+from .native.reward_normalization import RewardNormalizer
 
 UPSTREAM_COMMIT = "87edc9061150ae9e962dd84e6544e27a1554b3ab"
 
@@ -31,13 +28,6 @@ class Config:
     compile_mode: str = "auto"
 
 
-@torch.no_grad()
-def project_weights(module):
-    # Only native FlashSAC layers expose this method: never project Drive or LSTM weights.
-    for child in module.modules():
-        if hasattr(child, "normalize_parameters"):
-            child.normalize_parameters()
-
 
 class Learner:
     def __init__(self, env, num_agents, config=None, device="cuda"):
@@ -45,50 +35,38 @@ class Learner:
         self.device = torch.device(device)
         if cfg.actor_period < 1 or not 0 < cfg.tau <= 1 or cfg.decay_updates < 1:
             raise ValueError("Invalid FlashSAC update configuration")
-        self.actor = Actor(env).to(self.device)
-        self.critic = Critic(env).to(self.device)
-        project_weights(self.actor)
-        project_weights(self.critic)
-        self.target = copy.deepcopy(self.critic).requires_grad_(False)
-        self.temperature = FlashSACTemperature(cfg.initial_temperature).to(self.device)
-        self.modules = (self.actor, self.critic, self.temperature)
-        fused = self.device.type == "cuda"
-        self.optimizers = [torch.optim.Adam(module.parameters(), lr=cfg.learning_rate, fused=fused)
-                           for module in self.modules]
-        schedule = warmup_cosine_decay_scheduler(cfg.learning_rate, cfg.learning_rate,
-                    cfg.end_learning_rate, cfg.warmup_updates, cfg.decay_updates)
-        self.schedulers = [torch.optim.lr_scheduler.LambdaLR(opt, lambda step: schedule(step) / cfg.learning_rate)
-                           for opt in self.optimizers]
         self.amp = cfg.use_amp and self.device.type == "cuda"
+        action_dim = env.single_action_space.shape[0]
+        # Configuration-name mapping only; initialization/optimizers/schedulers run upstream.
+        self.native_config = SimpleNamespace(
+            learning_rate_init=cfg.learning_rate, learning_rate_peak=cfg.learning_rate,
+            learning_rate_end=cfg.end_learning_rate, learning_rate_warmup_step=cfg.warmup_updates,
+            learning_rate_decay_step=cfg.decay_updates,
+            actor_num_blocks=2, actor_hidden_dim=128, actor_bc_alpha=0.0,
+            critic_num_blocks=2, critic_hidden_dim=256, critic_num_bins=101,
+            critic_min_v=-5.0, critic_max_v=5.0, critic_target_update_tau=cfg.tau,
+            temp_initial_value=cfg.initial_temperature,
+            temp_target_entropy=0.5 * action_dim * math.log(2 * math.pi * math.e * cfg.target_sigma**2),
+            gamma=cfg.gamma, n_step=1, use_amp=self.amp, use_compile=cfg.compile,
+            compile_mode=_resolve_compile_mode(cfg.compile_mode))
+        self.networks = _init_flashsac_networks(256, 256, action_dim, self.native_config, self.device, env)
+        actor, critic, target, temperature = self.networks
+        # Stable module state keys independent of the torch.compile execution wrapper.
+        self.actor, self.critic, self.target, self.temperature = (
+            getattr(bundle.network, "_orig_mod", bundle.network) for bundle in self.networks)
+        self.optimizers = [bundle.optimizer for bundle in (actor, critic, temperature)]
+        self.schedulers = [bundle.scheduler for bundle in (actor, critic, temperature)]
         self.scaler = torch.amp.GradScaler(self.device.type, enabled=self.amp)
         self.normalizer = RewardNormalizer(cfg.gamma, 5.0, True, self.device)
         self.normalizer.G_r = torch.zeros(num_agents, device=self.device)
-        self.target_entropy = 0.5 * env.single_action_space.shape[0] * math.log(
-            2 * math.pi * math.e * cfg.target_sigma**2)
         self.update_step = 0
         self.actor_samples = self.critic_samples = 0
-        self.project_target = _compute_categorical_td_target
-        self.select_min = _select_min_q_log_probs
-        if cfg.compile:
-            major, minor = (int(part) for part in torch.__version__.split(".")[:2])
-            mode = cfg.compile_mode
-            if mode == "auto":
-                mode = "max-autotune" if (major, minor) >= (2, 9) else "reduce-overhead"
-            # Compile native heads/kernels; platform sequence/state rules are unchanged.
-            self.actor.head.compile(mode=mode)
-            self.actor.head.get_mean_and_std = torch.compile(self.actor.head.get_mean_and_std, mode=mode)
-            self.critic.values = torch.compile(self.critic.values, mode=mode)
-            self.target.values = torch.compile(self.target.values, mode=mode)
-            self.project_target = torch.compile(self.project_target, mode=mode)
-            self.select_min = torch.compile(self.select_min, mode=mode)
         self.h = torch.zeros(num_agents, 256, device=self.device)
         self.c = torch.zeros_like(self.h)
-        self.noise = torch.randn(num_agents, env.single_action_space.shape[0], device=self.device)
+        self.noise = torch.randn(num_agents, action_dim, device=self.device)
         self.noise_count = torch.tensor(0, dtype=torch.int32, device=self.device)
         self.noise_n = torch.ones_like(self.noise_count)
-        ns = torch.arange(1, 17, dtype=torch.float32, device=self.device)
-        pmf = ns.pow(-2.0)
-        self.zeta_cdf = (pmf / pmf.sum()).cumsum(0)
+        self.zeta_cdf = _build_truncated_zeta_cdf(mu=2.0, max_n=16).to(self.device)
 
     @torch.no_grad()
     def act(self, observations, agent_ids, memory_starts):
@@ -100,19 +78,11 @@ class Learner:
         obs = torch.as_tensor(observations, device=self.device, dtype=torch.float32)
         h, c = self.actor.memory.step(obs, (h, c))
         self.h[ids], self.c[ids] = h, c
-        mean, std = self.actor.head.get_mean_and_std(h, training=False)
-        # Upstream uses one scalar repeat schedule per vector interaction.
-        # Only the noise cache is indexed by vehicle for the asynchronous interface.
-        count, repeat = self.noise_count, self.noise_n
-        reinit = (count == 0) | (count >= repeat)
-        new_noise = torch.randn_like(self.noise)
-        # Same truncated-zeta law and one common repeat draw per vector interaction as upstream.
-        new_n = (torch.argmax((torch.rand((), device=self.device) < self.zeta_cdf).int()) + 1).int()
-        # Refresh every slot together so asynchronously returned vehicles cannot keep stale noise.
-        self.noise = torch.where(reinit, new_noise, self.noise)
-        self.noise_n = torch.where(reinit, new_n, repeat)
-        self.noise_count = torch.where(reinit, torch.zeros_like(count), count) + 1
-        return torch.tanh(mean + std * self.noise[ids]).cpu().numpy()
+        # Keep the upstream full-vector noise clock; only returned IDs are sent to Drive.
+        self.noise, actions, self.noise_count, self.noise_n = _sample_flashsac_actions(
+            actor=self.networks[0], noise=self.noise, observations=self.h, temperature=1.0,
+            cur_count=self.noise_count, cur_n=self.noise_n, zeta_cdf=self.zeta_cdf)
+        return actions[ids].cpu().numpy()
 
     @torch.no_grad()
     def observe(self, batch):
@@ -127,108 +97,67 @@ class Learner:
             return
         reward = torch.as_tensor(batch["rewards"], device=self.device)[valid]
         terminated = torch.as_tensor(batch["terminated"], device=self.device)[valid]
-        returns, maximum = _update_reward_stats(reward, terminated, truncated[valid],
-            self.normalizer.G_r[ids], self.normalizer.G_r_max, self.config.gamma)
-        self.normalizer.G_r[ids] = returns
-        self.normalizer.G_r_max = maximum
-        self.normalizer.G_rms.update(returns)
+        # Gather/scatter is the asynchronous-ID interface; statistics update is upstream.
+        all_returns = self.normalizer.G_r
+        self.normalizer.G_r = all_returns[ids]
+        try:
+            self.normalizer.update_reward_stats(reward, terminated, truncated[valid])
+            all_returns[ids] = self.normalizer.G_r
+        finally:
+            self.normalizer.G_r = all_returns
 
     def _batch(self, sample):
-        return {k: torch.as_tensor(v, device=self.device) for k, v in sample.items()
-                if k not in ("indices", "agent_ids", "probabilities")}
-
-    def _step(self, loss, index, project=None):
-        optimizer = self.optimizers[index]
-        optimizer.zero_grad(set_to_none=True)
-        self.scaler.scale(loss).backward()
-        self.scaler.step(optimizer)
-        self.scaler.update()
-        self.schedulers[index].step()
-        if project is not None:
-            project_weights(project)
-
-    def update(self, critic_sample, actor_sample=None):
-        cfg = self.config
-        batch = self._batch(critic_sample)
-        mask = batch["mask"].bool()
+        observations = torch.as_tensor(sample["observations"], device=self.device)
+        following = torch.as_tensor(sample["next_observations"], device=self.device)
+        mask = torch.as_tensor(sample["mask"], device=self.device, dtype=torch.bool)
         if not mask.any():
             raise ValueError("An update requires valid learning positions")
-        obs, following = batch["observations"], batch["next_observations"]
-        logs = {}
-        if self.update_step % cfg.actor_period == 0:
-            actor_batch = self._batch(actor_sample if actor_sample is not None else critic_sample)
-            amask = actor_batch["mask"].bool()
-            with torch.autocast(self.device.type, dtype=torch.float16, enabled=self.amp):
-                current, nxt = self.actor.memory.pairs(actor_batch["observations"], actor_batch["next_observations"])
-                features = torch.cat((current[amask], nxt[amask]))
-                actions_all, info = self.actor.head(features, training=True)
-                actions, _ = actions_all.chunk(2)
-                log_prob, _ = info["log_prob"].chunk(2)
-                self.critic.requires_grad_(False)
-                try:
-                    qfeatures, _ = self.critic.pairs(actor_batch["observations"], actor_batch["next_observations"], amask)
-                    qs, _ = self.critic.values(qfeatures, actions, training=False)
-                    actor_loss = (self.temperature().detach() * log_prob - qs.min(0).values).mean()
-                    entropy = -log_prob.mean()
-                finally:
-                    self.critic.requires_grad_(True)
-            self._step(actor_loss, 0, self.actor)
-            # Native temperature objective: alpha * (entropy - target_entropy), not log(alpha) loss.
-            temperature_value = self.temperature().clone()
-            temperature_loss = (temperature_value * (entropy.detach() - self.target_entropy)).mean()
-            self.optimizers[2].zero_grad(set_to_none=True)
-            temperature_loss.backward()
-            self.optimizers[2].step()
-            self.schedulers[2].step()
-            self.actor_samples += int(amask.sum())
-            logs.update({"losses/policy_loss": actor_loss.detach(), "losses/entropy": entropy.detach(),
-                         "ent_coef": temperature_value.detach().squeeze(),
-                         "losses/temperature_loss": temperature_loss.detach()})
+        rewards = torch.as_tensor(sample["rewards"], device=self.device)[mask]
+        if self.config.normalize_reward:
+            rewards = self.normalizer.normalize_rewards(rewards)
+        batch = dict(observation=observations[mask], next_observation=following[mask],
+                     actor_observation=observations[mask], actor_next_observation=following[mask],
+                     action=torch.as_tensor(sample["actions"], device=self.device)[mask],
+                     reward=rewards, terminated=torch.as_tensor(sample["terminated"], device=self.device)[mask].float(),
+                     _sequence_observations=observations, _sequence_next_observations=following,
+                     _sequence_mask=mask)
+        if sample.get("prioritized", False):
+            weights = torch.as_tensor(sample["weights"], device=self.device, dtype=torch.float32)
+            batch["_per_weights"] = weights[:, None].expand_as(mask)[mask]
+        return batch
 
-        with torch.autocast(self.device.type, dtype=torch.float16, enabled=self.amp):
-            with torch.no_grad():
-                _, actor_next = self.actor.memory.pairs(obs, following)
-                next_actions, info = self.actor.head(actor_next[mask], training=False)
-                next_actions = next_actions.clone()
-                next_entropy = self.temperature() * info["log_prob"].clone()
-                current_q, next_q = self.target.pairs(obs, following, mask)
-                acts = torch.cat((batch["actions"][mask], next_actions))
-                features = torch.cat((current_q, next_q), dim=1)
-                tq, tinfo = self.target.values(features, acts, training=True)
-                chosen = self.select_min(tq.chunk(2, dim=1)[1], tinfo["log_prob"].chunk(2, dim=1)[1])
-                rewards = batch["rewards"][mask]
-                if cfg.normalize_reward:
-                    rewards = self.normalizer.normalize_rewards(rewards)
-                targets = self.project_target(chosen, rewards, batch["terminated"][mask].float(),
-                                              next_entropy, cfg.gamma, 101, -5.0, 5.0)
-            current_q, next_q = self.critic.pairs(obs, following, mask)
-            qs, qinfo = self.critic.values(torch.cat((current_q, next_q), dim=1), acts, training=True)
-            log_probs = qinfo["log_prob"].chunk(2, dim=1)[0]
-            ce = -(targets.unsqueeze(0) * log_probs).sum(-1)
-            weights = batch["weights"].float()[:, None].expand_as(mask)[mask]
-            critic_loss = (ce * weights.unsqueeze(0)).mean()
-            # KL(target || prediction): entropy is subtracted only for detached PER priorities.
-            target_entropy = -(targets.float() * targets.float().clamp_min(1e-30).log()).sum(-1)
-            kl = (ce.mean(0) - target_entropy).clamp_min(0).detach().float()
-        self._step(critic_loss, 1, self.critic)
-        with torch.no_grad():
-            # Native EMA updates parameters only. Target BN buffers update on its own cross-batch forward.
-            torch._foreach_lerp_(list(self.target.parameters()), list(self.critic.parameters()), cfg.tau)
+    def update(self, critic_sample, actor_sample=None):
+        batch = self._batch(critic_sample)
+        actor_batch = self._batch(actor_sample) if actor_sample is not None else None
+        do_actor = self.update_step % self.config.actor_period == 0
+        actor, critic, target, temperature = self.networks
+        # The directly migrated upstream orchestrator calls the upstream update_* functions.
+        values = _update_networks(batch, actor, critic, target, temperature, self.native_config,
+                                  do_actor, self.device, self.scaler, actor_batch=actor_batch)
+        mask = batch["_sequence_mask"]
+        errors = torch.zeros_like(mask, dtype=torch.float32)
+        per_kl = values.pop("critic/per_kl", None)
+        if per_kl is not None:
+            errors[mask] = per_kl
         self.update_step += 1
         self.critic_samples += int(mask.sum())
-        errors = torch.zeros_like(mask, dtype=torch.float32)
-        errors[mask] = kl
-        logs.update({"losses/critic_loss": critic_loss.detach(), "data/max_entropy_bonus": next_entropy.max().detach(),
-                     "learning_rate": self.optimizers[1].param_groups[0]["lr"],
+        if do_actor:
+            self.actor_samples += int((actor_batch if actor_batch is not None else batch)["_sequence_mask"].sum())
+        names = {"actor/loss": "losses/policy_loss", "actor/entropy": "losses/entropy",
+                 "actor/mean_action": "data/mean_action", "temperature/value": "ent_coef",
+                 "temperature/loss": "losses/temperature_loss", "critic/loss": "losses/critic_loss",
+                 "critic/max_entropy_bonus": "data/max_entropy_bonus"}
+        logs = {names[key]: float(value) for key, value in values.items()}
+        logs.update({"learning_rate": self.optimizers[1].param_groups[0]["lr"],
                      "data/critic_updates": self.update_step, "data/amp_scale": self.scaler.get_scale()})
         for index, name in ((0, "actor"), (1, "critic")):
-            # Adam's successful step counter excludes AMP-overflow skips.
-            logs[f"data/{name}_optimizer_steps"] = next(iter(self.optimizers[index].state.values()), {}).get("step", 0)
-        return {k: float(v) for k, v in logs.items()}, errors.cpu().numpy()
+            logs[f"data/{name}_optimizer_steps"] = float(
+                next(iter(self.optimizers[index].state.values()), {}).get("step", 0))
+        return logs, errors.cpu().numpy()
 
     def state_dict(self):
         rms = self.normalizer.G_rms
-        return dict(format="spiced-flashsac-v2", upstream=UPSTREAM_COMMIT, config=asdict(self.config),
+        return dict(format="spiced-flashsac-v3", upstream=UPSTREAM_COMMIT, config=asdict(self.config),
             actor=self.actor.state_dict(), critic=self.critic.state_dict(), target=self.target.state_dict(),
             temperature=self.temperature.state_dict(), optimizers=[o.state_dict() for o in self.optimizers],
             schedulers=[s.state_dict() for s in self.schedulers], scaler=self.scaler.state_dict(),
@@ -238,8 +167,8 @@ class Learner:
             runtime=dict(h=self.h, c=self.c, noise=self.noise, count=self.noise_count, n=self.noise_n))
 
     def load_state_dict(self, state):
-        if state["format"] != "spiced-flashsac-v2" or state["upstream"] != UPSTREAM_COMMIT:
-            raise ValueError("Training requires a v2 checkpoint: older runs used reward clipping/per-agent noise repeats")
+        if state["format"] != "spiced-flashsac-v3" or state["upstream"] != UPSTREAM_COMMIT:
+            raise ValueError("Training requires a v3 checkpoint from the directly migrated upstream update implementation")
         if state["config"] != asdict(self.config):
             raise ValueError("Training configuration differs from checkpoint")
         if state["runtime"]["h"].shape != self.h.shape:
