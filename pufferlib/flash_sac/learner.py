@@ -179,9 +179,9 @@ class Learner:
             self.optimizers[2].step()
             self.schedulers[2].step()
             self.actor_samples += int(amask.sum())
-            logs.update({"actor/loss": actor_loss.detach(), "actor/entropy": entropy.detach(),
-                         "temperature/value": temperature_value.detach().squeeze(),
-                         "temperature/loss": temperature_loss.detach()})
+            logs.update({"losses/policy_loss": actor_loss.detach(), "losses/entropy": entropy.detach(),
+                         "ent_coef": temperature_value.detach().squeeze(),
+                         "losses/temperature_loss": temperature_loss.detach()})
 
         with torch.autocast(self.device.type, dtype=torch.float16, enabled=self.amp):
             with torch.no_grad():
@@ -216,12 +216,12 @@ class Learner:
         self.critic_samples += int(mask.sum())
         errors = torch.zeros_like(mask, dtype=torch.float32)
         errors[mask] = kl
-        logs.update({"critic/loss": critic_loss.detach(), "critic/max_entropy_bonus": next_entropy.max().detach(),
-                     "critic/learning_rate": self.optimizers[1].param_groups[0]["lr"],
-                     "train/updates": self.update_step, "train/amp_scale": self.scaler.get_scale()})
+        logs.update({"losses/critic_loss": critic_loss.detach(), "data/max_entropy_bonus": next_entropy.max().detach(),
+                     "learning_rate": self.optimizers[1].param_groups[0]["lr"],
+                     "data/critic_updates": self.update_step, "data/amp_scale": self.scaler.get_scale()})
         for index, name in ((0, "actor"), (1, "critic")):
             # Adam's successful step counter excludes AMP-overflow skips.
-            logs[f"train/{name}_optimizer_steps"] = next(iter(self.optimizers[index].state.values()), {}).get("step", 0)
+            logs[f"data/{name}_optimizer_steps"] = next(iter(self.optimizers[index].state.values()), {}).get("step", 0)
         return {k: float(v) for k, v in logs.items()}, errors.cpu().numpy()
 
     def state_dict(self):

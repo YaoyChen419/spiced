@@ -118,7 +118,8 @@ class Logger:
             wandb.init(project=args["wandb_project"], group=args["wandb_group"],
                        tags=[args["tag"]] if args["tag"] else [], config=args)
             wandb.define_metric("agent_steps")
-            for prefix in ("environment/*", "eval/*", "render/*", "actor/*", "critic/*", "temperature/*", "train/*", "replay/*"):
+            for prefix in ("environment/*", "eval/*", "render/*", "losses/*", "performance/*", "data/*",
+                           "SPS", "uptime", "epoch", "learning_rate", "ent_coef"):
                 wandb.define_metric(prefix, step_metric="agent_steps")
 
     def log(self, values, step):
@@ -252,11 +253,16 @@ def main(argv=None):
         next_eval = (global_step // eval_period + 1) * eval_period
         next_checkpoint = (global_step // checkpoint_period + 1) * checkpoint_period
         sample_sequences = args["sample_batch_size"] // 32
-        last_log = time.monotonic()
+        start_time = last_log = time.monotonic()
+        last_log_step = global_step
         last_eval_step = None
         stats = {}
+        losses = defaultdict(list)
+        profile = defaultdict(float)
+        log_slots = log_valid = 0
         environment_stats = defaultdict(list)
         while global_step < total:
+            collection_start = time.monotonic()
             if cfg.compile and learner.device.type == "cuda":
                 torch.compiler.cudagraph_mark_step_begin()
             actions = learner.act(collector.observations, collector.agent_ids, collector.memory_starts)
@@ -266,8 +272,12 @@ def main(argv=None):
             global_step += count
             window_steps += count
             observed += int(batch["valid"].sum())
+            log_slots += count
+            log_valid += int(batch["valid"].sum())
             replay.add(batch)
             learner.observe(batch)
+            profile["env"] += time.monotonic() - collection_start
+            train_start = time.monotonic()
             if observed >= args["buffer_min_transitions"] and replay.ready_count:
                 beta = args["per_beta0"] + (1 - args["per_beta0"]) * min(1, global_step / total)
                 # Start credits only when replay can train; never catch up the warmup interval.
@@ -281,14 +291,20 @@ def main(argv=None):
                     critic_sample = replay.sample(sample_sequences, rng=rng, beta=beta, prioritized=args["per"])
                     actor_sample = (replay.sample(sample_sequences, rng=rng, prioritized=False)
                                     if args["per"] and learner.update_step % cfg.actor_period == 0 else None)
-                    stats, errors = learner.update(critic_sample, actor_sample)
+                    update_stats, errors = learner.update(critic_sample, actor_sample)
+                    for key, value in update_stats.items():
+                        if key.startswith("losses/"):
+                            losses[key].append(value)
+                        else:
+                            stats[key] = value
                     if args["per"]:
                         replay.update_priorities(critic_sample["indices"], errors, critic_sample["mask"])
-                stats.update({"replay/beta": beta, "replay/ready_fragments": replay.ready_count,
-                              "train/critic_target_utd": args["utd"],
-                              "train/actor_target_utd": args["utd"] / cfg.actor_period,
-                              "train/critic_sample_utd": learner.critic_samples / max(1, global_step),
-                              "train/actor_sample_utd": learner.actor_samples / max(1, global_step)})
+                stats.update({"data/per_beta": beta, "data/replay_ready_fragments": replay.ready_count,
+                              "data/critic_target_utd": args["utd"],
+                              "data/actor_target_utd": args["utd"] / cfg.actor_period,
+                              "data/critic_sample_utd": learner.critic_samples / max(1, global_step),
+                              "data/actor_sample_utd": learner.actor_samples / max(1, global_step)})
+            profile["train"] += time.monotonic() - train_start
             if window_steps >= window_size:
                 collector.begin_collection()
                 window_steps = 0
@@ -300,14 +316,28 @@ def main(argv=None):
                     except (TypeError, ValueError):
                         continue
             if time.monotonic() - last_log >= 1 or global_step >= total:
+                now = time.monotonic()
                 stats.update({"environment/" + key: float(np.mean(values))
                               for key, values in environment_stats.items() if values})
+                stats.update({key: float(np.mean(values)) for key, values in losses.items()})
+                # Match SPiCED's public metrics; epoch counts collection windows, not SAC updates.
+                stats.update({"SPS": (global_step - last_log_step) / max(1e-9, now - last_log),
+                              "uptime": now - start_time, "epoch": global_step // window_size,
+                              "learning_rate": learner.optimizers[1].param_groups[0]["lr"],
+                              "ent_coef": float(learner.temperature().detach().item()),
+                              "environment/perc_transitions_used": log_valid / max(1, log_slots)})
+                stats.update({"performance/" + key: elapsed for key, elapsed in profile.items()})
                 logger.log(stats, global_step)
                 stats = {}
+                losses.clear()
+                profile.clear()
                 environment_stats.clear()
-                last_log = time.monotonic()
+                log_slots = log_valid = 0
+                last_log, last_log_step = now, global_step
             if global_step >= next_eval:
+                eval_start = time.monotonic()
                 logger.log(evaluate(args, learner.actor, logger, global_step), global_step)
+                profile["benchmark"] += time.monotonic() - eval_start
                 last_eval_step = global_step
                 next_eval = (global_step // eval_period + 1) * eval_period
             if global_step >= next_checkpoint:
