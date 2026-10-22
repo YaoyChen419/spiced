@@ -7,13 +7,16 @@ auxiliary model losses, attention, burn-in or replayed hidden-state snapshots.
 ## Network and gradient ownership
 
 ```
-raw ego/partner/road objects -> shared Drive128/fusion512 -> shared LSTM256
+raw ego/partner/road objects -> shared Drive64/fusion256 -> shared LSTM256
   -> Actor: 256 -> 512 -> 256 -> 128 -> action3/tanh
   -> Q1: concat(memory256, action3) -> 1024 -> 512 -> 256 -> 101 logits
   -> Q2: concat(memory256, action3) -> 1024 -> 512 -> 256 -> 101 logits
 ```
 
-The original PPO also shares Drive/LSTM before its action and V heads. FastTD3
+The original PPO also shares Drive/LSTM before its action and V heads.
+The object64/fusion256/LSTM256 dimensions now match its released training
+configuration. The PPO policy/rnn configuration explicitly uses those widths;
+the FastTD3 critic-only backbone gradients and padding correction are retained. FastTD3
 retains two independent distributional Q heads and its full native hidden widths;
 only the observation/history backbone is shared. LSTM256 follows SPiCED, not a
 claim that 256 is a lossless history representation or an optimal FastTD3 width.
@@ -32,8 +35,8 @@ target policy head. This differs from the old Actor-only control, which used the
 online Actor history and feedforward target Qs. All target backbone/Q parameters
 follow the existing Polyak update, once per critic update.
 
-At the configured dimensions: Drive 251,904 parameters; LSTM 788,480;
-policy head 296,195; each Q head 948,325. Unique online total: 3,233,229,
+At the configured dimensions: Drive 64,512 parameters; LSTM 526,336;
+policy head 296,195; each Q head 948,325. Unique online total: 2,783,693,
 excluding target networks. Do not sum Actor and Critic totals without deduplicating
 the shared modules. Lower parameter count does not predict SPS or learning gains.
 
@@ -59,7 +62,7 @@ Uniform recurrent replay still uses segments with alpha=0.
 
 ## Configuration and loading
 
-- Default: shared_drive_memory=True, rnn_name=Recurrent, Drive128/fusion512.
+- Default: shared_drive_memory=True, rnn_name=Recurrent, Drive64/fusion256.
 - --train.shared-drive-memory False: retain the old Actor-only recurrent control.
 - --rnn-name None: retain independent feedforward Drive encoders; sharing is inactive.
 - Shared mode requires both encoders to be Drive and their widths to match.
