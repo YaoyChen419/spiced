@@ -101,10 +101,19 @@ class NativeReplay:
         return batch
 
     def uniform_actor_batch(self):
-        batch = {key: value.to(self.learner_device, non_blocking=True)
-                 for key, value in self._native.sample().items()}
-        batch['actor_observation'] = batch['observation']
-        batch['actor_next_observation'] = batch['next_observation']
+        # Actor loss consumes observations and (only for BC) replay actions.
+        # Draw the same uniform indices as native.sample(), without gathering
+        # unused reward/done fields or doing any reward normalization here.
+        native = self._native
+        slots = torch.randint(0, len(self), (native._sample_batch_size,), device=native._device)
+        batch = {
+            'observation': native._observations[slots].to(self.learner_device, non_blocking=True),
+            'next_observation': native._next_observations[slots].to(self.learner_device, non_blocking=True),
+        }
+        if self.actor_bc_alpha > 0:
+            batch['action'] = native._actions[slots].to(self.learner_device, non_blocking=True)
+        batch['actor_observation'] = batch['observation'][:, :self.actor_observation_dim]
+        batch['actor_next_observation'] = batch['next_observation'][:, :self.actor_observation_dim]
         return batch
 
     def bind_critic_sample(self):
@@ -141,6 +150,8 @@ class NativeFlashSACLearner(FlashSACAgent):
         super().__init__(env.single_observation_space, env.single_action_space, {}, cfg)
         self._replay_buffer = NativeReplay(self._replay_buffer, num_agents, cfg.n_step, cfg.gamma, per_config)
         self._replay_buffer.learner_device = self._device
+        self._replay_buffer.actor_observation_dim = self._actor_observation_dim
+        self._replay_buffer.actor_bc_alpha = cfg.actor_bc_alpha
         self._per_update = None
         if self._replay_buffer.priority is not None:
             from pufferlib.flashsac_per_learning import bind_per_update
@@ -151,8 +162,13 @@ class NativeFlashSACLearner(FlashSACAgent):
         actor_due = self._update_step % self._cfg.actor_update_period == 0
         info = self._per_update() if self._per_update is not None else super().update()
         if self._replay_buffer.priority is not None:
-            info.update({key: float(value) for key, value in
-                         self._replay_buffer.priority.last_metrics.items()})
+            metrics = self._replay_buffer.priority.last_metrics
+            keys = [key for key, value in metrics.items() if isinstance(value, torch.Tensor)]
+            # One device-to-host transfer for all PER diagnostics; preserve the
+            # existing per-update metric averaging performed by FlashSACMetrics.
+            values = torch.stack([metrics[key].double() for key in keys]).cpu().tolist()
+            info.update(zip(keys, values))
+            info['per/beta'] = metrics['per/beta']
         self.critic_samples += self._replay_buffer.last_sample_size
         self.actor_update_calls += int(actor_due)
         return info

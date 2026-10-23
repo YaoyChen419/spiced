@@ -66,6 +66,11 @@ class TransitionPriorityIndex:
         if (masses.shape != self.masses.shape or not torch.isfinite(masses).all()
                 or (masses[:count] <= 0).any() or (masses[count:] != 0).any()):
             raise ValueError('Saved PER priorities disagree with live replay slots')
+        max_error = state['max_error'].to(self.max_error)
+        beta = float(state['beta'])
+        if (max_error.shape != self.max_error.shape or not torch.isfinite(max_error)
+                or max_error < 0 or not self.beta0 <= beta <= 1):
+            raise ValueError('Saved PER maximum priority or beta is invalid')
         self.masses.copy_(masses)
-        self.max_error = state['max_error'].to(self.max_error)
-        self.beta = state['beta']
+        self.max_error = max_error
+        self.beta = beta

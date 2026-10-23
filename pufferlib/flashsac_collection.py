@@ -8,6 +8,25 @@ from pufferlib.drive_transition import DriveCollector
 from pufferlib.flashsac_models import _official_networks
 
 
+class _ReceiveActor:
+    """Evaluate native feed-forward policy rows needed by the current receive.
+
+    The official sampler still draws/refreshes full-size noise tables. Placeholder
+    outputs outside ids are discarded, so global RNG and repeat rules are kept.
+    This is valid only for deterministic get_mean_and_std with training=False.
+    """
+    def __init__(self, actor):
+        self.actor = actor
+        self.ids = None
+
+    def apply(self, method, *, observations, training):
+        if method != 'get_mean_and_std' or training or self.ids is None:
+            raise ValueError('Receive actor supports native inference only')
+        values = self.actor.apply(method, observations=observations[self.ids], training=False)
+        return tuple(value.new_zeros((len(observations), *value.shape[1:])).index_copy_(
+            0, self.ids, value) for value in values)
+
+
 class FlashSACCollection:
     def __init__(self, vecenv, models, native_config, replay):
         driver = getattr(vecenv, 'driver_env', vecenv)
@@ -22,6 +41,8 @@ class FlashSACCollection:
         self.recurrent = hasattr(self.actor, 'backbone')
         self._head_view = (models.sampling_actor if hasattr(models, 'sampling_actor') else
                            native.Network(network=self.actor.head if self.recurrent else self.actor))
+        if not self.recurrent:
+            self._head_view = _ReceiveActor(self._head_view)
         self.collector = DriveCollector(vecenv)
         self.replay = replay
         self.device = next(self.actor.parameters()).device
@@ -84,6 +105,8 @@ class FlashSACCollection:
             return np.asarray(self.collector.vecenv.action_space.sample(), dtype=np.float32)
         # Native repeat counters stay scalar. Full tables refresh all cached noise at one
         # shared boundary, including agents whose workers are not in this receive batch.
+        if not self.recurrent:
+            self._head_view.ids = ids
         self._noise, actions, self._repeat_count, self._repeat_n = self._sample_native(
             actor=self._head_view, noise=self._noise, observations=self._inputs, temperature=1.0,
             cur_count=self._repeat_count, cur_n=self._repeat_n, zeta_cdf=self._zeta_cdf)

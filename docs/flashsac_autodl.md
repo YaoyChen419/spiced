@@ -14,7 +14,7 @@
 
 优先级是两路 Critic 的 `KL(target || prediction)` 均值，`P(i) ∝ (KL_i+eps)^alpha`；Critic 的逐条交叉熵乘全池最大权重归一化后的 IS 权重，beta 随 agent steps 从 beta0 线性升至1。Actor/温度使用独立均匀 batch，原生目标、网络、更新顺序保持原样。PER 是显式算法扩展；IS 不会恢复原生 BatchNorm 的均匀批统计，因此不能声称与均匀回放完全等价。
 
-优先级/CDF在回放设备上计算，不复制整池到CPU；CDF每次采样扫描当前容量，新增开销需要实际训练衡量，不保证提速。重复采到同一槽位时取最大 KL；环形覆盖重置为历史最大优先级。`--save-replay` 同时保存优先级 sidecar，恢复时必须匹配 PER 配置。新实验使用新 W&B run，不恢复均匀回放旧 run。
+优先级/CDF在回放设备上计算，不复制整池到CPU；CDF每次采样扫描当前容量，新增开销需要实际训练衡量，不保证提速。重复采到同一槽位时取最大 KL；环形覆盖重置为历史最大优先级。`--save-replay` 同时保存优先级 sidecar，恢复时必须匹配 PER 配置和奖励预处理；原生均匀模式回放不会恢复为 PER。新实验使用新 W&B run，不恢复均匀回放旧 run。
 
 W&B 保留全部 `environment/*` 语义，额外记录 `flashsac/per_enabled`、`flashsac/per/beta`、`flashsac/per/kl_mean`、采样概率和 IS 权重范围。
 

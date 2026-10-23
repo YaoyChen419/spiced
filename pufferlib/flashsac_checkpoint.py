@@ -90,6 +90,8 @@ def load_training(trainer):
     if args['load_mode'] == 'policy':
         trainer.eval_actor.load_state_dict(saved['model_state_dict'], strict=True)
         return None
+    if args.get('reward_preprocessing') != saved['full_args'].get('reward_preprocessing'):
+        raise ValueError('Learning restore requires identical reward preprocessing')
     if asdict(trainer.learner._cfg) != saved['native_config']:
         raise ValueError('Learning restore requires identical native configuration, including schedule length')
     if args['env'] != saved['full_args']['env'] or args['vec'] != saved['full_args']['vec']:
