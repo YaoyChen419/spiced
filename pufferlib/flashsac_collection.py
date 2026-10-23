@@ -19,15 +19,18 @@ class FlashSACCollection:
         self._sample_native = native._sample_flashsac_actions
         self._return_stats_native = rewards._update_reward_stats
         self.actor = models.actor
-        # Sampling runs the untouched native head after the original platform LSTMCell.
-        self._head_view = native.Network(network=self.actor.head)
+        self.recurrent = hasattr(self.actor, 'backbone')
+        self._head_view = (models.sampling_actor if hasattr(models, 'sampling_actor') else
+                           native.Network(network=self.actor.head if self.recurrent else self.actor))
         self.collector = DriveCollector(vecenv)
         self.replay = replay
         self.device = next(self.actor.parameters()).device
         n = vecenv.num_agents
-        width = self.actor.backbone.hidden_size
-        self._h = torch.zeros((n, width), device=self.device)
-        self._c = torch.zeros_like(self._h)
+        width = (self.actor.backbone.hidden_size if self.recurrent else
+                 vecenv.single_observation_space.shape[-1])
+        self._inputs = torch.zeros((n, width), device=self.device)
+        self._h = self._inputs if self.recurrent else None
+        self._c = torch.zeros_like(self._h) if self.recurrent else None
         self._memory_starts = np.ones(n, dtype=bool)
         self.collection_id = -1
         self._zeta_cdf = native._build_truncated_zeta_cdf(
@@ -50,8 +53,9 @@ class FlashSACCollection:
     @torch.no_grad()
     def begin_collection(self):
         """Called at the original platform collection boundary, never on agent done."""
-        self._h.zero_()
-        self._c.zero_()
+        if self.recurrent:
+            self._h.zero_()
+            self._c.zero_()
         self._memory_starts.fill(True)
         self.collection_id += 1
 
@@ -68,17 +72,20 @@ class FlashSACCollection:
         ids = torch.as_tensor(self.collector.agent_ids, dtype=torch.long, device=self.device)
         observations = torch.as_tensor(
             self.collector.observations, dtype=torch.float32, device=self.device)
-        features, state = self.actor.backbone.step_features(
-            observations, {'lstm_h': self._h[ids], 'lstm_c': self._c[ids]})
-        self._h.index_copy_(0, ids, features)
-        self._c.index_copy_(0, ids, state['lstm_c'])
+        if self.recurrent:
+            features, state = self.actor.backbone.step_features(
+                observations, {'lstm_h': self._h[ids], 'lstm_c': self._c[ids]})
+            self._h.index_copy_(0, ids, features)
+            self._c.index_copy_(0, ids, state['lstm_c'])
+        else:
+            self._inputs.index_copy_(0, ids, observations)
         # Same readiness/previous-transition gate as official train.py. Memory still advances.
         if not replay_ready or not self._has_transition:
             return np.asarray(self.collector.vecenv.action_space.sample(), dtype=np.float32)
         # Native repeat counters stay scalar. Full tables refresh all cached noise at one
         # shared boundary, including agents whose workers are not in this receive batch.
         self._noise, actions, self._repeat_count, self._repeat_n = self._sample_native(
-            actor=self._head_view, noise=self._noise, observations=self._h, temperature=1.0,
+            actor=self._head_view, noise=self._noise, observations=self._inputs, temperature=1.0,
             cur_count=self._repeat_count, cur_n=self._repeat_n, zeta_cdf=self._zeta_cdf)
         return actions[ids].cpu().numpy()
 

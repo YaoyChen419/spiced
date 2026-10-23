@@ -214,7 +214,6 @@ def run_training(args):
         from pufferlib.flashsac_train import (
             load_native_recipe, create_models, create_replay, create_collection,
         )
-        from pufferlib.flashsac_learning import FlashSACLearner
         # Recompose official formulas with actual recv width and chosen update rate.
         # Native batch, warmup, n-step and LR stay unchanged; capacity is explicit.
         args['native_training'] = load_native_recipe(
@@ -223,10 +222,19 @@ def run_training(args):
             device=args['train']['device'],
             buffer_max_transitions=args['buffer_max_transitions'],
             compile_mode=args['compile_mode'])['resolved']
-        models = create_models(vecenv, args)
-        replay = create_replay(vecenv, args)
-        collection = create_collection(vecenv, models, args, replay)
-        learner = FlashSACLearner(models, replay, collection, args['native_training']['agent'])
+        if args['network'] == 'native':
+            from pufferlib.flashsac_native import NativeFlashSACLearner
+            driver = getattr(vecenv, 'driver_env', vecenv)
+            learner = NativeFlashSACLearner(driver, vecenv.num_agents, args['native_training']['agent'])
+            models, replay = learner.models(), learner._replay_buffer
+            collection = create_collection(vecenv, models, args, replay)
+            learner.reward_normalizer = collection.normalizer
+        else:
+            from pufferlib.flashsac_learning import FlashSACLearner
+            models = create_models(vecenv, args)
+            replay = create_replay(vecenv, args)
+            collection = create_collection(vecenv, models, args, replay)
+            learner = FlashSACLearner(models, replay, collection, args['native_training']['agent'])
         logger_type = NeptuneLogger if args['neptune'] else WandbLogger if args['wandb'] else NoLogger
         logger = logger_type(args)
         from pufferlib.flashsac_checkpoint import load_training

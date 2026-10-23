@@ -36,7 +36,8 @@ def evaluate_checkpoint(checkpoint, result_path, config_path=None):
     env = load_env('puffer_drive', args)
     try:
         actor = build_actor(env.driver_env, args['policy'], args['rnn'],
-                            args['native_training']['agent']).to(args['train']['device'])
+                            args['native_training']['agent'],
+                            network=saved['full_args'].get('network', 'drive-lstm')).to(args['train']['device'])
         actor.load_state_dict(saved['model_state_dict'], strict=True)
         policy = FlashSACEvalPolicy(actor, env.single_action_space.shape[-1])
         # The original class owns trajectory collection and all realism formulas.

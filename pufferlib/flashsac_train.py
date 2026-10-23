@@ -78,13 +78,15 @@ def load_args(argv=None):
                                      add_help=False)
     parser.add_argument('--recipe', default='isaaclab', choices=('base', 'mujoco', 'isaaclab'),
                         help='Official config source; user-selected default: isaaclab')
+    parser.add_argument('--network', choices=('native', 'drive-lstm'), default='native',
+                        help='Native FlashSAC baseline or explicit shared Drive/LSTM comparison')
     parser.add_argument('--compile-mode', default='default',
                         choices=('default', 'auto', 'reduce-overhead', 'max-autotune',
                                  'max-autotune-no-cudagraphs'),
                         help='Execution mode: default avoids CUDA Graph pools for variable PER/LSTM shapes')
     parser.add_argument('--buffer-max-transitions', type=int, default=262144,
                         help='Project replay capacity; native warmup and learning batch stay unchanged')
-    parser.add_argument('--per', type=_boolean, default=True)
+    parser.add_argument('--per', type=_boolean, default=None)
     parser.add_argument('--per-sequence-length', type=int, default=32)
     parser.add_argument('--per-alpha', type=float, default=0.4)
     parser.add_argument('--per-beta0', type=float, default=0.4)
@@ -113,8 +115,16 @@ def load_args(argv=None):
         raise ValueError('Replay and learning-load switches apply only to training')
     if args['restore_replay'] and not (args['load_model_path'] and args['load_mode'] == 'learning'):
         raise ValueError('--restore-replay requires --load-model-path and --load-mode learning')
-    if args['policy_name'] != 'Drive' or args['rnn_name'] != 'Recurrent':
-        raise ValueError('Keep the shared Drive policy and Recurrent LSTM components')
+    recurrent = args['network'] == 'drive-lstm'
+    if args['per'] is None:
+        args['per'] = recurrent
+    if not recurrent and args['per']:
+        raise ValueError('The native baseline requires --per False; PER is a separate extension')
+    if recurrent and (args['policy_name'] != 'Drive' or args['rnn_name'] != 'Recurrent'):
+        raise ValueError('The drive-lstm path requires Drive and Recurrent components')
+    if not recurrent:
+        args['rnn_name'] = None
+        args['train']['use_rnn'] = False
     if args['env']['action_type'] != 'continuous' or args['env']['dynamics_model'] != 'delta_local':
         raise ValueError('This integration uses the agreed continuous delta_local task')
     if args['env']['reg_mode'] not in (None, 'None'):
@@ -122,7 +132,7 @@ def load_args(argv=None):
     horizon = args['train']['rollout_horizon']
     if not isinstance(horizon, int) or horizon < 1:
         raise ValueError('An explicit positive platform rollout horizon is required')
-    if args['per_sequence_length'] != 32 or horizon != 32:
+    if recurrent and (args['per_sequence_length'] != 32 or horizon != 32):
         raise ValueError('This PER integration keeps the agreed 32-step platform memory fragments')
     if not math.isfinite(args['per_alpha']) or not 0 <= args['per_alpha'] <= 1:
         raise ValueError('per_alpha must be finite and in [0, 1]')
@@ -134,7 +144,7 @@ def load_args(argv=None):
                               alpha=args['per_alpha'], beta0=args['per_beta0'],
                               epsilon=args['per_eps'])
     args['env'].update(reg_mode='None', capture_final_observations=True,
-                       uses_memory=True, memory_size=horizon)
+                       uses_memory=recurrent, memory_size=horizon if recurrent else 0)
     args['algorithm'] = 'FlashSAC'
     args['native_reference'] = load_native_recipe(
         args['recipe'], args['train']['seed'], args['train']['total_timesteps'],
@@ -146,7 +156,8 @@ def load_args(argv=None):
     else:
         args['update_frequency_source'] = 'explicit CLI override'
     args['native_reference']['interaction_mapping'] = 'one vector recv per official interaction'
-    args['integration_stage'] = '32-step segment PER extension; source-only review; runtime verification pending'
+    args['integration_stage'] = ('shared Drive/LSTM with optional PER' if recurrent else
+                                 'native FlashSAC networks and uniform replay; async Drive transport adapter')
     args['dashboard'] = dict(implementation='pufferlib.training_runtime.TrainingDashboard',
                              iteration_label='Collect', learning_metrics='SPiCED environment metrics and separate FlashSAC learning metrics')
     return args

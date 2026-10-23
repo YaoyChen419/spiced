@@ -21,15 +21,19 @@ class FlashSACEvalPolicy:
         from flash_rl.agents.utils.network import Network
         self.actor = actor
         self.actor.eval().requires_grad_(False)
-        self.hidden_size = actor.backbone.hidden_size
+        self.recurrent = hasattr(actor, 'backbone')
+        self.hidden_size = actor.backbone.hidden_size if self.recurrent else 0
         self.action_dim = action_dim
         self._sample_native = _sample_flashsac_actions
-        self._head = Network(network=actor.head)
+        self._head = Network(network=actor.head if self.recurrent else actor)
 
     @torch.no_grad()
     def sample_eval_actions(self, observations, state):
-        features, updated = self.actor.backbone.step_features(observations, state)
-        state['lstm_h'], state['lstm_c'] = updated['lstm_h'], updated['lstm_c']
+        if self.recurrent:
+            features, updated = self.actor.backbone.step_features(observations, state)
+            state['lstm_h'], state['lstm_c'] = updated['lstm_h'], updated['lstm_c']
+        else:
+            features = observations
         zero = torch.zeros((), dtype=torch.int32, device=features.device)
         # The official temperature=0 branch returns tanh(mean) before any noise RNG.
         _, actions, _, _ = self._sample_native(
@@ -68,7 +72,8 @@ def _evaluation_worker(sender, args, weights, output_dir, project_dir):
                 if policy is None:
                     driver = getattr(env, 'driver_env', env)
                     actor = build_actor(driver, args['policy'], args['rnn'],
-                                        args['native_training']['agent']).to(args['train']['device'])
+                                        args['native_training']['agent'],
+                                        network=args.get('network', 'drive-lstm')).to(args['train']['device'])
                     actor.load_state_dict(weights, strict=True)
                     policy = FlashSACEvalPolicy(actor, env.single_action_space.shape[-1])
                 evaluator.rollout(policy, mode=mode)

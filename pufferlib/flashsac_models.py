@@ -128,9 +128,17 @@ def _official_networks():
     return native
 
 
-def build_actor(env, policy_config, rnn_config, native_config):
+def build_actor(env, policy_config, rnn_config, native_config, *, network='drive-lstm'):
     """Same actor construction for training and actor-only evaluation snapshots."""
     native = _official_networks()
+    if network == 'native':
+        return native.FlashSACActor(
+            num_blocks=native_config['actor_num_blocks'],
+            input_dim=env.single_observation_space.shape[-1],
+            hidden_dim=native_config['actor_hidden_dim'],
+            action_dim=env.single_action_space.shape[-1])
+    if network != 'drive-lstm':
+        raise ValueError(f'Unknown FlashSAC network: {network}')
     actor_memory = SharedDriveLSTM(env, policy_config, rnn_config)
     return RecurrentActor(actor_memory, native.FlashSACActor(
         num_blocks=native_config['actor_num_blocks'], input_dim=actor_memory.hidden_size,

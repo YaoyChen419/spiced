@@ -18,6 +18,8 @@ def read_checkpoint(path):
 
 
 def _compatible(args, saved):
+    if args.get('network', 'drive-lstm') != saved['full_args'].get('network', 'drive-lstm'):
+        raise ValueError('Checkpoint network differs; select its original --network architecture')
     for key in ('policy', 'rnn'):
         if args[key] != saved['full_args'][key]:
             raise ValueError(f'Checkpoint {key} component settings differ')
