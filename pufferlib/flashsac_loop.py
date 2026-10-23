@@ -240,11 +240,12 @@ def run_training(args):
               f"replay={config['buffer_max_length']} warmup={config['buffer_min_length']} "
               f"n_step={config['n_step']} compile={config['compile_mode']} "
               f"per={args['per']} per_length={args['per_sequence_length']}", flush=True)
-        if args['network'] == 'native':
+        if args['network'] in ('native', 'drive-encoder'):
             from pufferlib.flashsac_native import NativeFlashSACLearner
             driver = getattr(vecenv, 'driver_env', vecenv)
             learner = NativeFlashSACLearner(driver, vecenv.num_agents, args['native_training']['agent'],
-                                             per_config=args['per_config'])
+                                             per_config=args['per_config'],
+                                             policy_config=args['policy'] if args['network'] == 'drive-encoder' else None)
             models, replay = learner.models(), learner._replay_buffer
             collection = create_collection(vecenv, models, args, replay)
             learner.reward_normalizer = collection.normalizer
@@ -254,6 +255,17 @@ def run_training(args):
             replay = create_replay(vecenv, args)
             collection = create_collection(vecenv, models, args, replay)
             learner = FlashSACLearner(models, replay, collection, args['native_training']['agent'])
+        args['model_parameters'] = {
+            name: sum(parameter.numel() for parameter in model.parameters())
+            for name, model in vars(models).items() if name != 'sampling_actor'}
+        if args['network'] == 'drive-encoder':
+            args['model_parameters']['actor_encoder'] = sum(p.numel() for p in models.actor.features.parameters())
+            for index, encoder in enumerate(models.critic.features, start=1):
+                args['model_parameters'][f'q{index}_encoder'] = sum(p.numel() for p in encoder.parameters())
+            print(f"[FlashSAC] Drive encoders: object_width={args['policy']['input_size']} "
+                  f"feature_dim={args['policy']['hidden_size']} independent=True LSTM=False "
+                  f"actor_width={config['actor_hidden_dim']} critic_width={config['critic_hidden_dim']} "
+                  f"parameters={args['model_parameters']}", flush=True)
         args['reward_preprocessing'] = dict(clip_min=-1.0, clip_max=1.0,
                                             stage='single_step_before_n_step',
                                             native_normalization=config['normalize_reward'])

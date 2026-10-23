@@ -1,5 +1,7 @@
 # AutoDL：flashSAC-manual 拉取、依赖、编译和训练
 
+本文件保留原生对照分支说明。`flashsac-drive` 的独立Drive编码器方案、步骤和正式命令见 [flashsac_drive.md](flashsac_drive.md)。
+
 发布目标为 `YaoyChen419/spiced` 的 `flashSAC-manual`，保留旧flashSAC分支。
 使用现有能运行PPO的AutoDL环境和原仓库目录；不重新clone，不重新下载地图，不升级Torch/CUDA/Gymnasium。
 命令中的python应是你当前激活的训练虚拟环境。以下仅经过源码检查，未在AutoDL实际运行。

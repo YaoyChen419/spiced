@@ -65,6 +65,8 @@ class SharedDriveLSTM(nn.Module):
 
 
 class RecurrentActor(nn.Module):
+    is_recurrent = True
+
     def __init__(self, backbone, head):
         super().__init__()
         self.backbone = backbone
@@ -131,6 +133,13 @@ def _official_networks():
 def build_actor(env, policy_config, rnn_config, native_config, *, network='drive-lstm'):
     """Same actor construction for training and actor-only evaluation snapshots."""
     native = _official_networks()
+    if network == 'drive-encoder':
+        from pufferlib.flashsac_drive import DriveActor
+        return DriveActor(env, policy_config,
+            num_blocks=native_config['actor_num_blocks'],
+            input_dim=env.single_observation_space.shape[-1],
+            hidden_dim=native_config['actor_hidden_dim'],
+            action_dim=env.single_action_space.shape[-1])
     if network == 'native':
         return native.FlashSACActor(
             num_blocks=native_config['actor_num_blocks'],

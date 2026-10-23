@@ -83,8 +83,8 @@ def load_args(argv=None):
                                      add_help=False)
     parser.add_argument('--recipe', default='isaaclab', choices=('base', 'mujoco', 'isaaclab'),
                         help='Official config source; user-selected default: isaaclab')
-    parser.add_argument('--network', choices=('native', 'drive-lstm'), default='native',
-                        help='Native FlashSAC baseline or explicit shared Drive/LSTM comparison')
+    parser.add_argument('--network', choices=('native', 'drive-encoder', 'drive-lstm'), default='native',
+                        help='Native baseline, independent feed-forward Drive encoders, or Drive/LSTM comparison')
     parser.add_argument('--compile-mode', default='default',
                         choices=('default', 'auto', 'reduce-overhead', 'max-autotune',
                                  'max-autotune-no-cudagraphs'),
@@ -130,6 +130,8 @@ def load_args(argv=None):
         args['per_sequence_length'] = 32 if recurrent else 1
     if not recurrent and args['per'] and args['per_sequence_length'] != 1:
         raise ValueError('Native FlashSAC PER requires --per-sequence-length 1')
+    if args['network'] == 'drive-encoder' and args['policy_name'] != 'Drive':
+        raise ValueError('The drive-encoder path requires the project Drive policy')
     if recurrent and (args['policy_name'] != 'Drive' or args['rnn_name'] != 'Recurrent'):
         raise ValueError('The drive-lstm path requires Drive and Recurrent components')
     if not recurrent:
@@ -166,8 +168,21 @@ def load_args(argv=None):
     else:
         args['update_frequency_source'] = 'explicit CLI override'
     args['native_reference']['interaction_mapping'] = 'one vector recv per official interaction'
-    args['integration_stage'] = ('shared Drive/LSTM with optional PER' if recurrent else
-                                 'native FlashSAC networks with optional transition PER; async Drive transport adapter')
+    args['integration_stage'] = {
+        'native': 'native FlashSAC networks with optional transition PER; async Drive transport adapter',
+        'drive-encoder': 'independent project Drive encoders and native FlashSAC heads; no LSTM; optional transition PER',
+        'drive-lstm': 'shared Drive/LSTM components with optional segment PER',
+    }[args['network']]
+    if args['network'] == 'drive-encoder':
+        for key in ('input_size', 'hidden_size'):
+            if not isinstance(args['policy'][key], int) or args['policy'][key] < 1:
+                raise ValueError(f'Drive policy {key} must be a positive integer')
+        args['network_components'] = dict(
+            encoder='pufferlib.ocean.torch.Drive',
+            object_width=args['policy']['input_size'], feature_dim=args['policy']['hidden_size'],
+            independent_encoders=('actor', 'q1', 'q2', 'target_q1', 'target_q2'),
+            recurrent=False, raw_observation_bypass=False,
+            parameter_free_preprocessing='shared within each double-critic forward')
     args['dashboard'] = dict(implementation='pufferlib.training_runtime.TrainingDashboard',
                              iteration_label='Collect', learning_metrics='SPiCED environment metrics and separate FlashSAC learning metrics')
     return args

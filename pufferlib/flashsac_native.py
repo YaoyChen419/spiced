@@ -144,10 +144,14 @@ class NativeReplay:
 class NativeFlashSACLearner(FlashSACAgent):
     """Official networks/update with counters and an explicitly enabled PER reduction."""
 
-    def __init__(self, env, num_agents, native_config, per_config=None):
+    def __init__(self, env, num_agents, native_config, per_config=None, policy_config=None):
         cfg = FlashSACConfig(**{item.name: native_config[item.name]
                                for item in fields(FlashSACConfig)})
-        super().__init__(env.single_observation_space, env.single_action_space, {}, cfg)
+        if policy_config is None:
+            super().__init__(env.single_observation_space, env.single_action_space, {}, cfg)
+        else:
+            from pufferlib.flashsac_drive import initialize_drive_agent
+            initialize_drive_agent(self, env, cfg, policy_config)
         self._replay_buffer = NativeReplay(self._replay_buffer, num_agents, cfg.n_step, cfg.gamma, per_config)
         self._replay_buffer.learner_device = self._device
         self._replay_buffer.actor_observation_dim = self._actor_observation_dim

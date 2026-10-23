@@ -38,7 +38,7 @@ class FlashSACCollection:
         self._sample_native = native._sample_flashsac_actions
         self._return_stats_native = rewards._update_reward_stats
         self.actor = models.actor
-        self.recurrent = hasattr(self.actor, 'backbone')
+        self.recurrent = getattr(self.actor, 'is_recurrent', False)
         self._head_view = (models.sampling_actor if hasattr(models, 'sampling_actor') else
                            native.Network(network=self.actor.head if self.recurrent else self.actor))
         if not self.recurrent:

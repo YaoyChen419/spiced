@@ -49,7 +49,7 @@ class FlashSACEvalPolicy:
         from flash_rl.agents.utils.network import Network
         self.actor = actor
         self.actor.eval().requires_grad_(False)
-        self.recurrent = hasattr(actor, 'backbone')
+        self.recurrent = getattr(actor, 'is_recurrent', False)
         self.hidden_size = actor.backbone.hidden_size if self.recurrent else 0
         self.action_dim = action_dim
         self._sample_native = _sample_flashsac_actions
