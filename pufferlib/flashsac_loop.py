@@ -251,6 +251,9 @@ def run_training(args):
             replay = create_replay(vecenv, args)
             collection = create_collection(vecenv, models, args, replay)
             learner = FlashSACLearner(models, replay, collection, args['native_training']['agent'])
+        args['reward_preprocessing'] = dict(clip_min=-1.0, clip_max=1.0,
+                                            stage='single_step_before_n_step',
+                                            native_normalization=config['normalize_reward'])
         logger_type = NeptuneLogger if args['neptune'] else WandbLogger if args['wandb'] else NoLogger
         logger = logger_type(args)
         print(f'[FlashSAC] actor={type(models.actor).__module__}.{type(models.actor).__name__} '

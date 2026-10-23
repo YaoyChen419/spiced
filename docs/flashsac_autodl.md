@@ -4,6 +4,8 @@
 使用现有能运行PPO的AutoDL环境和原仓库目录；不重新clone，不重新下载地图，不升级Torch/CUDA/Gymnasium。
 命令中的python应是你当前激活的训练虚拟环境。以下仅经过源码检查，未在AutoDL实际运行。
 
+训练奖励采用 SPiCED 的逐步 `clip(r, -1, 1)`：先裁剪，再进行原生 n-step 聚合和奖励归一化。这是项目预处理，不是原生 FlashSAC 默认；聚合、归一化后的学习奖励不保证仍在 `[-1,1]`。`environment/episode_return`、score 等仍使用 C 环境原始指标；W&B config 的 `reward_preprocessing` 记录实际预处理。梯度范数裁剪保持未启用，学习 batch 保持 2048。修改后使用新 run，不恢复旧奖励口径的回放和归一化统计。
+
 ## 1. 拉取独立分支
 
 先停止旧训练进程，并确认 `git status --short` 中需要保留的改动已自行提交或备份。

@@ -138,6 +138,9 @@ class FlashSACCollection:
         self.collector.send(actions, memory_starts=starts, collection_id=self.collection_id)
         self._memory_starts[ids] = False
         transition = self.collector.recv()
+        # SPiCED learning reward: clip each step before n-step aggregation
+        # and native normalization; collector.infos retains raw C metrics.
+        transition['reward'] = np.clip(transition['reward'], -1.0, 1.0)
         self.received_slots += int(self.collector.received_mask.sum())
         if profile is not None:
             profile('eval_copy', epoch)
