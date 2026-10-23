@@ -8,8 +8,8 @@ CUDA/ABI/map compatibility, memory peaks, throughput, or W&B server delivery.
 
 The native entry constructs NativeFlashSACLearner, which delegates construction and
 update to the pinned FlashSACAgent. Actor and DoubleCritic are the native raw-input
-networks; Drive/LSTM and PER are absent. NativeReplay pairs rows by global agent ID,
-calls the unchanged native n-step aggregation, and uses the unchanged uniform sampler.
+networks; Drive/LSTM is absent. NativeReplay supports optional transition PER and pairs rows by global agent ID,
+calls the unchanged native n-step aggregation, and defaults to the unchanged uniform sampler. With --per True, Critic sampling uses proportional categorical-KL priorities and IS-weighted CE, while Actor/temperature use independent uniform samples. This explicit extension reuses the existing isolated PER update binding; no vendor source is modified.
 The one-step storage insertion setting prevents double n-step aggregation; the
 learner's configured n_step remains 3. Existing removed-agent masks and final-observation
 transport retain the actual action/reward/terminal/truncated/next-observation pairing.

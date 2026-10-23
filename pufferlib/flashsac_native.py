@@ -12,15 +12,15 @@ from flash_rl.agents.flashSAC.agent import FlashSACAgent, FlashSACConfig
 
 
 class NativeReplay:
-    """Keep native uniform storage and n-step math, paired by global agent ID.
+    """Keep native storage and n-step math, paired by global agent ID.
 
     A recv can contain different workers each time. Native n-step aggregation
     therefore needs an explicit per-agent temporal axis before uniform insertion.
-    No features, recurrent contexts or custom sampling weights are stored.
+    Optional PER metadata is separate from native transition storage.
     """
     priority = None
 
-    def __init__(self, buffer, num_agents, n_step, gamma):
+    def __init__(self, buffer, num_agents, n_step, gamma, per_config=None):
         self._native = buffer
         self.n_step, self.gamma = n_step, gamma
         self._aggregate = buffer._get_n_step_prev_transition.__func__
@@ -30,6 +30,13 @@ class NativeReplay:
         self._counts = torch.zeros(num_agents, dtype=torch.long, device=buffer._device)
         self._history = {}
         self.last_sample_size = 0
+        self.priority = None
+        if per_config and per_config['enabled']:
+            from pufferlib.flashsac_native_per import TransitionPriorityIndex
+            self.priority = TransitionPriorityIndex(
+                buffer._max_length, buffer._device, per_config['alpha'],
+                per_config['beta0'], per_config['epsilon'])
+        self.sample_slots = self.importance_weights = None
 
     def __len__(self):
         return len(self._native)
@@ -73,40 +80,79 @@ class NativeReplay:
         batch = self._aggregate(view)  # Untouched upstream reward/done/next-obs math.
         # A receive can be wider than a deliberately small test replay ring.
         for start in range(0, len(batch['reward']), self._native._max_length):
-            self._native.add({key: value[start:start + self._native._max_length]
-                              for key, value in batch.items()})
+            chunk = {key: value[start:start + self._native._max_length]
+                     for key, value in batch.items()}
+            first = self._native._current_idx
+            self._native.add(chunk)
+            if self.priority is not None:
+                slots = (torch.arange(len(chunk['reward']), device=self._native._device)
+                         + first) % self._native._max_length
+                self.priority.store(slots)
 
     def sample(self):
-        batch = self._native.sample()
+        if self.priority is None:
+            batch = self._native.sample()
+        else:
+            self.sample_slots, self.importance_weights = self.priority.sample(
+                self._native._sample_batch_size, len(self))
+            self.importance_weights = self.importance_weights.to(self.learner_device, non_blocking=True)
+            batch = self._native.sample(self.sample_slots)
         self.last_sample_size = len(batch['reward'])
         return batch
 
+    def uniform_actor_batch(self):
+        batch = {key: value.to(self.learner_device, non_blocking=True)
+                 for key, value in self._native.sample().items()}
+        batch['actor_observation'] = batch['observation']
+        batch['actor_next_observation'] = batch['next_observation']
+        return batch
+
+    def bind_critic_sample(self):
+        pass  # Native feed-forward networks have no bound recurrent context.
+
+    def update_priorities(self, errors):
+        self.priority.update(self.sample_slots, errors)
+
     def set_progress(self, progress):
-        pass  # Native uniform replay has no PER beta schedule.
+        if self.priority is not None:
+            self.priority.beta = self.priority.beta0 + (1 - self.priority.beta0) * min(max(progress, 0.0), 1.0)
 
     def save(self, path):
         self._native.save(path)
+        if self.priority is not None:
+            torch.save(self.priority.state_dict(), str(path) + '.per.pt')
 
     def load(self, path):
         self._native.load(path)
+        if self.priority is not None:
+            state = torch.load(str(path) + '.per.pt', map_location=self._native._device, weights_only=False)
+            self.priority.load_state_dict(state, len(self))
         # Like upstream, a restart begins new episodes and drops pending n-step rows.
         self._counts.zero_()
         self._history.clear()
 
 
 class NativeFlashSACLearner(FlashSACAgent):
-    """Use the official constructor and update; add platform counters only."""
+    """Official networks/update with counters and an explicitly enabled PER reduction."""
 
-    def __init__(self, env, num_agents, native_config):
+    def __init__(self, env, num_agents, native_config, per_config=None):
         cfg = FlashSACConfig(**{item.name: native_config[item.name]
                                for item in fields(FlashSACConfig)})
         super().__init__(env.single_observation_space, env.single_action_space, {}, cfg)
-        self._replay_buffer = NativeReplay(self._replay_buffer, num_agents, cfg.n_step, cfg.gamma)
+        self._replay_buffer = NativeReplay(self._replay_buffer, num_agents, cfg.n_step, cfg.gamma, per_config)
+        self._replay_buffer.learner_device = self._device
+        self._per_update = None
+        if self._replay_buffer.priority is not None:
+            from pufferlib.flashsac_per_learning import bind_per_update
+            self._per_update = bind_per_update(self)
         self.critic_samples = self.actor_update_calls = 0
 
     def update(self):
         actor_due = self._update_step % self._cfg.actor_update_period == 0
-        info = super().update()
+        info = self._per_update() if self._per_update is not None else super().update()
+        if self._replay_buffer.priority is not None:
+            info.update({key: float(value) for key, value in
+                         self._replay_buffer.priority.last_metrics.items()})
         self.critic_samples += self._replay_buffer.last_sample_size
         self.actor_update_calls += int(actor_due)
         return info

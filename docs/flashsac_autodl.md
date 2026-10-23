@@ -8,6 +8,16 @@
 
 本次吞吐对照使用 `--sample-batch-size 4096 --updates-per-receive 2`。每次接收 4096 条时，名义样本 UTD 为 2；其余配置不变。`--train.batch-size` 是平台采集窗口，不是学习 batch。实际学习 batch 会进入 W&B 的 `native_training.agent.sample_batch_size` 和 `flashsac/sample_batch_size`。
 
+## 原生网络的可选 PER
+
+在原生网络命令中用 `--per True --per-sequence-length 1 --per-alpha 0.4 --per-beta0 0.4 --per-eps 1e-6` 开启逐 transition 的比例 PER；省略 `--per` 仍保持均匀回放。保留 batch=4096、updates-per-receive=2、容量131072和原生3-step；一条采样记录是已经聚合的 n-step transition，不是 LSTM 片段。
+
+优先级是两路 Critic 的 `KL(target || prediction)` 均值，`P(i) ∝ (KL_i+eps)^alpha`；Critic 的逐条交叉熵乘全池最大权重归一化后的 IS 权重，beta 随 agent steps 从 beta0 线性升至1。Actor/温度使用独立均匀 batch，原生目标、网络、更新顺序保持原样。PER 是显式算法扩展；IS 不会恢复原生 BatchNorm 的均匀批统计，因此不能声称与均匀回放完全等价。
+
+优先级/CDF在回放设备上计算，不复制整池到CPU；CDF每次采样扫描当前容量，新增开销需要实际训练衡量，不保证提速。重复采到同一槽位时取最大 KL；环形覆盖重置为历史最大优先级。`--save-replay` 同时保存优先级 sidecar，恢复时必须匹配 PER 配置。新实验使用新 W&B run，不恢复均匀回放旧 run。
+
+W&B 保留全部 `environment/*` 语义，额外记录 `flashsac/per_enabled`、`flashsac/per/beta`、`flashsac/per/kl_mean`、采样概率和 IS 权重范围。
+
 ## 1. 拉取独立分支
 
 先停止旧训练进程，并确认 `git status --short` 中需要保留的改动已自行提交或备份。
@@ -91,8 +101,13 @@ python -m pufferlib.flashsac_train train puffer_drive \
   --recipe isaaclab \
   --compile-mode default \
   --buffer-max-transitions 131072 \
-  --per False \
-  --updates-per-receive 4 \
+  --per True \
+  --per-sequence-length 1 \
+  --per-alpha 0.4 \
+  --per-beta0 0.4 \
+  --per-eps 1e-6 \
+  --sample-batch-size 4096 \
+  --updates-per-receive 2 \
   --vec.num-envs 8 \
   --vec.num-workers 8 \
   --vec.batch-size 4 \
@@ -100,36 +115,35 @@ python -m pufferlib.flashsac_train train puffer_drive \
   --train.seed 42 \
   --vec.seed 42 \
   --train.total-timesteps 20000000000 \
-  --train.checkpoint-interval 20 \
-  --eval.eval-interval 20 \
+  --train.checkpoint-interval 1000 \
+  --eval.eval-interval 0 \
   --env.render-mode 1 \
-  --eval.self-play-eval True \
-  --eval.human-replay-eval True \
+  --eval.self-play-eval False \
+  --eval.human-replay-eval False \
   --eval.render-self-play-eval False \
   --eval.render-human-replay-eval False \
   --wandb \
   --wandb-project spiced_self_play \
   --wandb-group flashSAC-native \
-  --tag native_uniform_UTD2_buffer131072_seed42
+  --tag native_PER_b4096_u2_rewardclip_seed42
 ```
 
-保留原算法学习批量 2048、预热 100000、n_step=3、gamma=0.99 和学习率配方。
+显式设置学习批量4096，保留原生预热100000、n_step=3、gamma=0.99和学习率配方。
 131072 是成熟 transition 的容量，不是每个并发 agent 各自的容量；它大于原配方预热下限。
-这满足启动/继续均匀采样的条件，但不代表经验池大小经过学习效果调优。
+容量满足预热条件，但不代表经验池大小经过学习效果调优。
 
-此配置共有 8192 个 agent 槽位，每 recv 4096 行；名义 Critic UTD = 4×2048/4096 = 2，
-Actor 每两次 Critic 更新一次，名义 Actor 样本 UTD=1。若要 Critic UTD=4，
-只把 `--updates-per-receive 4` 改为 `8`，并修改 tag。有效行剔除后的真实累计比例见
+此配置共有8192个agent槽位，每recv 4096行；名义Critic样本UTD = 2×4096/4096 = 2。
+Actor每两次Critic更新一次，使用独立均匀batch，名义Actor样本UTD=1。有效行剔除后的真实累计比例见
 `flashsac/samples_per_valid_transition`；预热期间和活跃行比例变化时不会等于名义 UTD。
 
-保存/评估的单位仍是平台采集窗口：20 个窗口约 10485760 个接收位置，而不是 20 步。
+保存单位仍是平台采集窗口：1000个窗口约524288000个接收位置。评估已关闭；正常训练结束仍会保存最终模型。
 训练总预算仍显式沿用 200 亿 agent steps；remaining 按最近 SPS 外推，不能据此判断卡死。
 本次仅做源码语义、接口和补丁检查，不执行训练或测试，也不承诺吞吐或 AutoDL 网络连通性。
 
 ## 5. 启动和 W&B 核对口径
 
-启动行应显示 `network=native agents=8192 recv=4096 batch=2048 updates/recv=4 critic_UTD=2`
-及 `replay=131072 warmup=100000 n_step=3`，随后打印官方 FlashSACActor/FlashSACDoubleCritic 类名。
+启动行应显示 `network=native agents=8192 recv=4096 batch=4096 updates/recv=2 critic_UTD=2`
+及 `replay=131072 warmup=100000 n_step=3`、`per=True per_length=1`，随后打印官方 FlashSACActor/FlashSACDoubleCritic 类名。
 W&B 记录解析后的真实 native_training 配置；终端先打印配置，再构造/编译模型。
 
 - `environment/score`：未在到达目标前碰撞/越界的成功 agent-episode 比例。

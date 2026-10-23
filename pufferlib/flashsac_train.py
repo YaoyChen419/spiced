@@ -94,7 +94,8 @@ def load_args(argv=None):
     parser.add_argument('--sample-batch-size', type=int, default=None,
                         help='Learning replay batch; omit to retain the official recipe default')
     parser.add_argument('--per', type=_boolean, default=None)
-    parser.add_argument('--per-sequence-length', type=int, default=32)
+    parser.add_argument('--per-sequence-length', type=int, default=None,
+                        help='Native PER uses 1; Drive/LSTM segment PER uses 32')
     parser.add_argument('--per-alpha', type=float, default=0.4)
     parser.add_argument('--per-beta0', type=float, default=0.4)
     parser.add_argument('--per-eps', type=float, default=1e-6)
@@ -125,8 +126,10 @@ def load_args(argv=None):
     recurrent = args['network'] == 'drive-lstm'
     if args['per'] is None:
         args['per'] = recurrent
-    if not recurrent and args['per']:
-        raise ValueError('The native baseline requires --per False; PER is a separate extension')
+    if args['per_sequence_length'] is None:
+        args['per_sequence_length'] = 32 if recurrent else 1
+    if not recurrent and args['per'] and args['per_sequence_length'] != 1:
+        raise ValueError('Native FlashSAC PER requires --per-sequence-length 1')
     if recurrent and (args['policy_name'] != 'Drive' or args['rnn_name'] != 'Recurrent'):
         raise ValueError('The drive-lstm path requires Drive and Recurrent components')
     if not recurrent:
@@ -164,7 +167,7 @@ def load_args(argv=None):
         args['update_frequency_source'] = 'explicit CLI override'
     args['native_reference']['interaction_mapping'] = 'one vector recv per official interaction'
     args['integration_stage'] = ('shared Drive/LSTM with optional PER' if recurrent else
-                                 'native FlashSAC networks and uniform replay; async Drive transport adapter')
+                                 'native FlashSAC networks with optional transition PER; async Drive transport adapter')
     args['dashboard'] = dict(implementation='pufferlib.training_runtime.TrainingDashboard',
                              iteration_label='Collect', learning_metrics='SPiCED environment metrics and separate FlashSAC learning metrics')
     return args

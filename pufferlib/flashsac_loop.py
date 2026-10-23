@@ -238,11 +238,13 @@ def run_training(args):
               f"updates/recv={updates:g} critic_UTD="
               f"{updates * config['sample_batch_size'] / vecenv.agents_per_batch:g} "
               f"replay={config['buffer_max_length']} warmup={config['buffer_min_length']} "
-              f"n_step={config['n_step']} compile={config['compile_mode']}", flush=True)
+              f"n_step={config['n_step']} compile={config['compile_mode']} "
+              f"per={args['per']} per_length={args['per_sequence_length']}", flush=True)
         if args['network'] == 'native':
             from pufferlib.flashsac_native import NativeFlashSACLearner
             driver = getattr(vecenv, 'driver_env', vecenv)
-            learner = NativeFlashSACLearner(driver, vecenv.num_agents, args['native_training']['agent'])
+            learner = NativeFlashSACLearner(driver, vecenv.num_agents, args['native_training']['agent'],
+                                             per_config=args['per_config'])
             models, replay = learner.models(), learner._replay_buffer
             collection = create_collection(vecenv, models, args, replay)
             learner.reward_normalizer = collection.normalizer
