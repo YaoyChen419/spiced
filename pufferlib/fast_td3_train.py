@@ -30,6 +30,7 @@ except ImportError:
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.utils.rnn import PackedSequence
 import torch.optim as optim
 from torch.amp import autocast, GradScaler
 
@@ -86,10 +87,11 @@ def _mean_environment_stats(stats):
 class PufferDriveEnv:
     """Expose SPiCED's PufferLib vector API through FastTD3's env contract."""
 
-    def __init__(self, vecenv, device, seed):
+    def __init__(self, vecenv, device, seed, capture_final_observations=True):
         self.vecenv = vecenv
         self.device = device
         self.seed = seed
+        self.capture_final_observations = capture_final_observations
         self.num_envs = vecenv.observation_space.shape[0]
         self.num_obs = vecenv.single_observation_space.shape[0]
         if vecenv.single_action_space.dtype != np.float32:
@@ -165,15 +167,16 @@ class PufferDriveEnv:
             end = start + transition["count"]
             if "terminals" in transition:
                 transition_terminals[start:end] = transition["terminals"]
-            indices = start + transition["indices"]
-            if indices.size:
-                final_rows.append(indices)
-                final_observations.append(transition["observations"])
-            covered[start:end] = True
+            if self.capture_final_observations and "indices" in transition:
+                indices = start + transition["indices"]
+                if indices.size:
+                    final_rows.append(indices)
+                    final_observations.append(transition["observations"])
+            covered[start:end] = not self.capture_final_observations or "observations" in transition
 
         if np.any(truncations & transition_ready & ~covered):
             raise RuntimeError(
-                "Drive truncated without providing FastTD3 final observations"
+                "Drive truncated without providing required FastTD3 transition metadata"
             )
         self.has_dones = bool(transition_terminals.any() or truncations.any())
         sequence_ends_cpu = transition_terminals | truncations
@@ -227,10 +230,10 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     )
 
     full_args = args or load_config(env_name)
-    full_args["env"]["capture_final_observations"] = True
-
     train_config = full_args["train"]
     use_rnn = train_config.get("use_rnn", False)
+    full_args["env"]["capture_final_observations"] = not use_rnn
+    full_args["env"]["capture_transition_terminals"] = True
     use_per = train_config.get("prioritized_replay", False)
     use_segments = use_per or use_rnn
     memory_window = (CollectionMemoryWindow(train_config.get("rnn_memory_window_agent_steps", 524288))
@@ -318,7 +321,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     print(f"Using device: {device}")
 
     env_type = "puffer_drive"
-    envs = PufferDriveEnv(vecenv, device, args.seed)
+    envs = PufferDriveEnv(vecenv, device, args.seed, capture_final_observations=not use_rnn)
 
     n_act = envs.num_actions
     n_obs = envs.num_obs if type(envs.num_obs) == int else envs.num_obs[0]
@@ -1059,8 +1062,9 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     data = data[sample_indices.to(device, non_blocking=True)]
                 if data.numel() == 0:
                     continue
-                raw_successors = (replay_successor_history(per, replay_indices, with_memory_resets=True)
-                                  if use_rnn else None)
+                raw_successors, successor_indices = (
+                    replay_successor_history(per, replay_indices, data) if use_rnn else (None, None)
+                )
                 if use_segments and args.obs_normalization:
                     for key in ("observations", ("next", "observations")):
                         raw = data[key]
@@ -1068,7 +1072,13 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                             raw.reshape(-1, args.per_sequence_length, n_obs),
                             data["mask"].reshape(-1, args.per_sequence_length),
                         )
-                        data[key] = normalize_obs(raw, update=False)
+                        if not use_rnn:
+                            data[key] = normalize_obs(raw, update=False)
+                    if use_rnn:
+                        # Retain both moment updates, but use one final snapshot
+                        # for current and target histories. The old next tensor
+                        # is not a recurrent-network input and need not be normalized.
+                        data['observations'] = normalize_obs(data['observations'], update=False)
                 else:
                     data["observations"] = normalize_obs(data["observations"])
                     data["next"]["observations"] = normalize_obs(data["next"]["observations"])
@@ -1097,31 +1107,17 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     data = data.to_dict()
                 if use_rnn:
                     data["_sequence_length"] = args.per_sequence_length
-                    current = data["observations"].reshape(-1, args.per_sequence_length, n_obs)
-                    successor_obs, successor_resets, final_obs, branches = raw_successors
-                    successors = normalize_obs(
-                        successor_obs.flatten(0, 1), update=False,
-                    ).reshape_as(successor_obs) if args.obs_normalization else successor_obs
-                    final_obs = normalize_obs(
-                        final_obs.flatten(0, 1), update=False,
-                    ).reshape_as(final_obs) if args.obs_normalization else final_obs
-                    data["_successor_indices"] = (
-                        torch.arange(args.per_sequence_length, device=device)[None, :]
-                        + data["next"]["effective_n_steps"].reshape(current.shape[:2])
-                    )
-                    data["_successor_final_states"] = torch.cat((current[:, :1], final_obs), dim=1)
-                    data["_successor_branches"] = torch.cat((
-                        torch.zeros_like(branches[:, :1]), branches,
-                    ), dim=1)
-                    data["_successor_states"] = torch.cat((current[:, :1], successors), dim=1)
-                    data["_successor_memory_resets"] = torch.cat((
-                        torch.zeros_like(successor_resets[:, :1]), successor_resets,
-                    ), dim=1)
-                    # Prepare sparse split points for the recurrent target-action path.
-                    data["_successor_reset_steps"] = (
-                        (data["_successor_memory_resets"] | data["_successor_branches"])
-                        .any(dim=0).nonzero().flatten().cpu()
-                    )
+                    if args.obs_normalization:
+                        if isinstance(raw_successors, PackedSequence):
+                            raw_successors = raw_successors._replace(
+                                data=normalize_obs(raw_successors.data, update=False),
+                            )
+                        else:
+                            raw_successors = normalize_obs(
+                                raw_successors.flatten(0, 1), update=False,
+                            ).reshape_as(raw_successors)
+                    data["_successor_states"] = raw_successors
+                    data["_successor_indices"] = successor_indices
 
                 # LeanRL-style updates return detached metrics instead of mutating a log input.
                 metrics = (graph_update_main if graph_update else update_main)(data)

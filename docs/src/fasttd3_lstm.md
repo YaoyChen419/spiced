@@ -1,12 +1,15 @@
-# Recurrent FastTD3: memory alignment on ea432f68
+# Recurrent FastTD3: PPO-style single-call sequence memory
 
 ## Scope and retained baseline
 
 This change aligns recurrent memory lifecycle with the repository PPO collector.
 Actor and twin Q networks keep independent LSTMs and their ea432f68 widths
 (Actor 256, each Q 512). Encoders, optimizer settings, normalization order,
-distributional TD loss, policy loss, PER settings, n-step defaults, target smoothing,
-and target-Q soft updates remain unchanged.
+distributional TD loss, policy loss, PER settings, n-step reward accumulation,
+target smoothing and target-Q soft updates remain unchanged. Timeout bootstrap
+now deliberately approximates final-state features with the last action-state
+features, following the repository PPO collector's previous-state proxy idea.
+This approximation is not an exact final-observation TD target.
 
 Default training still performs two Q updates per 65536 received agent slots,
 with batch size 32768 and one Actor update per two Q updates (nominal UTD=1).
@@ -38,19 +41,75 @@ any valid learning transition are not sampled.
 
 Memory-window boundaries reset recurrent context without terminating TD returns.
 Actual done/truncation/invalid transitions still stop n-step reward accumulation.
-At an episode boundary, evaluate the saved final observation on a separate branch
-of the old recurrent history for the TD target. Continue the main history only
-with the actual post-reset observation. Apply this rule to target actions and
-both recurrent target Q networks.
+For a transition at offset t with k effective reward steps, let e = t + k - 1:
+
+- Ordinary bootstrap uses the recurrent features at observation e + 1.
+- A time-limit truncation uses the already-computed features at observation e,
+  before that transition's action, as a proxy for the unavailable final features.
+- A true terminal has zero bootstrap. Its chosen feature index is immaterial.
+- disable_bootstrap still suppresses timeout bootstrap as before.
+
+Apply the same target index to the Actor and each independent target Q history.
+The Actor produces its own target action with the retained smoothing noise; target
+Q networks produce their own distributions. Keep accumulated rewards and gamma**k
+unchanged. Do not copy PPO scalar values into Q targets or add bootstrap to replay
+rewards. This proxy is analogous to SPiCED's PPO heuristic, not mathematically
+identical to PPO's value target and not an unbiased final-state estimate.
+
+## One LSTM call per network sequence pass
+
+ObservationMemory follows LSTMWrapper's batched encoder -> nn.LSTM -> features
+path. Collection uses the shared-weight LSTMCell. There are no per-position final
+branches, state-mask loops, repeated prefixes or custom handwritten LSTM cells.
+
+Prepare the target history and index mapping once per sampled replay batch, then
+reuse them for the Actor and both target Qs. Use actual successive observations
+through auto-resets; use the stored next observation only at the written replay
+frontier. Retain dead/masked observations when they precede a required feature.
+Trim unused trailing history. For equal-length histories without memory resets,
+use an ordinary dense batch. Otherwise split at real memory boundaries and pack
+the independent fragments together, all starting at zero state. A single nn.LSTM
+call processes the complete packed batch. Gather target features directly from
+packed output; do not unpack or pad recurrent features.
+
+Packing does not terminate or shorten n-step returns. It prevents target history
+from carrying h/c across a real collector reset, even when an n-step tail crosses
+the sampled segment boundary. Epoch-tagged delayed boundaries remain necessary.
+The small CPU topology transfer/packing is performed once per sampled batch, not
+per network or branch position. PackedSequence.batch_sizes remains on CPU.
+
+Each distinct Actor/Q forward still has its own LSTM call. Online Q passes after
+an optimizer update cannot reuse stale features from before that update. No claim
+is made that a whole TD3 update has a single recurrent call or that call reduction
+alone proves a particular SPS improvement.
+
+Normalization retains the current-then-next masked moment update order. Recurrent
+current/target observations then use the same final statistics snapshot. Skip the
+unused next-tensor normalization and the removed final-branch normalization;
+packed targets normalize and encode only retained observations.
 
 Standard evaluation initializes memory once per rollout and then carries it
 through episode boundaries, matching the repository PPO evaluation path.
 
 ## Drive side channel and deployment
 
-Final observations and immediate removal flags use separate buffers. Capturing
-final observations uses a separate RNG and does not overwrite normal observations
-or platform terminal flags. Vehicle dynamics and reward formulas are unchanged.
+Final observations and immediate removal flags are independently optional buffers.
+capture_transition_terminals enables replay-only immediate removal flags without
+requiring final observations. capture_final_observations retains the complete
+final-observation path and implicitly enables those flags for existing callers.
+
+Recurrent FastTD3 enables only transition terminals: do not allocate or compute
+final observations, send observation payloads, or replace observations on the GPU.
+Non-recurrent FastTD3 retains final-observation capture and timeout bootstrap.
+Both the initial and map-resample C environments receive the independent flag
+buffer. Preserve pre-resample transition terminals before scene replacement;
+resample still emits its existing truncation flags. A caller-supplied vecenv must
+be constructed with the corresponding capture options before training starts.
+
+The retained final-observation path uses a separate RNG and does not overwrite
+normal observations or platform terminal flags. Vehicle dynamics, reward formulas,
+seed schedules and platform done/truncation behavior are unchanged. The C binding
+must be rebuilt for the independent terminal-buffer interface before running.
 
 Rebuild the C binding after pulling this change:
 
@@ -63,10 +122,20 @@ The command uses repository defaults; preserve any previous explicit PER/n-step
 and other experiment overrides separately. Start a fresh run to compare changed
 memory semantics. No long-run learning conclusion follows from source review.
 
-## Review
+## Source basis and review limits
 
-Final static review checks Python syntax, the asynchronous epoch/sequence/TD
-paths, and exact preservation of the baseline loss functions, network classes,
-optimizers, normalization and existing configuration values. Earlier local checks
-were run before the user requested stopping tests; no further dynamic checks are
-part of the final review.
+- Repository main: models.LSTMWrapper and pufferl.PuffeRL.evaluate's explicit
+  "Truncation bootstrap hack" using the preceding value.
+- [Time Limits in Reinforcement Learning](https://proceedings.mlr.press/v80/pardo18a/pardo18a.pdf)
+  motivates bootstrap at external truncation, but does not establish the proxy
+  above as unbiased.
+- [TD3 reference implementation](https://github.com/sfujim/TD3/blob/master/TD3.py)
+  supplies the target-action smoothing/delayed-update reference; retain this
+  project's existing distributional and recurrent adaptations.
+- [PyTorch LSTM](https://docs.pytorch.org/docs/stable/generated/torch.nn.LSTM.html)
+  supports dense and packed sequences in one forward call.
+
+This revision receives source/diff and syntax review only, at the user's request.
+No unit tests, simulator runs, training, GPU benchmark or learning-equivalence
+claim accompanies it. Parameter names and tensor shapes remain compatible with
+existing weights, but the timeout target and normalization snapshot have changed.

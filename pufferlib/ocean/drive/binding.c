@@ -299,12 +299,12 @@ static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
     }
     PyObject *final_terminals = PyDict_GetItemString(kwargs, "final_terminals");
     if (final_terminals && final_terminals != Py_None) {
-        if (!env->final_observations || !PyArray_Check(final_terminals) ||
+        if (!PyArray_Check(final_terminals) ||
             PyArray_TYPE((PyArrayObject *)final_terminals) != NPY_UINT8 ||
             !PyArray_ISCARRAY((PyArrayObject *)final_terminals) ||
             PyArray_NDIM((PyArrayObject *)final_terminals) != 1 ||
             PyArray_DIM((PyArrayObject *)final_terminals, 0) != max_agents) {
-            PyErr_SetString(PyExc_ValueError, "final_terminals requires final_observations and a writable contiguous uint8 [agents] array");
+            PyErr_SetString(PyExc_ValueError, "final_terminals must be a writable contiguous uint8 [agents] array");
             return -1;
         }
         env->final_terminals = PyArray_DATA((PyArrayObject *)final_terminals);

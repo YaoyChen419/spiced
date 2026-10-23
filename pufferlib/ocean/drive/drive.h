@@ -2789,13 +2789,14 @@ void c_step(Drive *env) {
         }
     }
 
-    // Capture goals without changing the platform removal signals or observations.
-    if (env->final_observations) {
+    // Keep immediate removal flags independent of optional final observations.
+    if (env->final_observations || env->final_terminals) {
         for (int i = 0; i < env->active_agent_count; i++) {
             Entity *agent = &env->entities[env->active_agent_indices[i]];
             if (env->final_terminals)
                 env->final_terminals[i] = agent->removed;
-            if (!agent->removed && env->goal_behavior == GOAL_REMOVE && agent->current_goal_reached)
+            if (env->final_observations && !agent->removed &&
+                env->goal_behavior == GOAL_REMOVE && agent->current_goal_reached)
                 capture_final_observation(env, i);
         }
     }

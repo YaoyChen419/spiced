@@ -6,6 +6,7 @@ prefix observations or hidden-state warm-up are introduced.
 """
 import torch
 from torch import nn
+from torch.nn.utils.rnn import PackedSequence, pack_padded_sequence
 
 from pufferlib.fast_td3 import Actor, Critic
 
@@ -43,98 +44,97 @@ class ObservationMemory(nn.Module):
     def step(self, observations, state=None):
         return self.cell(self.encoder(observations), state)
 
-    def sequence(self, observations, resets=None, reset_steps=None,
-                 final_observations=None, branches=None):
+    def sequence(self, observations):
+        if isinstance(observations, PackedSequence):
+            return self.unroll(self.encoder(observations.data), observations).float()
         batch, length = observations.shape[:2]
         embedded = self.encoder(observations.flatten(0, 1)).reshape(batch, length, -1)
-        finals = (self.encoder(final_observations.flatten(0, 1)).reshape(batch, length, -1)
-                  if final_observations is not None else None)
-        return self.unroll(embedded, resets, reset_steps, finals, branches)
+        return self.unroll(embedded).float()
 
     @torch.compiler.disable
-    def unroll(self, embedded, resets=None, reset_steps=None, finals=None, branches=None):
-        # Read positions outside Dynamo so varying reset locations do not specialize graphs.
-        reset_steps = [] if reset_steps is None else reset_steps.tolist()
-        if not reset_steps:
-            output, _ = self.lstm(embedded)
-            return output.float()
-        # Keep fused LSTM runs between actual memory resets, rather than stepping every time.
-        outputs, state, start = [], None, 0
-        for step in reset_steps:
-            if step > start:
-                output, state = self.lstm(embedded[:, start:step], state)
-                outputs.append(output)
-            # A timeout's final observation belongs to the old episode. Evaluate it
-            # on a branch; carry only the real post-reset observation to later steps.
-            if finals is not None:
-                branch_state = None if state is None else tuple(value.squeeze(0) for value in state)
-                branch_h, _ = self.cell(finals[:, step], branch_state)
-            if state is not None:
-                keep = (~resets[:, step]).reshape(1, embedded.shape[0], 1)
-                state = tuple(value * keep for value in state)
-            if finals is not None:
-                output, state = self.lstm(embedded[:, step:step+1], state)
-                output = torch.where(branches[:, step, None, None], branch_h[:, None], output)
-                outputs.append(output)
-                start = step + 1
-            else:
-                start = step
-        if start < embedded.shape[1]:
-            output, _ = self.lstm(embedded[:, start:], state)
-            outputs.append(output)
-        return torch.cat(outputs, dim=1).float()
+    def unroll(self, embedded, packed=None):
+        # Like SPiCED LSTMWrapper: one fused sequence call, from zero h/c.
+        # Packing/reset topology is prepared once per sampled batch, outside Dynamo.
+        inputs = embedded if packed is None else packed._replace(data=embedded)
+        output, _ = self.lstm(inputs)
+        return output if packed is None else output.data
 
 
 def sequence_features(memory, data, successor=False):
     length = data['_sequence_length']
     states = (data['_successor_states'] if successor else
               data['observations'].reshape(-1, length, data['observations'].shape[-1]))
-    output = memory.sequence(
-        states, data.get('_successor_memory_resets') if successor else None,
-        data.get('_successor_reset_steps') if successor else None,
-        data.get('_successor_final_states') if successor else None,
-        data.get('_successor_branches') if successor else None,
-    )
-    if successor and '_successor_indices' in data:
+    output = memory.sequence(states)
+    if successor:
+        if isinstance(states, PackedSequence):
+            return output[data['_successor_indices']]
         indices = data['_successor_indices'].unsqueeze(-1).expand(-1, -1, output.shape[-1])
         return output.gather(1, indices)
-    return output[:, 1:] if successor else output
+    return output
 
 
 @torch.no_grad()
-def replay_successor_history(replay, anchors, with_memory_resets=False):
-    """Replay the forward observations needed for n-step targets, from the segment origin."""
+def replay_successor_history(replay, anchors, data):
+    """Prepare one continuous/packed target history, shared by Actor and target Qs.
+
+    A timeout bootstraps from its last action-state features, a deliberate
+    previous-state approximation analogous to the repository PPO collector.
+    True terminals need no successor. Neither creates a final-observation branch.
+    Real memory resets split independent batch rows, never the LSTM call itself.
+    """
+    length = replay.length
+    steps = data['next']['effective_n_steps'].reshape(-1, length)
+    ends = (data['next']['dones'] | data['next']['truncations']).reshape_as(steps).bool()
+    indices = (torch.arange(length, device=anchors.device) + steps - ends.long()).clamp_min(0)
+    # Padding has no target; keep its gather inside the retained history.
+    indices = torch.where(data['mask'].reshape_as(steps).bool(), indices, 0)
+    lengths = indices.amax(dim=1) + 1
     workers = anchors // (replay.capacity * replay.agents)
     agents = anchors % replay.agents
     starts = anchors // replay.agents % replay.capacity
-    offsets = torch.arange(replay.length + replay.n_steps - 1, device=anchors.device)
-    times = (starts[:, None] + offsets) % replay.capacity
-    rows, columns = workers[:, None], agents[:, None]
+    offsets = torch.arange(length + replay.n_steps, device=anchors.device)
     available = (replay.latest_slots[workers] - starts) % replay.capacity + 1
-    if replay.keep_episode_memory:
-        # Use actual observations after auto-reset for continuing history; TD targets
-        # at the boundary itself still use the saved pre-reset final observation.
-        times = (starts[:, None] + torch.minimum(offsets, available[:, None] - 1)) % replay.capacity
-        finals = replay.storage['next_observations'][rows, times, columns]
-        next_times = (times + 1) % replay.capacity
-        following = replay.storage['observations'][rows, next_times, columns]
-        observations = torch.where((offsets + 1 < available[:, None])[..., None], following, finals)
-        resets = replay.memory_ends[rows, times, columns]
-        branches = (replay.storage['dones'][rows, times, columns].bool()
-                    | replay.storage['truncations'][rows, times, columns].bool())
-        return (observations, resets, finals, branches) if with_memory_resets else observations
-    valid = replay.valid[rows, times, columns] & (offsets < available[:, None])
-    ends = replay.storage['dones'][rows, times, columns].bool()
-    ends |= replay.storage['truncations'][rows, times, columns].bool()
-    continues = valid & ~ends
-    prefix = torch.cat((torch.ones_like(continues[:, :1]), continues[:, :-1]), dim=1)
-    lengths = (valid & prefix.long().cumprod(dim=1).bool()).sum(dim=1)
-    # Repeat the last valid successor after a boundary; selected targets never use that tail.
-    times = (starts[:, None] + torch.minimum(offsets, lengths[:, None] - 1)) % replay.capacity
-    observations = replay.storage['next_observations'][rows, times, columns]
-    if with_memory_resets:
-        return observations, replay.memory_ends[rows, times, columns]
-    return observations
+    times = (starts[:, None] + torch.minimum(offsets, available[:, None] - 1)) % replay.capacity
+    rows, columns = workers[:, None], agents[:, None]
+    observations = replay.storage['observations'][rows, times, columns]
+    tail = replay.storage['next_observations'][workers, replay.latest_slots[workers], agents]
+    observations = torch.where((offsets < available[:, None])[..., None], observations, tail[:, None])
+    previous_times = (starts[:, None] + torch.minimum(
+        (offsets - 1).clamp_min(0), available[:, None] - 1,
+    )) % replay.capacity
+    resets = replay.memory_ends[rows, previous_times, columns]
+    resets[:, 0] = False
+
+    # One small host transfer for the batch topology, not one per network/cut.
+    topology = torch.cat((lengths[:, None], resets.long()), dim=1).cpu()
+    lengths_cpu = topology[:, 0]
+    width = int(lengths_cpu.max())
+    resets_cpu = topology[:, 1:width + 1].bool()
+    observations = observations[:, :width]
+    if bool((lengths_cpu == width).all()) and not bool(resets_cpu.any()):
+        return observations, indices
+
+    # Split only at real memory resets. Each observation appears exactly once;
+    # episode resets continue history, while loss-masked dead context is retained.
+    positions = torch.arange(width)
+    starts_cpu = resets_cpu.clone()
+    starts_cpu[:, 0] = True
+    starts_cpu &= positions < lengths_cpu[:, None]
+    fragment_rows, fragment_columns = starts_cpu.nonzero(as_tuple=True)
+    flat_starts = fragment_rows * width + fragment_columns
+    next_starts = torch.cat((flat_starts[1:], flat_starts.new_tensor([observations.shape[0] * width])))
+    fragment_lengths = torch.minimum(next_starts - flat_starts, lengths_cpu[fragment_rows] - fragment_columns)
+    order = fragment_lengths.argsort(descending=True)
+    source_indices = flat_starts[order, None] + torch.arange(int(fragment_lengths.max()))
+    packed = pack_padded_sequence(
+        source_indices, fragment_lengths[order], batch_first=True, enforce_sorted=True,
+    ).to(device=anchors.device)
+    # Translate target positions directly to packed output positions; no unpack/pad.
+    inverse = torch.empty(observations.shape[0] * width, device=anchors.device, dtype=torch.long)
+    inverse[packed.data] = torch.arange(packed.data.numel(), device=anchors.device)
+    targets = torch.arange(observations.shape[0], device=anchors.device)[:, None] * width + indices
+    indices = inverse[targets]
+    return packed._replace(data=observations.flatten(0, 1)[packed.data]), indices
 
 
 class RecurrentActor(Actor):
