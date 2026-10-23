@@ -130,7 +130,8 @@ W&B 记录解析后的真实 native_training 配置；终端先打印配置，�
 
 - `environment/score`：未在到达目标前碰撞/越界的成功 agent-episode 比例。
 - `environment/offroad_rate`：episode 内发生过越界的 agent 比例，不是越界时间步比例。
-- 这两项及碰撞率按 C 层导出的 `n` 加权，避免不同数量车辆的报告被等权平均。
+- 所有 C 环境指标（包括 score、越界率、碰撞率、episode_return 和 n）按 SPiCED PPO/FastTD3 原有方式，对接收到的报告等权取均值；不另做 n 加权，也不将 n 改为报告计数之和。
+- 这是项目原有的报告均值口径，不宣称是全体 episode 加权均值。各训练器上报窗口不同，数值不要求逐点相同；原有 Delta-V 定义也不在接口层重算。
 - 只有场景结算且日志累计达到 C 层输出门槛时才有新 environment 数据，不人为补零；
   终端保留上次环境值，但 W&B 只上传新汇报。
 - `eval/sp_score`、`eval/hr_score` 保留项目逐场景平均的评估口径；新增

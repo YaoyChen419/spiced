@@ -27,8 +27,11 @@ small feasible capacity, not an experimentally optimized hyperparameter.
 
 C sets score from goal completion and failure_before_goal; offroad_rate is a binary
 ever-offroad episode flag. C exports their means plus the number of agent episodes n.
-FlashSAC previously averaged those means equally, biasing rates when n differed.
-Only the Python logging layer now weights these rates by n and sums report n.
+SPiCED PPO and FastTD3 average the received report values equally.
+The earlier FlashSAC-only n-weighting and report-n summation have been removed
+to preserve that project interface for all C environment fields. The native
+report mean is not a claim of a global episode-weighted estimate. Publishing
+windows still differ across trainers; existing C Delta-V definitions are unchanged.
 The terminal keeps last known values without re-uploading stale values to W&B.
 
 The project Evaluator uses sim_steps=90 while configuring episode_length=130.

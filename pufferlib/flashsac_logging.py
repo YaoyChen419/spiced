@@ -9,29 +9,10 @@ LOSS_KEYS = {'actor/loss': 'actor_loss', 'critic/loss': 'critic_loss',
              'temperature/loss': 'temperature_loss'}
 
 
-# C exports these as agent-episode means, accompanied by their sample count n.
-AGENT_RATES = ('score', 'offroad_rate', 'collision_rate',
-               'at_fault_collision_rate', 'rear_collision_rate')
-
-
-def weighted_agent_rates(reports):
-    totals, weights = {}, {}
-    for report in reports:
-        count = float(report.get('n', 0))
-        if not np.isfinite(count) or count <= 0:
-            continue
-        for key in AGENT_RATES:
-            if key in report:
-                totals[key] = totals.get(key, 0.0) + float(report[key]) * count
-                weights[key] = weights.get(key, 0.0) + count
-    return {key: value / weights[key] for key, value in totals.items()}
-
-
 class FlashSACMetrics:
     def __init__(self):
         self.environment = defaultdict(list)
         self.learning = defaultdict(list)
-        self.agent_reports = []
         self.windows = {}
         self.received_rows = 0
         self.last_usage = None
@@ -42,15 +23,13 @@ class FlashSACMetrics:
 
     def add_environment(self, infos):
         for info in infos:
-            if info.get('n', 0) > 0:
-                self.agent_reports.append(dict(info))
             for key, value in pufferlib.unroll_nested_dict(info):
                 try:
                     values = np.asarray(value)
                 except (TypeError, ValueError):
                     continue
                 if np.issubdtype(values.dtype, np.number) or values.dtype == np.bool_:
-                    # Collect report values; agent rates are weighted by n in drain().
+                    # Preserve SPiCED report values; drain() uses the PPO/FastTD3 report mean.
                     self.environment[key].extend(values.reshape(-1).tolist())
 
     def add_update(self, info):
@@ -85,11 +64,6 @@ class FlashSACMetrics:
     def drain(self):
         environment = {key: float(np.mean(values)) for key, values in self.environment.items() if values}
         learning = {key: float(np.mean(values)) for key, values in self.learning.items() if values}
-        # Weight C means by their actual agent-episode counts, not report count.
-        environment.update(weighted_agent_rates(self.agent_reports))
-        if self.agent_reports:
-            environment['n'] = float(sum(report['n'] for report in self.agent_reports))
-        self.agent_reports.clear()
         self.environment.clear()
         self.learning.clear()
         logs = {f'environment/{key}': value for key, value in environment.items()}
