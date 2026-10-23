@@ -4,7 +4,9 @@
 使用现有能运行PPO的AutoDL环境和原仓库目录；不重新clone，不重新下载地图，不升级Torch/CUDA/Gymnasium。
 命令中的python应是你当前激活的训练虚拟环境。以下仅经过源码检查，未在AutoDL实际运行。
 
-训练奖励采用 SPiCED 的逐步 `clip(r, -1, 1)`：先裁剪，再进行原生 n-step 聚合和奖励归一化。这是项目预处理，不是原生 FlashSAC 默认；聚合、归一化后的学习奖励不保证仍在 `[-1,1]`。`environment/episode_return`、score 等仍使用 C 环境原始指标；W&B config 的 `reward_preprocessing` 记录实际预处理。梯度范数裁剪保持未启用，学习 batch 保持 2048。修改后使用新 run，不恢复旧奖励口径的回放和归一化统计。
+训练奖励采用 SPiCED 的逐步 `clip(r, -1, 1)`：先裁剪，再进行原生 n-step 聚合和奖励归一化。这是项目预处理，不是原生 FlashSAC 默认；聚合、归一化后的学习奖励不保证仍在 `[-1,1]`。`environment/episode_return`、score 等仍使用 C 环境原始指标；W&B config 的 `reward_preprocessing` 记录实际预处理。梯度范数裁剪保持未启用，学习 batch 默认保留原生设定 2048，可用 `--sample-batch-size` 覆盖。修改后使用新 run，不恢复旧奖励口径的回放和归一化统计。
+
+本次吞吐对照使用 `--sample-batch-size 4096 --updates-per-receive 2`。每次接收 4096 条时，名义样本 UTD 为 2；其余配置不变。`--train.batch-size` 是平台采集窗口，不是学习 batch。实际学习 batch 会进入 W&B 的 `native_training.agent.sample_batch_size` 和 `flashsac/sample_batch_size`。
 
 ## 1. 拉取独立分支
 

@@ -17,12 +17,15 @@ TRAIN_KEYS = {'seed', 'torch_deterministic', 'total_timesteps', 'batch_size',
 
 def load_native_recipe(name, seed, total_steps, *, receive_size=None,
                        updates_per_receive=None, device=None, buffer_max_transitions=262144,
-                       compile_mode='default'):
+                       compile_mode='default', sample_batch_size=None):
     """Compose untouched upstream YAML with the chosen official script overrides."""
     from hydra import compose, initialize_config_dir
     from omegaconf import OmegaConf
 
     overrides = []
+    if sample_batch_size is not None:
+        if not isinstance(sample_batch_size, int) or sample_batch_size < 1:
+            raise ValueError('sample_batch_size must be a positive integer')
     script = None
     if name != 'base':
         script = UPSTREAM / f'scripts/run_{name}.sh'
@@ -36,6 +39,8 @@ def load_native_recipe(name, seed, total_steps, *, receive_size=None,
     overrides.extend((f'seed={seed}', f'num_env_steps={total_steps}',
                       f'agent.buffer_max_length={buffer_max_transitions}',
                       f'agent.compile_mode={compile_mode}'))
+    if sample_batch_size is not None:
+        overrides.append(f'agent.sample_batch_size={sample_batch_size}')
     if receive_size is not None:
         overrides.extend((f'num_train_envs={receive_size}',
                           f'updates_per_interaction_step={updates_per_receive}',
@@ -85,7 +90,9 @@ def load_args(argv=None):
                                  'max-autotune-no-cudagraphs'),
                         help='Execution mode: default avoids CUDA Graph pools for variable PER/LSTM shapes')
     parser.add_argument('--buffer-max-transitions', type=int, default=262144,
-                        help='Project replay capacity; native warmup and learning batch stay unchanged')
+                        help='Project replay capacity; native warmup stays unchanged')
+    parser.add_argument('--sample-batch-size', type=int, default=None,
+                        help='Learning replay batch; omit to retain the official recipe default')
     parser.add_argument('--per', type=_boolean, default=None)
     parser.add_argument('--per-sequence-length', type=int, default=32)
     parser.add_argument('--per-alpha', type=float, default=0.4)
@@ -149,7 +156,7 @@ def load_args(argv=None):
     args['native_reference'] = load_native_recipe(
         args['recipe'], args['train']['seed'], args['train']['total_timesteps'],
         buffer_max_transitions=args['buffer_max_transitions'],
-        compile_mode=args['compile_mode'])
+        compile_mode=args['compile_mode'], sample_batch_size=args['sample_batch_size'])
     if args['updates_per_receive'] is None:
         args['updates_per_receive'] = args['native_reference']['resolved']['updates_per_interaction_step']
         args['update_frequency_source'] = 'selected official recipe'

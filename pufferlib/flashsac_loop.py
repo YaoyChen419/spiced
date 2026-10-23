@@ -224,13 +224,14 @@ def run_training(args):
             load_native_recipe, create_models, create_replay, create_collection,
         )
         # Recompose official formulas with actual recv width and chosen update rate.
-        # Native batch, warmup, n-step and LR stay unchanged; capacity is explicit.
+        # Warmup, n-step and LR formulas stay native; capacity/batch overrides are explicit.
         args['native_training'] = load_native_recipe(
             args['recipe'], seed, args['train']['total_timesteps'],
             receive_size=vecenv.agents_per_batch, updates_per_receive=updates,
             device=args['train']['device'],
             buffer_max_transitions=args['buffer_max_transitions'],
-            compile_mode=args['compile_mode'])['resolved']
+            compile_mode=args['compile_mode'],
+            sample_batch_size=args['sample_batch_size'])['resolved']
         config = args['native_training']['agent']
         print(f"[FlashSAC] network={args['network']} agents={vecenv.num_agents} "
               f"recv={vecenv.agents_per_batch} batch={config['sample_batch_size']} "
