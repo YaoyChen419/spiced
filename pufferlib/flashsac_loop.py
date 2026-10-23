@@ -30,6 +30,7 @@ class FlashSACTraining(TrainingDashboard):
         self.start_time = self.last_log_time = time.time()
         self.profile = Profile()
         self.stats, self.last_stats, self.losses = {}, {}, {}
+        self.last_environment = {}
         self.model_size = sum(parameter.numel() for model in
                               (models.actor, models.critic, models.temperature)
                               for parameter in model.parameters() if parameter.requires_grad)
@@ -58,11 +59,19 @@ class FlashSACTraining(TrainingDashboard):
 
     def _publish(self):
         self.stats, self.losses, logs = self.metrics.drain()
+        self.last_environment.update(self.stats)
+        self.stats = dict(self.last_environment)  # Display last known env values only; upload fresh logs.
         updates = self.learner._update_step
         cfg = self.learner._cfg
         samples = self.learner.critic_samples
         counters = {
             'flashsac/replay_size': len(self.replay),
+            'flashsac/replay_capacity': cfg.buffer_max_length,
+            'flashsac/replay_warmup': cfg.buffer_min_length,
+            'flashsac/total_agents': self.vecenv.num_agents,
+            'flashsac/agents_per_receive': self.vecenv.agents_per_batch,
+            'flashsac/updates_per_receive': self.updates_per_receive,
+            'flashsac/sample_batch_size': cfg.sample_batch_size,
             'flashsac/valid_transitions': self.collection.valid_transitions,
             'flashsac/received_transition_rows': self.metrics.received_rows,
             'flashsac/network_updates': updates,
@@ -222,6 +231,13 @@ def run_training(args):
             device=args['train']['device'],
             buffer_max_transitions=args['buffer_max_transitions'],
             compile_mode=args['compile_mode'])['resolved']
+        config = args['native_training']['agent']
+        print(f"[FlashSAC] network={args['network']} agents={vecenv.num_agents} "
+              f"recv={vecenv.agents_per_batch} batch={config['sample_batch_size']} "
+              f"updates/recv={updates:g} critic_UTD="
+              f"{updates * config['sample_batch_size'] / vecenv.agents_per_batch:g} "
+              f"replay={config['buffer_max_length']} warmup={config['buffer_min_length']} "
+              f"n_step={config['n_step']} compile={config['compile_mode']}", flush=True)
         if args['network'] == 'native':
             from pufferlib.flashsac_native import NativeFlashSACLearner
             driver = getattr(vecenv, 'driver_env', vecenv)
@@ -237,6 +253,8 @@ def run_training(args):
             learner = FlashSACLearner(models, replay, collection, args['native_training']['agent'])
         logger_type = NeptuneLogger if args['neptune'] else WandbLogger if args['wandb'] else NoLogger
         logger = logger_type(args)
+        print(f'[FlashSAC] actor={type(models.actor).__module__}.{type(models.actor).__name__} '
+              f'critic={type(models.critic).__module__}.{type(models.critic).__name__}', flush=True)
         from pufferlib.flashsac_checkpoint import load_training
         trainer = FlashSACTraining(args, vecenv, models, replay, collection, learner, logger)
         trainer.resume_state = load_training(trainer)

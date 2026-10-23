@@ -13,6 +13,34 @@ import torch
 from pufferlib.training_runtime import load_env
 
 
+class _CompletedEpisodeLogs:
+    """Keep the first completed report per scene during one non-resetting rollout."""
+
+    def __init__(self, env):
+        self.env = env
+        self.reports = [{} for _ in range(env.driver_env.num_envs)]
+
+    def __getattr__(self, name):
+        return getattr(self.env, name)
+
+    def reset(self, *args, **kwargs):
+        self.reports = [{} for _ in self.reports]
+        return self.env.reset(*args, **kwargs)
+
+    def step(self, actions, per_env_logs=False):
+        result = self.env.step(actions, per_env_logs=per_env_logs)
+        if not per_env_logs:
+            return result
+        infos = result[-1]
+        if infos:
+            if len(infos) != len(self.reports):
+                raise RuntimeError('Evaluation scene log order/width changed')
+            for index, info in enumerate(infos):
+                if not self.reports[index] and info.get('n', 0) > 0:
+                    self.reports[index] = dict(info)
+        return (*result[:-1], [dict(info) for info in self.reports])
+
+
 class FlashSACEvalPolicy:
     def __init__(self, actor, action_dim):
         from pufferlib.flashsac_models import _official_networks
@@ -67,7 +95,11 @@ def _evaluation_worker(sender, args, weights, output_dir, project_dir):
             config = getattr(evaluator, config_name)
             config['env']['capture_final_observations'] = False
             env = load_env('puffer_drive', config)
-            setattr(evaluator, env_name, env)
+            # Run through the configured environment horizon, not the original
+            # evaluator's shorter 90-step loop. Early-completed scenes are
+            # captured once so destructive per-step log reads cannot lose them.
+            evaluator.sim_steps = max(evaluator.sim_steps, env.driver_env.episode_length)
+            setattr(evaluator, env_name, _CompletedEpisodeLogs(env))
             try:
                 if policy is None:
                     driver = getattr(env, 'driver_env', env)
@@ -117,6 +149,14 @@ def _evaluate_snapshot(args, weights, logger, agent_steps, epoch):
             evaluator.human_replay_stats = payload.get('human_replay')
             evaluator.self_play_stats = payload.get('self_play')
             stats = evaluator.collect_stats()
+            # Keep the project's scene-mean evaluation convention. Export
+            # offroad alongside its existing score/collision metrics.
+            for mode, prefix in (('human_replay', 'hr'), ('self_play', 'sp')):
+                populated = [row for row in (payload.get(mode) or [])
+                             if row and row.get('n', 0) > 0 and 'offroad_rate' in row]
+                if populated:
+                    stats[f'eval/{prefix}_offroad_rate'] = float(
+                        np.mean([row['offroad_rate'] for row in populated]))
             for mode, flag, score in (
                 ('human_replay', 'human_replay_eval', 'eval/hr_score'),
                 ('self_play', 'self_play_eval', 'eval/sp_score'),

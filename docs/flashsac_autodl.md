@@ -74,48 +74,74 @@ python tools/build_flashsac_drive.py
 失败时保留旧so；成功后替换。没有重编CUDA扩展，也没有屏蔽原有渲染能力。
 这是已能运行SPiCED的安装上的增量构建，不是全新环境的安装器。
 
-## 4. 开始训练
+## 4. 原生网络正式训练（UTD=2，较小经验池）
+
+沿用现有能运行 SPiCED 的虚拟环境、地图和仓库目录。不要改用其他项目的二进制地图。
+按前面的步骤拉取、安装 requirements-flashsac.txt，并重编当前 Python/NumPy 对应的 Drive binding。
+先在终端运行 `wandb login` 完成认证；正式命令显式使用 online 模式。
 
 ```bash
+export WANDB_MODE=online
 python -m pufferlib.flashsac_train train puffer_drive \
+  --network native \
   --recipe isaaclab \
   --compile-mode default \
-  --buffer-max-transitions 262144 \
-  --per True \
-  --per-sequence-length 32 \
-  --per-alpha 0.4 \
-  --per-beta0 0.4 \
-  --per-eps 1e-6 \
-  --updates-per-receive 8 \
-  --wandb \
-  --wandb-project spiced_self_play \
-  --wandb-group flashSAC-manual \
-  --tag flashSAC_manual_PER32_seed42_norender \
-  --rnn-name Recurrent \
+  --buffer-max-transitions 131072 \
+  --per False \
+  --updates-per-receive 4 \
+  --vec.num-envs 8 \
+  --vec.num-workers 8 \
+  --vec.batch-size 4 \
+  --env.num-agents 1024 \
   --train.seed 42 \
   --vec.seed 42 \
+  --train.total-timesteps 20000000000 \
+  --train.checkpoint-interval 20 \
+  --eval.eval-interval 20 \
   --env.render-mode 1 \
   --eval.self-play-eval True \
   --eval.human-replay-eval True \
   --eval.render-self-play-eval False \
-  --eval.render-human-replay-eval False
+  --eval.render-human-replay-eval False \
+  --wandb \
+  --wandb-project spiced_self_play \
+  --wandb-group flashSAC-native \
+  --tag native_uniform_UTD2_buffer131072_seed42
 ```
 
-Drive/LSTM默认宽度、vec=8env/8workers/batch4、env.num_agents=1024、平台采集batch524288、
-rollout_horizon=32、总预算200亿、保存和评估间隔500采集窗口由当前drive.ini加载。
-官方IsaacLab配方保留学习batch2048位置、预热100000、n-step3、gamma0.99、原学习率和更新规则；
-容量262144与PER属于授权扩展。片段内空位不进入网络，实际有效critic样本数另记。
-不传PPO的minibatch-size/update-epochs，也不传旧分支的algorithm/utd参数。
+保留原算法学习批量 2048、预热 100000、n_step=3、gamma=0.99 和学习率配方。
+131072 是成熟 transition 的容量，不是每个并发 agent 各自的容量；它大于原配方预热下限。
+这满足启动/继续均匀采样的条件，但不代表经验池大小经过学习效果调优。
 
-本例按用户当前要求每recv更新8次；若实际recv=4096行，名义UTD=4。原配方的每recv更新2次默认值未改。
-无效/未成熟位置剔除后的实际样本比例看 `flashsac/samples_per_valid_transition`。
-PER关闭对照只改 `--per False`；保存完整回放需另加 `--save-replay`，默认不写大体积回放。
+此配置共有 8192 个 agent 槽位，每 recv 4096 行；名义 Critic UTD = 4×2048/4096 = 2，
+Actor 每两次 Critic 更新一次，名义 Actor 样本 UTD=1。若要 Critic UTD=4，
+只把 `--updates-per-receive 4` 改为 `8`，并修改 tag。有效行剔除后的真实累计比例见
+`flashsac/samples_per_valid_transition`；预热期间和活跃行比例变化时不会等于名义 UTD。
 
-`environment/*`为训练采集指标，`eval/*`为独立评估。当前eval使用FlashSAC原生确定性动作；
-ppo-continue eval仍为采样动作，确定性评估对齐和PPO全局seed修正尚未实施。
-所以当前能提供算法训练入口，不能称两边eval协议已完全一致。
-本地仅完成静态检查，尚无AutoDL依赖、编译、显存、训练或保存恢复的运行验证结果。
+保存/评估的单位仍是平台采集窗口：20 个窗口约 10485760 个接收位置，而不是 20 步。
+训练总预算仍显式沿用 200 亿 agent steps；remaining 按最近 SPS 外推，不能据此判断卡死。
+本次仅做源码语义、接口和补丁检查，不执行训练或测试，也不承诺吞吐或 AutoDL 网络连通性。
 
+## 5. 启动和 W&B 核对口径
+
+启动行应显示 `network=native agents=8192 recv=4096 batch=2048 updates/recv=4 critic_UTD=2`
+及 `replay=131072 warmup=100000 n_step=3`，随后打印官方 FlashSACActor/FlashSACDoubleCritic 类名。
+W&B 记录解析后的真实 native_training 配置；终端先打印配置，再构造/编译模型。
+
+- `environment/score`：未在到达目标前碰撞/越界的成功 agent-episode 比例。
+- `environment/offroad_rate`：episode 内发生过越界的 agent 比例，不是越界时间步比例。
+- 这两项及碰撞率按 C 层导出的 `n` 加权，避免不同数量车辆的报告被等权平均。
+- 只有场景结算且日志累计达到 C 层输出门槛时才有新 environment 数据，不人为补零；
+  终端保留上次环境值，但 W&B 只上传新汇报。
+- `eval/sp_score`、`eval/hr_score` 保留项目逐场景平均的评估口径；新增
+  `eval/sp_offroad_rate`、`eval/hr_offroad_rate`，使用相同口径。
+- 评估循环覆盖实际 130 步 episode，并保存各场景首次完成日志，避免原 90 步循环导致缺失。
+- `flashsac/network_updates` 是更新函数调用数；AMP 是否跳过某次优化器步骤不由此计数证明。
+
+旧 Drive/LSTM checkpoint 不能装入原生网络。此命令从头训练。
+W&B SDK 上报链路已经静态核对；认证、online 网络和服务器接收情况必须以实际运行状态为准。
+
+以下内容记录历史 Drive/LSTM + PER 模式，不适用于上面的原生正式训练命令。
 
 ## 动态PER/LSTM的CUDA Graph显存修复
 
