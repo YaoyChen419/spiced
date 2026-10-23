@@ -1436,7 +1436,7 @@ def eval(env_name, args=None, vecenv=None, policy=None):
                         normalized_ob = obs_normalizer(ob)
                     else:
                         normalized_ob = obs_normalizer(ob, update=False)
-                    action = recurrent_action(policy, normalized_ob, state, state.get("resets"))
+                    action = recurrent_action(policy, normalized_ob, state)
                 else:
                     logits, value = policy.forward_eval(ob, state)
                     action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
@@ -1447,8 +1447,6 @@ def eval(env_name, args=None, vecenv=None, policy=None):
                 action = np.clip(action, vecenv.action_space.low, vecenv.action_space.high)
 
             ob, reward, terminal, truncated, info = vecenv.step(action)
-            if "memory" in state:
-                state["resets"] = np.asarray(terminal).reshape(-1) | np.asarray(truncated).reshape(-1)
 
             if driver.render_mode == 1:
                 frame_count += 1

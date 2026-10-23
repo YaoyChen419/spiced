@@ -372,12 +372,19 @@ class SimpleReplayBuffer(nn.Module):
 
 
 class PrioritizedReplay:
-    """Proportional PER over completed per-agent segments with optional n-step targets."""
+    """Proportional segment PER with optional n-step targets.
+
+    keep_episode_memory preserves every observation in recurrent sequences, even
+    after done, while validity still masks loss/priority and stops TD returns.
+    """
     def __init__(self, workers, agents, capacity, n_obs, n_act, device, alpha, eps, length=1,
-                 n_steps=1, gamma=0.99):
+                 n_steps=1, gamma=0.99, track_memory=False, keep_episode_memory=False):
         if type(n_steps) is not int or not 1 <= n_steps <= capacity:
             raise ValueError("n_steps must be a positive integer <= replay capacity")
         self.n_steps, self.gamma = n_steps, gamma
+        self.keep_episode_memory = keep_episode_memory
+        if keep_episode_memory and not track_memory:
+            raise ValueError("Episode-continuing memory requires memory boundary tracking")
         shape = (workers, capacity, agents)
         self.storage = {
             name: torch.zeros((*shape, *features), device=device, dtype=dtype)
@@ -387,12 +394,14 @@ class PrioritizedReplay:
                 ("truncations", (), torch.long), ("next_observations", (n_obs,), torch.float),
             )
         }
+        self.memory_ends = torch.zeros(shape, device=device, dtype=torch.bool) if track_memory else None
         self.mass = torch.zeros(shape, device=device)
         self.segment_lengths = torch.zeros(shape, device=device, dtype=torch.long)
         # Environment validity/boundaries already reside on CPU. Never copy sampled GPU indices back.
         self.ready = torch.zeros(shape, dtype=torch.bool)
         self.starts = torch.zeros(workers, agents, dtype=torch.long)
         self.lengths = torch.zeros_like(self.starts)
+        self.learning_counts = torch.zeros_like(self.starts) if keep_episode_memory else None
         self.valid_count = 0
         self.max_mass = torch.ones((), device=device)
         self.cumulative = (torch.empty(self.mass.numel(), device=device, dtype=torch.float64)
@@ -400,7 +409,7 @@ class PrioritizedReplay:
         self.agents, self.capacity, self.length = agents, capacity, length
         self.alpha, self.eps = alpha, eps
         self.learn_offsets = torch.arange(length, device=device)
-        if n_steps > 1:
+        if n_steps > 1 or keep_episode_memory:
             self.valid = torch.zeros(shape, device=device, dtype=torch.bool)
             self.latest_slots = torch.zeros(workers, device=device, dtype=torch.long)
             self.return_offsets = torch.arange(n_steps, device=device)
@@ -409,6 +418,13 @@ class PrioritizedReplay:
         agents = selected.nonzero().flatten()
         if not agents.numel():
             return
+        if self.keep_episode_memory:
+            self.lengths[worker, agents] = torch.where(
+                self.learning_counts[worker, agents] > 0, self.lengths[worker, agents], 0)
+            self.learning_counts[worker, agents] = 0
+            agents = agents[self.lengths[worker, agents] > 0]
+            if not agents.numel():
+                return
         slots = self.starts[worker, agents]
         self.ready[worker, slots, agents] = True
         self.valid_count += agents.numel()
@@ -419,19 +435,43 @@ class PrioritizedReplay:
         self.lengths[worker, agents] = 0
 
     @torch.no_grad()
-    def record(self, worker, slot, valid, ends):
-        if self.n_steps > 1:
+    def end_memory(self, worker, slot):
+        """Close a collection window without making it an environment terminal."""
+        # Timeout bootstrap uses the pre-reset final observation and its old memory.
+        self.memory_ends[worker, slot] = (
+            True if self.keep_episode_memory else
+            ~(self.storage["dones"][worker, slot].bool()
+              | self.storage["truncations"][worker, slot].bool()))
+        self._finish(worker, self.lengths[worker] > 0)
+
+    @torch.no_grad()
+    def record(self, worker, slot, valid, ends, memory_ends=None):
+        if memory_ends is not None and not self.keep_episode_memory:
+            memory_ends = memory_ends & ~ends
+        if self.memory_ends is not None:
+            self.memory_ends[worker, slot] = (False if memory_ends is None else
+                                             memory_ends.to(self.mass.device))
+        if self.keep_episode_memory:
+            # Episode boundaries stop TD returns, but not the recurrent context.
+            ends = torch.zeros_like(ends) if memory_ends is None else memory_ends
+        elif memory_ends is not None:
+            ends = ends | memory_ends
+        if self.n_steps > 1 or self.keep_episode_memory:
             self.valid[worker, slot] = valid.to(self.mass.device)
             self.latest_slots[worker] = slot
-        self._finish(worker, ~valid & (self.lengths[worker] > 0))
+        if not self.keep_episode_memory:
+            self._finish(worker, ~valid & (self.lengths[worker] > 0))
         self.valid_count -= int(self.ready[worker, slot].sum())
         self.ready[worker, slot].zero_()
         self.mass[worker, slot].zero_()
         self.segment_lengths[worker, slot].zero_()
-        new = valid & (self.lengths[worker] == 0)
+        history_valid = torch.ones_like(valid) if self.keep_episode_memory else valid
+        new = history_valid & (self.lengths[worker] == 0)
         self.starts[worker, new] = slot
-        self.lengths[worker] += valid.long()
-        self._finish(worker, valid & (ends | (self.lengths[worker] == self.length)))
+        self.lengths[worker] += history_valid.long()
+        if self.keep_episode_memory:
+            self.learning_counts[worker] += valid.long()
+        self._finish(worker, history_valid & (ends | (self.lengths[worker] == self.length)))
 
     @torch.no_grad()
     def sample(self, out, beta):
@@ -483,7 +523,11 @@ class PrioritizedReplay:
             out["next", "effective_n_steps"].copy_(steps.flatten())
         else:
             out["next", "effective_n_steps"].fill_(1)
+        if self.keep_episode_memory:
+            mask = mask & self.valid.flatten()[indices].reshape_as(mask)
         out["mask"] = mask.flatten()
+        if self.memory_ends is not None:
+            out["_memory_ends"] = self.memory_ends.flatten()[indices] & mask.flatten()
         if beta is not None:
             probabilities = (mass[anchors].double() / total if self.alpha > 0 else
                              torch.full((count,), 1 / self.valid_count, device=mass.device, dtype=torch.float64))
