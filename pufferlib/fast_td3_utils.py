@@ -35,6 +35,7 @@ class SimpleReplayBuffer(nn.Module):
         device=None,
         valid_device=None,
         shared_storage=None,
+        latest_next_observations=None,
     ):
         """
         A simple replay buffer that stores transitions in a circular buffer.
@@ -78,7 +79,9 @@ class SimpleReplayBuffer(nn.Module):
         self.rewards = allocate("rewards")
         self.dones = allocate("dones", dtype=torch.long)
         self.truncations = allocate("truncations", dtype=torch.long)
-        self.next_observations = allocate("next_observations", n_obs)
+        self.latest_next_observations = latest_next_observations
+        self.next_observations = (allocate("next_observations", n_obs)
+                                  if latest_next_observations is None else None)
         if asymmetric_obs:
             if self.playground_mode:
                 # Only store the privileged part of observations (n_critic_obs - n_obs)
@@ -129,7 +132,10 @@ class SimpleReplayBuffer(nn.Module):
         self.rewards[:, ptr] = rewards
         self.dones[:, ptr] = dones
         self.truncations[:, ptr] = truncations
-        self.next_observations[:, ptr] = next_observations
+        if self.latest_next_observations is None:
+            self.next_observations[:, ptr] = next_observations
+        else:
+            self.latest_next_observations.copy_(next_observations)
         if self.asymmetric_obs:
             critic_observations = tensor_dict["critic_observations"]
             next_critic_observations = tensor_dict["next"]["critic_observations"]
@@ -148,6 +154,8 @@ class SimpleReplayBuffer(nn.Module):
 
     @torch.no_grad()
     def sample(self, batch_size: int, out: Optional[TensorDict] = None):
+        if self.latest_next_observations is not None:
+            raise ValueError("Compact recurrent replay must be sampled through PrioritizedReplay")
         # we will sample n_env * batch_size transitions
         if out is not None and (
             self.n_steps != 1 or self.asymmetric_obs or self.valid.device.type != "cpu"
@@ -392,8 +400,11 @@ class PrioritizedReplay:
                 ("observations", (n_obs,), torch.float), ("actions", (n_act,), torch.float),
                 ("rewards", (), torch.float), ("dones", (), torch.long),
                 ("truncations", (), torch.long), ("next_observations", (n_obs,), torch.float),
-            )
+            ) if name != "next_observations" or not keep_episode_memory
         }
+        self.latest_next_observations = (
+            torch.zeros(workers, agents, n_obs, device=device) if keep_episode_memory else None
+        )
         self.memory_ends = torch.zeros(shape, device=device, dtype=torch.bool) if track_memory else None
         self.mass = torch.zeros(shape, device=device)
         self.segment_lengths = torch.zeros(shape, device=device, dtype=torch.long)
@@ -437,7 +448,7 @@ class PrioritizedReplay:
     @torch.no_grad()
     def end_memory(self, worker, slot):
         """Close a collection window without making it an environment terminal."""
-        # Timeout bootstrap uses the pre-reset final observation and its old memory.
+        # A collector reset closes recurrent history without terminating TD returns.
         self.memory_ends[worker, slot] = (
             True if self.keep_episode_memory else
             ~(self.storage["dones"][worker, slot].bool()

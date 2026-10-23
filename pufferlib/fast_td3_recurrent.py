@@ -66,56 +66,76 @@ def sequence_features(memory, data, successor=False):
               data['observations'].reshape(-1, length, data['observations'].shape[-1]))
     output = memory.sequence(states)
     if successor:
-        if isinstance(states, PackedSequence):
-            return output[data['_successor_indices']]
-        indices = data['_successor_indices'].unsqueeze(-1).expand(-1, -1, output.shape[-1])
-        return output.gather(1, indices)
+        return output.reshape(-1, output.shape[-1])[data['_successor_indices']]
     return output
 
 
 @torch.no_grad()
-def replay_successor_history(replay, anchors, data):
-    """Prepare one continuous/packed target history, shared by Actor and target Qs.
+def replay_successor_history(replay, anchors, data, include_current=False,
+                             normalizer=None, normalize=None):
+    """Reuse sampled raw prefixes; read only the n-step tail from replay.
 
-    A timeout bootstraps from its last action-state features, a deliberate
-    previous-state approximation analogous to the repository PPO collector.
-    True terminals need no successor. Neither creates a final-observation branch.
-    Real memory resets split independent batch rows, never the LSTM call itself.
+    Timeouts use the accepted preceding-state proxy. Moment updates retain the
+    old current-then-next multiplicities without materializing sampled next obs.
+    Return current-output indices too, so delayed Actor updates share one unroll.
     """
     length = replay.length
     steps = data['next']['effective_n_steps'].reshape(-1, length)
+    mask = data['mask'].reshape_as(steps).bool()
     ends = (data['next']['dones'] | data['next']['truncations']).reshape_as(steps).bool()
-    indices = (torch.arange(length, device=anchors.device) + steps - ends.long()).clamp_min(0)
-    # Padding has no target; keep its gather inside the retained history.
-    indices = torch.where(data['mask'].reshape_as(steps).bool(), indices, 0)
+    offsets = torch.arange(length, device=anchors.device)
+    indices = (offsets + steps - ends.long()).clamp_min(0)
+    indices = torch.where(mask, indices, 0)
+    segment_lengths = replay.segment_lengths.flatten()[anchors]
+    current_indices = torch.minimum(offsets, segment_lengths[:, None] - 1)
     lengths = indices.amax(dim=1) + 1
+    if include_current:
+        lengths = torch.maximum(lengths, segment_lengths)
     workers = anchors // (replay.capacity * replay.agents)
     agents = anchors % replay.agents
     starts = anchors // replay.agents % replay.capacity
-    offsets = torch.arange(length + replay.n_steps, device=anchors.device)
     available = (replay.latest_slots[workers] - starts) % replay.capacity + 1
-    times = (starts[:, None] + torch.minimum(offsets, available[:, None] - 1)) % replay.capacity
+    tail_offsets = segment_lengths[:, None] + torch.arange(replay.n_steps, device=anchors.device)
+    tail_times = (starts[:, None] + torch.minimum(tail_offsets, available[:, None] - 1)) % replay.capacity
     rows, columns = workers[:, None], agents[:, None]
-    observations = replay.storage['observations'][rows, times, columns]
-    tail = replay.storage['next_observations'][workers, replay.latest_slots[workers], agents]
-    observations = torch.where((offsets < available[:, None])[..., None], observations, tail[:, None])
+    tail = replay.storage['observations'][rows, tail_times, columns]
+    frontier = replay.latest_next_observations[workers, agents]
+    tail = torch.where((tail_offsets < available[:, None])[..., None], tail, frontier[:, None])
+    raw_current = data['observations'].reshape(*steps.shape, -1)
+    observations = torch.cat((raw_current, raw_current.new_zeros(
+        raw_current.shape[0], replay.n_steps, raw_current.shape[-1],
+    )), dim=1)
+    observations.scatter_(1, tail_offsets[..., None].expand_as(tail), tail)
+    if normalizer is not None:
+        normalizer.update_masked(raw_current, mask)
+        # The old next sample was obs[t + effective_n_steps], including at a
+        # timeout (normal reset obs in recurrent collection, no final-obs branch).
+        next_weights = observations.new_zeros(observations.shape[:2])
+        next_weights.scatter_add_(1, offsets + steps, mask.to(observations.dtype))
+        normalizer.update_masked(observations, next_weights)
+        observations = normalize(observations.flatten(0, 1), update=False).reshape_as(observations)
+        data['observations'] = observations.gather(
+            1, current_indices[..., None].expand_as(raw_current),
+        ).flatten(0, 1)
+
+    history_offsets = torch.arange(length + replay.n_steps, device=anchors.device)
     previous_times = (starts[:, None] + torch.minimum(
-        (offsets - 1).clamp_min(0), available[:, None] - 1,
+        (history_offsets - 1).clamp_min(0), available[:, None] - 1,
     )) % replay.capacity
     resets = replay.memory_ends[rows, previous_times, columns]
     resets[:, 0] = False
-
-    # One small host transfer for the batch topology, not one per network/cut.
+    # One host topology transfer per batch, shared by Actor and target Qs.
     topology = torch.cat((lengths[:, None], resets.long()), dim=1).cpu()
     lengths_cpu = topology[:, 0]
     width = int(lengths_cpu.max())
     resets_cpu = topology[:, 1:width + 1].bool()
     observations = observations[:, :width]
     if bool((lengths_cpu == width).all()) and not bool(resets_cpu.any()):
-        return observations, indices
+        row_offsets = torch.arange(observations.shape[0], device=anchors.device)[:, None] * width
+        targets = indices + row_offsets
+        current = current_indices + row_offsets if include_current else None
+        return observations, targets, current
 
-    # Split only at real memory resets. Each observation appears exactly once;
-    # episode resets continue history, while loss-masked dead context is retained.
     positions = torch.arange(width)
     starts_cpu = resets_cpu.clone()
     starts_cpu[:, 0] = True
@@ -129,12 +149,14 @@ def replay_successor_history(replay, anchors, data):
     packed = pack_padded_sequence(
         source_indices, fragment_lengths[order], batch_first=True, enforce_sorted=True,
     ).to(device=anchors.device)
-    # Translate target positions directly to packed output positions; no unpack/pad.
     inverse = torch.empty(observations.shape[0] * width, device=anchors.device, dtype=torch.long)
     inverse[packed.data] = torch.arange(packed.data.numel(), device=anchors.device)
-    targets = torch.arange(observations.shape[0], device=anchors.device)[:, None] * width + indices
-    indices = inverse[targets]
-    return packed._replace(data=observations.flatten(0, 1)[packed.data]), indices
+    row_offsets = torch.arange(observations.shape[0], device=anchors.device)[:, None] * width
+    indices = inverse[row_offsets + indices]
+    # Current indices are only consumed on Actor update iterations, when lengths
+    # include the complete real prefix; padded positions repeat its last state.
+    current = inverse[row_offsets + current_indices] if include_current else None
+    return packed._replace(data=observations.flatten(0, 1)[packed.data]), indices, current
 
 
 class RecurrentActor(Actor):
@@ -154,6 +176,16 @@ class RecurrentActor(Actor):
     def sequence(self, data, successor=False):
         features = sequence_features(self.memory, data, successor)
         return self.decode(features.flatten(0, 1))
+
+    def replay_actions(self, data, update_actor):
+        states = data['_successor_states']
+        features = self.memory.sequence(states)
+        features = features.reshape(-1, features.shape[-1])
+        current = (self.decode(features[data['_actor_current_indices']].flatten(0, 1))
+                   if update_actor else None)
+        with torch.no_grad():
+            successor = self.decode(features.detach()[data['_successor_indices']].flatten(0, 1))
+        return current, successor
 
     def explore(self, obs, state, dones=None, has_dones=None):
         if dones is not None and has_dones:

@@ -78,15 +78,31 @@ the sampled segment boundary. Epoch-tagged delayed boundaries remain necessary.
 The small CPU topology transfer/packing is performed once per sampled batch, not
 per network or branch position. PackedSequence.batch_sizes remains on CPU.
 
-Each distinct Actor/Q forward still has its own LSTM call. Online Q passes after
-an optimizer update cannot reuse stale features from before that update. No claim
-is made that a whole TD3 update has a single recurrent call or that call reduction
-alone proves a particular SPS improvement.
+On delayed policy-update iterations, run the Actor once over the union of current
+and successor histories. Gather current actions with gradients and successor
+actions without gradients from the same recurrent features. Actor weights stay
+unchanged during the intervening Q optimizer step. Recompute online Q features for
+the policy loss after that step; never reuse stale Q features. With 64 Q updates
+and policy_frequency=2 this removes 32 of 416 recurrent forward calls per block.
+This call count is not a measured speedup or a claim of one LSTM call per TD3 update.
 
-Normalization retains the current-then-next masked moment update order. Recurrent
-current/target observations then use the same final statistics snapshot. Skip the
-unused next-tensor normalization and the removed final-branch normalization;
-packed targets normalize and encode only retained observations.
+Recurrent replay stores observations once in the ring and only one latest next
+observation per worker/agent. The one-step writer shares that frontier cache;
+recurrent sampling never allocates or gathers a full next-observation batch.
+Non-recurrent replay retains its full next-observation storage and sampling.
+
+Reuse sampled raw observation prefixes through the actual segment length, keeping
+dead/masked context. Read only up to n_steps additional observations per segment;
+use the frontier cache when the needed observation lies past the latest written
+transition. Short-segment padding must not be mistaken for real history.
+
+Normalization retains the current-then-next masked moment update order and sample
+counts. Compute next statistics on the shared raw history with occurrence weights
+at t + effective_n_steps, retaining repeated next samples without duplicating
+observations. Normalize the combined history once with the final statistics, then
+gather current observations from it. Reduction order can differ in floating point.
+The accepted timeout proxy applies only to network target features; next-statistic
+indices still refer to the observations after the accumulated transitions.
 
 Standard evaluation initializes memory once per rollout and then carries it
 through episode boundaries, matching the repository PPO evaluation path.
