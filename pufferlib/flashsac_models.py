@@ -46,11 +46,11 @@ class SharedDriveLSTM(nn.Module):
             if state['lstm_h'] is not None or state['lstm_c'] is not None:
                 raise ValueError('Replay contexts start at the original zero-state training boundary')
             context = context.to(observations.device)
-            if context.observations.shape[0] != observations.shape[0]:
+            if context.lengths.shape[0] != observations.shape[0]:
                 raise ValueError('Context rows must match the native observation batch')
             features, _ = self.recurrent(context.observations, state)
-            batch, time = context.observations.shape[:2]
-            indices = torch.arange(batch, device=features.device) * time + context.lengths - 1
+            time = context.observations.shape[1]
+            indices = context.query_rows * time + context.lengths - 1
             # Only real query positions reach native head BatchNorm/losses; padded h/c is not reusable.
             return features.index_select(0, indices), None
         features, _ = self.recurrent(observations, state)

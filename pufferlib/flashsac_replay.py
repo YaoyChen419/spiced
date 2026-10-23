@@ -47,9 +47,11 @@ class _Candidate:
 class RecurrentContext:
     observations: torch.Tensor
     lengths: torch.Tensor
+    query_rows: torch.Tensor
 
     def to(self, device):
-        return RecurrentContext(self.observations.to(device), self.lengths.to(device))
+        return RecurrentContext(self.observations.to(device), self.lengths.to(device),
+                                self.query_rows.to(device))
 
     def state(self):
         # Same zero initial state as PPO's per-minibatch recurrent training path.
@@ -57,24 +59,48 @@ class RecurrentContext:
 
     @classmethod
     def pack(cls, queries, horizon):
-        sequences = []
+        # Reuse one raw sequence per memory fragment, then gather query outputs.
+        # Identity, not tensor equality, keeps this bookkeeping off the GPU.
+        groups, representatives, query_rows, lengths = {}, [], [], []
         for query in queries:
             if not query.resolved:
                 raise RuntimeError('Bootstrap memory context has not been resolved yet')
             start = (query.prefix_end // horizon) * horizon
+            observations = query.window.observations
+            canonical = (query.prefix_end < len(observations)
+                         and observations[query.prefix_end] is query.observation)
+            # Final observations may differ from the next live observation at the
+            # same position. Keep those queries separate, including reset edges.
+            key = (id(query.window), start) if canonical else (id(query), -1)
+            row = groups.get(key)
+            if row is None:
+                row = groups[key] = len(representatives)
+                representatives.append(query)
+            elif query.prefix_end > representatives[row].prefix_end:
+                representatives[row] = query
+            query_rows.append(row)
+            lengths.append(query.prefix_end - start + 1)
+        sequences = []
+        for query in representatives:
+            start = (query.prefix_end // horizon) * horizon
             history = query.window.observations[start:query.prefix_end]
             sequences.append(torch.stack([*history, query.observation]))
         observations = pad_sequence(sequences, batch_first=True)
-        lengths = torch.tensor([len(sequence) for sequence in sequences],
-                               dtype=torch.long, device=observations.device)
-        return cls(observations, lengths)
+        return cls(observations,
+                   torch.tensor(lengths, dtype=torch.long, device=observations.device),
+                   torch.tensor(query_rows, dtype=torch.long, device=observations.device))
 
     @classmethod
     def concatenate(cls, *contexts):
         width = max(context.observations.shape[1] for context in contexts)
         padded = [torch.nn.functional.pad(context.observations,
                   (0, 0, 0, width - context.observations.shape[1])) for context in contexts]
-        return cls(torch.cat(padded), torch.cat([context.lengths for context in contexts]))
+        query_rows, offset = [], 0
+        for context in contexts:
+            query_rows.append(context.query_rows + offset)
+            offset += context.observations.shape[0]
+        return cls(torch.cat(padded), torch.cat([context.lengths for context in contexts]),
+                   torch.cat(query_rows))
 
 
 @dataclass
@@ -163,6 +189,9 @@ class RecurrentReplay:
                 # The next actual send reveals whether a platform memory window changed.
                 previous.next.window = window
                 previous.next.prefix_end = current.prefix_end
+                # With no reset, the returned next observation is exactly the
+                # observation used for this send. Alias it for fragment sharing.
+                previous.next.observation = current.observation
                 previous.next.resolved = True
             waiting = self._waiting[agent_id]
             ready.extend(candidate for candidate in waiting if candidate.next.resolved)
