@@ -335,14 +335,12 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         n_critic_obs = n_obs
     action_low, action_high = -1.0, 1.0
 
-    if args.obs_normalization:
-        obs_normalizer = EmpiricalNormalization(shape=n_obs, device=device)
-        critic_obs_normalizer = EmpiricalNormalization(
-            shape=n_critic_obs, device=device
-        )
-    else:
-        obs_normalizer = nn.Identity()
-        critic_obs_normalizer = nn.Identity()
+    obs_normalizer = (EmpiricalNormalization(shape=n_obs, device=device)
+                      if args.obs_normalization else nn.Identity())
+    critic_obs_normalizer = None
+    if envs.asymmetric_obs:
+        critic_obs_normalizer = (EmpiricalNormalization(shape=n_critic_obs, device=device)
+                                 if args.obs_normalization else nn.Identity())
 
     if args.reward_normalization:
         if env_type in ["mtbench"]:
@@ -787,13 +785,17 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         normalize_obs = torch.compile(obs_normalizer.forward, mode=None, dynamic=True)
         if use_segments and args.obs_normalization:
             obs_normalizer.update_masked = torch.compile(obs_normalizer.update_masked, dynamic=True)
-        normalize_critic_obs = torch.compile(critic_obs_normalizer.forward, mode=None, dynamic=True)
+        normalize_critic_obs = (
+            torch.compile(critic_obs_normalizer.forward, mode=None, dynamic=True)
+            if critic_obs_normalizer is not None else None
+        )
         if args.reward_normalization:
             update_stats = torch.compile(reward_normalizer.update_stats, mode=None, dynamic=True)
         normalize_reward = torch.compile(reward_normalizer.forward, mode=None, dynamic=True)
     else:
         normalize_obs = obs_normalizer.forward
-        normalize_critic_obs = critic_obs_normalizer.forward
+        normalize_critic_obs = (critic_obs_normalizer.forward
+                                if critic_obs_normalizer is not None else None)
         if args.reward_normalization:
             update_stats = reward_normalizer.update_stats
         normalize_reward = reward_normalizer.forward
@@ -817,9 +819,10 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             raise pufferlib.APIUsageError("Checkpoint and training recurrent architectures differ")
         actor.load_state_dict(torch_checkpoint["actor_state_dict"])
         obs_normalizer.load_state_dict(torch_checkpoint["obs_normalizer_state"])
-        critic_obs_normalizer.load_state_dict(
-            torch_checkpoint["critic_obs_normalizer_state"]
-        )
+        if critic_obs_normalizer is not None:
+            critic_obs_normalizer.load_state_dict(
+                torch_checkpoint["critic_obs_normalizer_state"]
+            )
         qnet.load_state_dict(torch_checkpoint["qnet_state_dict"])
         qnet_target.load_state_dict(torch_checkpoint["qnet_target_state_dict"])
         global_step = torch_checkpoint["global_step"]
