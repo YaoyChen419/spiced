@@ -1194,6 +1194,9 @@ PyMODINIT_FUNC PyInit_binding(void) {
     }
 
     // Make constants accessible from Python
+#ifdef DRIVE_FINAL_TERMINALS_INTERFACE
+    PyModule_AddIntConstant(m, "DRIVE_FINAL_TERMINALS_INTERFACE", DRIVE_FINAL_TERMINALS_INTERFACE);
+#endif
     PyModule_AddIntConstant(m, "MAX_ROAD_SEGMENT_OBSERVATIONS", MAX_ROAD_SEGMENT_OBSERVATIONS);
     PyModule_AddIntConstant(m, "MAX_AGENTS", MAX_AGENTS);
     PyModule_AddIntConstant(m, "TRAJECTORY_LENGTH", TRAJECTORY_LENGTH);

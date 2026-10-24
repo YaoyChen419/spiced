@@ -1,15 +1,16 @@
 """Drive/LSTM networks on the unchanged 6ba3927b one-step replay path.
 
-Collection carries episode memory; replay starts each segment from zero.
+Collection resets at PPO rollout windows; training fragments start from zero.
 See docs/src/fasttd3_lstm.md for comparison with PPO memory initialization.
 """
 import torch
 from torch import nn
+from torch.nn.utils.rnn import PackedSequence, pack_padded_sequence
 
 from pufferlib.fast_td3 import Actor, Critic, DistributionalQNetwork
 from pufferlib.drive_encoder import DriveEncoder
 
-RECURRENT_ARCHITECTURE = 'drive_shared_q256_6ba_v1'
+RECURRENT_ARCHITECTURE = 'drive_shared_q256_ppo_memory_v2'
 
 def drive_memory(encoder_config, device):
     encoder = DriveEncoder(**encoder_config)
@@ -25,12 +26,13 @@ def drive_memory(encoder_config, device):
 
 class ObservationMemory(nn.Module):
     """SPICED LSTM/LSTMCell weight sharing and zero initial sequence state."""
-    def __init__(self, encoder, size, device):
+    def __init__(self, encoder, size, device, input_size=None):
         super().__init__()
         self.encoder = encoder
         self.hidden_size = size
-        self.lstm = nn.LSTM(size, size, batch_first=True, device=device)
-        self.cell = nn.LSTMCell(size, size, device='meta')
+        input_size = size if input_size is None else input_size
+        self.lstm = nn.LSTM(input_size, size, batch_first=True, device=device)
+        self.cell = nn.LSTMCell(input_size, size, device='meta')
         for name in ('weight_ih', 'weight_hh', 'bias_ih', 'bias_hh'):
             setattr(self.cell, name, getattr(self.lstm, name + '_l0'))
 
@@ -38,22 +40,117 @@ class ObservationMemory(nn.Module):
         return self.cell(self.encoder(observations), state)
 
     def sequence(self, observations):
+        if isinstance(observations, PackedSequence):
+            return self.unroll(self.encoder(observations.data), observations).float()
         batch, length = observations.shape[:2]
         embedded = self.encoder(observations.flatten(0, 1)).reshape(batch, length, -1)
-        return self.unroll(embedded)
+        return self.unroll(embedded).float()
 
     @torch.compiler.disable
-    def unroll(self, embedded):
-        output, _ = self.lstm(embedded)
-        return output.float()
+    def unroll(self, embedded, packed=None):
+        # Like SPiCED LSTMWrapper: one fused sequence call, from zero h/c.
+        # Packing/reset topology is prepared once per sampled batch, outside Dynamo.
+        inputs = embedded if packed is None else packed._replace(data=embedded)
+        output, _ = self.lstm(inputs)
+        return output if packed is None else output.data
 
 
 def sequence_features(memory, data, successor=False):
     length = data['_sequence_length']
-    states = (data['_successor_states'] if successor else
-              data['observations'].reshape(-1, length, data['observations'].shape[-1]))
-    output = memory.sequence(states)
-    return output[:, 1:] if successor else output
+    if successor:
+        output = memory.sequence(data['_successor_states'])
+        return output.reshape(-1, output.shape[-1])[data['_successor_indices']]
+    if '_current_states' in data:
+        output = memory.sequence(data['_current_states'])
+        return output[data['_current_indices']]
+    return memory.sequence(data['observations'].reshape(-1, length, data['observations'].shape[-1]))
+
+
+def replay_successor_history(replay, anchors, data, include_current=False):
+    """Reuse sampled raw prefixes; read only the n-step tail from replay.
+
+    Timeouts use the accepted preceding-state proxy. Drive consumes raw,
+    environment-scaled observations, including integer road categories.
+    Return current-output indices too, so delayed Actor updates share one unroll.
+    """
+    length = replay.length
+    steps = data['next']['effective_n_steps'].reshape(-1, length)
+    mask = data['mask'].reshape_as(steps).bool()
+    ends = (data['next']['dones'] | data['next']['truncations']).reshape_as(steps).bool()
+    offsets = torch.arange(length, device=anchors.device)
+    indices = (offsets + steps - ends.long()).clamp_min(0)
+    indices = torch.where(mask, indices, 0)
+    segment_lengths = replay.segment_lengths.flatten()[anchors]
+    current_indices = torch.minimum(offsets, segment_lengths[:, None] - 1)
+    lengths = indices.amax(dim=1) + 1
+    if include_current:
+        lengths = torch.maximum(lengths, segment_lengths)
+    workers = anchors // (replay.capacity * replay.agents)
+    agents = anchors % replay.agents
+    starts = anchors // replay.agents % replay.capacity
+    available = (replay.latest_slots[workers] - starts) % replay.capacity + 1
+    tail_offsets = segment_lengths[:, None] + torch.arange(replay.n_steps, device=anchors.device)
+    tail_times = (starts[:, None] + torch.minimum(tail_offsets, available[:, None] - 1)) % replay.capacity
+    rows, columns = workers[:, None], agents[:, None]
+    tail = replay.storage['observations'][rows, tail_times, columns]
+    frontier = replay.latest_next_observations[workers, agents]
+    tail = torch.where((tail_offsets < available[:, None])[..., None], tail, frontier[:, None])
+    raw_current = data['observations'].reshape(*steps.shape, -1)
+    observations = torch.cat((raw_current, raw_current.new_zeros(
+        raw_current.shape[0], replay.n_steps, raw_current.shape[-1],
+    )), dim=1)
+    observations.scatter_(1, tail_offsets[..., None].expand_as(tail), tail)
+    history_offsets = torch.arange(length + replay.n_steps, device=anchors.device)
+    previous_times = (starts[:, None] + torch.minimum(
+        (history_offsets - 1).clamp_min(0), available[:, None] - 1,
+    )) % replay.capacity
+    resets = replay.memory_ends[rows, previous_times, columns]
+    resets[:, 0] = False
+    # One host topology transfer per batch, shared by Actor and target Qs.
+    topology = torch.cat((lengths[:, None], segment_lengths[:, None], resets.long()), dim=1).cpu()
+    # Pack short current fragments too; do not encode/unroll padded observations.
+    current_lengths = topology[:, 1]
+    if not bool((current_lengths == length).all()):
+        current_positions = torch.arange(raw_current.shape[0] * length).reshape(-1, length)
+        current_packed = pack_padded_sequence(
+            current_positions, current_lengths, batch_first=True, enforce_sorted=False,
+        ).to(device=anchors.device)
+        inverse_current = torch.empty(raw_current.shape[0] * length, device=anchors.device, dtype=torch.long)
+        inverse_current[current_packed.data] = torch.arange(current_packed.data.numel(), device=anchors.device)
+        current_offsets = torch.arange(raw_current.shape[0], device=anchors.device)[:, None] * length
+        data['_current_states'] = current_packed._replace(data=data['observations'][current_packed.data])
+        data['_current_indices'] = inverse_current[current_offsets + current_indices]
+    lengths_cpu = topology[:, 0]
+    width = int(lengths_cpu.max())
+    resets_cpu = topology[:, 2:width + 2].bool()
+    observations = observations[:, :width]
+    if bool((lengths_cpu == width).all()) and not bool(resets_cpu.any()):
+        row_offsets = torch.arange(observations.shape[0], device=anchors.device)[:, None] * width
+        targets = indices + row_offsets
+        current = current_indices + row_offsets if include_current else None
+        return observations, targets, current
+
+    positions = torch.arange(width)
+    starts_cpu = resets_cpu.clone()
+    starts_cpu[:, 0] = True
+    starts_cpu &= positions < lengths_cpu[:, None]
+    fragment_rows, fragment_columns = starts_cpu.nonzero(as_tuple=True)
+    flat_starts = fragment_rows * width + fragment_columns
+    next_starts = torch.cat((flat_starts[1:], flat_starts.new_tensor([observations.shape[0] * width])))
+    fragment_lengths = torch.minimum(next_starts - flat_starts, lengths_cpu[fragment_rows] - fragment_columns)
+    order = fragment_lengths.argsort(descending=True)
+    source_indices = flat_starts[order, None] + torch.arange(int(fragment_lengths.max()))
+    packed = pack_padded_sequence(
+        source_indices, fragment_lengths[order], batch_first=True, enforce_sorted=True,
+    ).to(device=anchors.device)
+    inverse = torch.empty(observations.shape[0] * width, device=anchors.device, dtype=torch.long)
+    inverse[packed.data] = torch.arange(packed.data.numel(), device=anchors.device)
+    row_offsets = torch.arange(observations.shape[0], device=anchors.device)[:, None] * width
+    indices = inverse[row_offsets + indices]
+    # Current indices are only consumed on Actor update iterations, when lengths
+    # include the complete real prefix; padded positions repeat its last state.
+    current = inverse[row_offsets + current_indices] if include_current else None
+    return packed._replace(data=observations.flatten(0, 1)[packed.data]), indices, current
 
 
 class RecurrentActor(Actor):
@@ -90,9 +187,11 @@ class RecurrentActor(Actor):
 
     def replay_actions(self, data, update_actor):
         features = self.memory.sequence(data['_successor_states'])
-        current = self.decode(features[:, :-1].flatten(0, 1)) if update_actor else None
+        features = features.reshape(-1, features.shape[-1])
+        current = (self.decode(features[data['_actor_current_indices']].flatten(0, 1))
+                   if update_actor else None)
         with torch.no_grad():
-            successor = self.decode(features[:, 1:].detach().flatten(0, 1))
+            successor = self.decode(features.detach()[data['_successor_indices']].flatten(0, 1))
         return current, successor
 
     def explore(self, obs, state, dones=None, has_dones=None):
@@ -144,16 +243,13 @@ class RecurrentCritic(Critic):
         raise ValueError('Recurrent critics require sampled sequence history')
 
 
-def recurrent_action(policy, observations, state, resets=None):
-    """The evaluation memory follows episode resets, never replay/BPTT boundaries."""
+def recurrent_action(policy, observations, state):
+    """Like PPO evaluation: start at zero, then carry memory across episode flags."""
     if not isinstance(policy, RecurrentActor):
         return policy(observations)
     if 'memory' not in state:
         state['memory'] = (observations.new_zeros(observations.shape[0], policy.hidden_size),
                            observations.new_zeros(observations.shape[0], policy.hidden_size))
     memory = state['memory']
-    if resets is not None:
-        keep = ~torch.as_tensor(resets, device=observations.device, dtype=torch.bool).reshape(-1, 1)
-        memory = tuple(value * keep for value in memory)
     actions, state['memory'] = policy(observations, memory)
     return actions

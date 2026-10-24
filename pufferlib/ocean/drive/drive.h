@@ -537,6 +537,7 @@ struct Drive {
     unsigned char *terminals;
     unsigned char *truncations;
     float *final_observations; // Optional caller-owned pre-reset observations for replay learners.
+    unsigned char *final_terminals; // Caller-owned immediate true-terminal flags.
     Log log;
     Log *logs;
     int num_agents;
@@ -2641,6 +2642,8 @@ void c_step(Drive *env) {
     memset(env->rewards, 0, env->active_agent_count * sizeof(float));
     memset(env->terminals, 0, env->active_agent_count * sizeof(unsigned char));
     memset(env->truncations, 0, env->active_agent_count * sizeof(unsigned char));
+    if (env->final_terminals)
+        memset(env->final_terminals, 0, env->active_agent_count * sizeof(unsigned char));
 
     // If async_resets is off and we already finished, just re-assert done signals
     if (!env->async_resets && (env->timestep + 1) >= env->episode_length) {
@@ -2823,6 +2826,14 @@ void c_step(Drive *env) {
                 env->entities[agent_idx].stopped = 1;
                 env->entities[agent_idx].vx = env->entities[agent_idx].vy = 0.0f;
             }
+        }
+    }
+
+    // Read-only side channel: capture true terminals before the automatic reset.
+    if (env->final_terminals) {
+        for (int i = 0; i < env->active_agent_count; i++) {
+            Entity *agent = &env->entities[env->active_agent_indices[i]];
+            env->final_terminals[i] = env->terminals[i] || agent->removed;
         }
     }
 

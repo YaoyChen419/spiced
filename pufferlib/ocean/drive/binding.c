@@ -1,6 +1,7 @@
 #include "drive.h"
 #define Env Drive
 #define MY_SHARED
+#define DRIVE_FINAL_TERMINALS_INTERFACE 1
 #define MY_PUT
 #include "../env_binding.h"
 
@@ -295,6 +296,18 @@ static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
             return -1;
         }
         env->final_observations = PyArray_DATA((PyArrayObject *)final_obs);
+    }
+    PyObject *final_terminals = PyDict_GetItemString(kwargs, "final_terminals");
+    if (final_terminals && final_terminals != Py_None) {
+        if (!PyArray_Check(final_terminals) ||
+            PyArray_TYPE((PyArrayObject *)final_terminals) != NPY_UINT8 ||
+            !PyArray_ISCARRAY((PyArrayObject *)final_terminals) ||
+            PyArray_NDIM((PyArrayObject *)final_terminals) != 1 ||
+            PyArray_DIM((PyArrayObject *)final_terminals, 0) != max_agents) {
+            PyErr_SetString(PyExc_ValueError, "final_terminals must be a writable contiguous uint8 [agents] array");
+            return -1;
+        }
+        env->final_terminals = PyArray_DATA((PyArrayObject *)final_terminals);
     }
     char map_file[512];
     snprintf(map_file, sizeof(map_file), "%s/map_%03d.bin", map_dir, map_id);

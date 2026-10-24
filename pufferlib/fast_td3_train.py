@@ -45,7 +45,7 @@ from pufferlib.fast_td3_utils import (
 )
 
 from pufferlib.drive_encoder import drive_encoder_config
-from pufferlib.fast_td3_recurrent import RecurrentActor, RecurrentCritic, RECURRENT_ARCHITECTURE
+from pufferlib.fast_td3_recurrent import RecurrentActor, RecurrentCritic, RECURRENT_ARCHITECTURE, replay_successor_history
 
 torch.set_float32_matmul_precision("high")
 
@@ -82,6 +82,7 @@ class PufferDriveEnv:
         self.vecenv = vecenv
         self.device = device
         self.seed = seed
+        self.capture_final_observations = vecenv.driver_env.capture_final_observations
         self.num_envs = vecenv.observation_space.shape[0]
         self.num_obs = vecenv.single_observation_space.shape[0]
         if vecenv.single_action_space.dtype != np.float32:
@@ -106,7 +107,6 @@ class PufferDriveEnv:
         self.pending.clear()
         self.agent_dead.fill(False)
         self.has_dones = False
-        self.memory_resets = np.ones(self.num_envs, dtype=bool)
         self.observations = torch.as_tensor(observations.copy(), device=self.device, dtype=torch.float)
         return self.observations
 
@@ -155,11 +155,12 @@ class PufferDriveEnv:
             end = start + transition["count"]
             if "terminals" in transition:
                 transition_terminals[start:end] = transition["terminals"]
-            indices = start + transition["indices"]
-            if indices.size:
-                final_rows.append(indices)
-                final_observations.append(transition["observations"])
-            covered[start:end] = True
+            if self.capture_final_observations and 'indices' in transition:
+                indices = start + transition['indices']
+                if indices.size:
+                    final_rows.append(indices)
+                    final_observations.append(transition['observations'])
+            covered[start:end] = 'observations' in transition if self.capture_final_observations else 'terminals' in transition
 
         if np.any(truncations & transition_ready & ~covered):
             raise RuntimeError(
@@ -167,10 +168,9 @@ class PufferDriveEnv:
             )
         self.has_dones = bool(transition_terminals.any() or truncations.any())
         sequence_ends_cpu = transition_terminals | truncations
-        self.memory_resets = sequence_ends_cpu | ~transition_ready | ~masks
 
         # Keep validity on the host, where the environment already produces done flags.
-        self.agent_dead[agent_ids] |= terminals & ~truncations
+        self.agent_dead[agent_ids] |= transition_terminals & ~truncations
         self.agent_dead[agent_ids] &= ~truncations
         # recv buffers stay unchanged until the next send; CUDA conversion is blocking.
         observations = torch.as_tensor(observations, device=self.device, dtype=torch.float)
@@ -198,6 +198,7 @@ class PufferDriveEnv:
             "observations": {"raw": {"obs": raw_observations}},
             "transition": previous,
             "received_count": received_count,
+            "transition_ready_cpu": transition_ready,
             "valid_cpu": valid_cpu,
             "sequence_ends_cpu": sequence_ends_cpu,
             "environment_infos": infos,
@@ -216,10 +217,11 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     )
 
     full_args = args or load_config(env_name)
-    full_args["env"]["capture_final_observations"] = True
 
     train_config = full_args["train"]
     use_rnn = train_config.get("use_rnn", False)
+    full_args['env']['capture_final_observations'] = not use_rnn
+    full_args['env']['capture_transition_terminals'] = True
     if use_rnn:
         if train_config['agent'] != 'fasttd3' or train_config['sim_type']:
             raise pufferlib.APIUsageError('Drive recurrence requires FastTD3 without SimNorm')
@@ -295,6 +297,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     torch.backends.cudnn.deterministic = args.torch_deterministic
+    torch.backends.cudnn.benchmark = True
 
     if not args.cuda:
         device = torch.device("cpu")
@@ -517,6 +520,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         per = PrioritizedReplay(
             num_workers, agents_per_worker, args.buffer_size, n_obs, n_act,
             device, args.per_alpha if use_per else 0, args.per_eps, args.per_sequence_length,
+            keep_episode_memory=use_rnn,
         )
     replay_buffers = [
         SimpleReplayBuffer(
@@ -531,6 +535,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             gamma=args.gamma,
             device=device,
             valid_device="cpu",
+            latest_next_observations=per.latest_next_observations[worker] if use_rnn else None,
             shared_storage=(
                 {key: storage[worker] for key, storage in per.storage.items()}
                 if use_segments else None
@@ -548,7 +553,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             "observations": torch.empty(capacity, n_obs, device=device),
             "actions": torch.empty(capacity, n_act, device=device),
             "next": {
-                "observations": torch.empty(capacity, n_obs, device=device),
+                **({} if use_rnn else {"observations": torch.empty(capacity, n_obs, device=device)}),
                 "rewards": torch.empty(capacity, device=device),
                 "dones": torch.empty(capacity, device=device, dtype=torch.long),
                 "truncations": torch.empty(capacity, device=device, dtype=torch.long),
@@ -609,7 +614,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
         ):
             observations = data["observations"]
-            next_observations = data["next"]["observations"]
+            next_observations = None if use_rnn else data["next"]["observations"]
             if envs.asymmetric_obs:
                 critic_observations = data["critic_observations"]
                 next_critic_observations = data["next"]["critic_observations"]
@@ -849,6 +854,11 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     )
     memory_by_id = (torch.zeros(vecenv.num_agents, actor.hidden_size, device=device),
                     torch.zeros(vecenv.num_agents, actor.hidden_size, device=device)) if use_rnn else None
+    collection_slots = 0
+    memory_reset_pending = np.zeros(num_workers, dtype=bool)
+    if use_rnn and (args.rnn_memory_window_agent_steps < args.num_envs
+                    or args.rnn_memory_window_agent_steps % args.num_envs):
+        raise pufferlib.APIUsageError('PPO memory window must be a positive multiple of the observation batch')
     dones = None
     pbar = tqdm.tqdm(total=args.total_timesteps, initial=global_step)
     run_start_time = time.time()
@@ -918,9 +928,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 norm_obs = normalize_obs(obs)
             actor_detach.noise_scales.copy_(noise_scales_by_id[current_ids])
             if use_rnn:
-                resets = envs.memory_resets | envs.agent_dead[envs.agent_ids]
-                keep = ~torch.as_tensor(resets, device=device)[:, None]
-                memory = tuple(value[current_ids] * keep for value in memory_by_id)
+                memory = tuple(value[current_ids] for value in memory_by_id)
                 actions, memory = policy(obs=norm_obs, state=memory, dones=dones, has_dones=envs.has_dones)
                 for storage, value in zip(memory_by_id, memory):
                     storage.index_copy_(0, current_ids, value.float())
@@ -934,6 +942,16 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             noise_scales_by_id[current_ids] = actor_detach.noise_scales
 
         next_obs, rewards, dones, infos = envs.step(actions.float())
+        if use_rnn:
+            collection_slots += obs.shape[0]
+            if collection_slots == args.rnn_memory_window_agent_steps:
+                collection_slots = 0
+                for state in memory_by_id:
+                    state.zero_()
+                envs.agent_dead.fill(False)
+                # A late worker still owns its outstanding old-window action.
+                # Mark its boundary only after that transition has been received.
+                memory_reset_pending.fill(True)
         previous = infos["transition"]
         if previous is None:
             obs = next_obs
@@ -1006,6 +1024,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             worker_ids, transition.split(agents_per_worker),
             infos["valid_cpu"].reshape(-1, agents_per_worker),
         )):
+            if not infos['transition_ready_cpu'][row * agents_per_worker]:
+                continue
             rb = replay_buffers[worker_id]
             valid_tensor = torch.from_numpy(worker_valid)
             rb.extend(worker_transition, valid=valid_tensor)
@@ -1015,6 +1035,14 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     int(worker_id), (rb.ptr - 1) % args.buffer_size, valid_tensor,
                     torch.from_numpy(infos["sequence_ends_cpu"][start:start + agents_per_worker]),
                 )
+
+        if use_rnn:
+            for worker_id in worker_ids:
+                if memory_reset_pending[worker_id]:
+                    rb = replay_buffers[worker_id]
+                    if rb.ptr:
+                        per.end_memory(int(worker_id), (rb.ptr - 1) % args.buffer_size)
+                    memory_reset_pending[worker_id] = False
 
         obs = next_obs
         if envs.asymmetric_obs:
@@ -1076,7 +1104,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                         # Recurrent current/target histories must share one statistics snapshot.
                         for key in ("observations", ("next", "observations")):
                             data[key] = normalize_obs(data[key], update=False)
-                else:
+                elif not use_rnn:
                     data["observations"] = normalize_obs(data["observations"])
                     data["next"]["observations"] = normalize_obs(data["next"]["observations"])
                 if envs.asymmetric_obs:
@@ -1109,9 +1137,12 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     data = data.to_dict()
                 if use_rnn:
                     data["_sequence_length"] = args.per_sequence_length
-                    current = data["observations"].reshape(-1, args.per_sequence_length, n_obs)
-                    successors = data["next"]["observations"].reshape_as(current)
-                    data["_successor_states"] = torch.cat((current[:, :1], successors), dim=1)
+                    successor_states, successor_indices, actor_indices = replay_successor_history(
+                        per, replay_indices, data, include_current=update_actor,
+                    )
+                    data['_successor_states'] = successor_states
+                    data['_successor_indices'] = successor_indices
+                    data['_actor_current_indices'] = actor_indices
                     # Actor weights are unchanged by the intervening critic step.
                     with torch.set_grad_enabled(update_actor):
                         data["_actor_actions"], data["_next_actions"] = prepare_actor_actions(data, update_actor)

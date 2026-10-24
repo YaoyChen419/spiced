@@ -87,6 +87,7 @@ class Drive(pufferlib.PufferEnv):
         obs_partner_noise_pos=0.0,
         async_resets=True,
         capture_final_observations=False,
+        capture_transition_terminals=False,
     ):
         # env
         self.dt = dt
@@ -121,6 +122,9 @@ class Drive(pufferlib.PufferEnv):
         self._dynamics_model_flag = DYNAMICS_MODEL_MAP[dynamics_model]
         self.async_resets = bool(async_resets)
         self.capture_final_observations = capture_final_observations
+        self.capture_transition_terminals = capture_transition_terminals or capture_final_observations
+        if self.capture_transition_terminals and not getattr(binding, 'DRIVE_FINAL_TERMINALS_INTERFACE', False):
+            raise RuntimeError('Rebuild the Drive binding: terminal side-channel interface is required')
 
         # Observation space calculation
         self.ego_features = binding.EGO_FEATURES_JERK if dynamics_model == "jerk" else binding.EGO_FEATURES
@@ -265,6 +269,7 @@ class Drive(pufferlib.PufferEnv):
             if capture_final_observations
             else None
         )
+        self.final_terminals = np.zeros(self.num_agents, dtype=np.uint8) if self.capture_transition_terminals else None
         self.env_ids = []
         for i in range(num_envs):
             cur = agent_offsets[i]
@@ -310,6 +315,7 @@ class Drive(pufferlib.PufferEnv):
                 async_resets=self.async_resets,
                 dynamics_model=self._dynamics_model_flag,
                 final_observations=(self.final_observations[cur:nxt] if self.capture_final_observations else None),
+                final_terminals=(self.final_terminals[cur:nxt] if self.capture_transition_terminals else None),
             )
             self.env_ids.append(env_id)
 
@@ -409,6 +415,7 @@ class Drive(pufferlib.PufferEnv):
                 obs_partner_noise_speed=self.obs_partner_noise_speed,
                 async_resets=int(self.async_resets),
                 final_observations=(self.final_observations[cur:nxt] if self.capture_final_observations else None),
+                final_terminals=(self.final_terminals[cur:nxt] if self.capture_transition_terminals else None),
             )
             self.env_ids.append(env_id)
         self.c_envs = binding.vectorize(*self.env_ids)
@@ -431,14 +438,18 @@ class Drive(pufferlib.PufferEnv):
             and self.tick % self.resample_frequency == 0
         )
         transition = None
-        if self.capture_final_observations:
-            indices = np.flatnonzero(self.truncations)
-            if indices.size or resample:
+        if self.capture_transition_terminals:
+            transition_terminals = self.terminals | self.final_terminals
+            boundaries = transition_terminals | self.truncations
+            if boundaries.any() or resample:
                 transition = dict(
                     count=self.num_agents,
-                    indices=indices,
-                    observations=self.final_observations[indices],
+                    terminals=transition_terminals.copy(),
                 )
+                if self.capture_final_observations:
+                    indices = np.flatnonzero(boundaries)
+                    transition['indices'] = indices
+                    transition['observations'] = self.final_observations[indices]
         info = []
         if self.tick % self.report_interval == 0:
             if per_env_logs:  # Get the stats for every separate env
@@ -452,9 +463,8 @@ class Drive(pufferlib.PufferEnv):
 
         if resample:
             # Preserve the old-map transition before replacing the scenes.
-            if transition is not None:
+            if transition is not None and self.capture_final_observations:
                 # resample_maps overwrites flags; retain the old transition's terminals.
-                transition["terminals"] = self.terminals.copy()
                 final_obs = self.observations.copy()
                 final_obs[transition["indices"]] = transition["observations"]
                 transition["indices"] = np.arange(self.num_agents)
