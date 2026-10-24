@@ -824,11 +824,12 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         )
         if torch_checkpoint["args"].get("use_rnn", False) != use_rnn:
             raise pufferlib.APIUsageError("Checkpoint and training recurrent architectures differ")
-        if use_rnn and (
-            torch_checkpoint['args'].get('recurrent_architecture') != RECURRENT_ARCHITECTURE
-            or torch_checkpoint['args'].get('drive_encoder') != args.drive_encoder
+        if use_rnn and any(
+            torch_checkpoint['args'].get(key) != getattr(args, key)
+            for key in ('recurrent_architecture', 'drive_encoder', 'critic_hidden_dim',
+                        'num_atoms', 'v_min', 'v_max', 'rnn_memory_window_agent_steps')
         ):
-            raise pufferlib.APIUsageError('Checkpoint architecture differs; start a fresh run')
+            raise pufferlib.APIUsageError('Checkpoint architecture/support/memory differs; start a fresh run')
         actor.load_state_dict(torch_checkpoint["actor_state_dict"])
         obs_normalizer.load_state_dict(torch_checkpoint["obs_normalizer_state"])
         if critic_obs_normalizer is not None:

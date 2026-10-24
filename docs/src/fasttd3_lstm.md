@@ -76,3 +76,13 @@ performance, formal SPS or full simulator integration.
 - FastTD3 native Q heads/targets/optimizer: https://github.com/younggyoseo/FastTD3
 - PyTorch packing: https://docs.pytorch.org/docs/2.9/generated/torch.nn.utils.rnn.pack_padded_sequence.html
 - ICML 2022 recurrent off-policy architecture: https://arxiv.org/html/2110.05038
+
+## Step 4: task support range
+
+The only tuned defaults in this step are v_min/v_max: -100/+100, with 101 atoms
+(bin width 2). Rewards remain clipped to [-1,1], gamma remains .99, so the infinite
+discounted absolute-return bound is 100. The finite 110-step bound (~66.90) is not
+used as a hard support limit because timeouts still bootstrap.
+Training resume rejects mismatched support/atom counts, head width, memory window
+or architecture metadata; an old q_support buffer must not overwrite a new range.
+No UTD, learning rate, replay capacity, reward or environment adjustment is made.
