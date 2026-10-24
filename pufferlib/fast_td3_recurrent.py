@@ -10,7 +10,7 @@ from torch.nn.utils.rnn import PackedSequence, pack_padded_sequence
 from pufferlib.fast_td3 import Actor, Critic, DistributionalQNetwork
 from pufferlib.drive_encoder import DriveEncoder
 
-RECURRENT_ARCHITECTURE = 'drive_shared_q256_ppo_memory_v2'
+RECURRENT_ARCHITECTURE = 'drive_shared_q256_ppo_memory_v3'
 
 def drive_memory(encoder_config, device):
     encoder = DriveEncoder(**encoder_config)
@@ -202,16 +202,6 @@ class RecurrentActor(Actor):
         return actions + torch.randn_like(actions) * self.noise_scales, state
 
 
-class RecurrentQHead(DistributionalQNetwork):
-    """Independent action-conditioned head; reuse FastTD3's C51 projection."""
-    def __init__(self, n_obs, n_act, hidden_dim, num_atoms, v_min, v_max, device):
-        nn.Module.__init__(self)
-        self.net = nn.Sequential(
-            nn.Linear(n_obs + n_act, hidden_dim, device=device), nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim, device=device), nn.ReLU(),
-        )
-        self.fc_head = nn.Linear(hidden_dim, num_atoms, device=device)
-        self.v_min, self.v_max, self.num_atoms = v_min, v_max, num_atoms
 
 
 class RecurrentCritic(Critic):
@@ -223,9 +213,11 @@ class RecurrentCritic(Critic):
         if n_obs != encoder_config['observation_size']:
             raise ValueError('Critic observations must match the Drive encoder')
         self.memory = drive_memory(encoder_config, device)
-        head_args = (self.memory.hidden_size, n_act, hidden_dim, num_atoms, v_min, v_max, device)
-        self.qnet1 = RecurrentQHead(*head_args)
-        self.qnet2 = RecurrentQHead(*head_args)
+        head_args = dict(n_obs=self.memory.hidden_size, n_act=n_act, hidden_dim=hidden_dim,
+                         num_atoms=num_atoms, v_min=v_min, v_max=v_max, device=device,
+                         sim_type=sim_type, sim_dimension=sim_dimension, seq_len=seq_len)
+        self.qnet1 = DistributionalQNetwork(**head_args)
+        self.qnet2 = DistributionalQNetwork(**head_args)
         self.register_buffer('q_support', torch.linspace(v_min, v_max, num_atoms, device=device))
         self.device = device
 

@@ -47,8 +47,10 @@ Rebuild the Drive extension before deployment. No simulator run was performed.
 
 ## Network revisions
 
-Step 1 retains the previously reviewed shared Critic trunk and two-layer heads;
-subsequent commits change Q heads and sharing separately, then the support range.
+Step 2 directly reuses native DistributionalQNetwork heads, with H=256:
+259 -> 256 -> 128 -> 64 -> 101. This removes the duplicate custom head class.
+Each head has 114277 parameters; shared Critic total is 819402.
+Sharing is changed separately in the next commit; support tuning is separate.
 Actor: Drive256 -> LSTM256 -> Linear(256,3) -> Tanh.
 Checkpoints from older component contracts are rejected; start a fresh run.
 No extra previous action/reward inputs, raw-state shortcuts, burn-in, auxiliary
