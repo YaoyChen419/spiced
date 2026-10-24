@@ -8,7 +8,23 @@ import torch
 from torch import nn
 from torch.nn.utils.rnn import PackedSequence, pack_padded_sequence
 
-from pufferlib.fast_td3 import Actor, Critic
+from pufferlib.fast_td3 import Actor, Critic, DistributionalQNetwork
+from pufferlib.drive_encoder import DriveEncoder
+
+
+RECURRENT_ARCHITECTURE = 'drive_shared_critic_v1'
+
+
+def drive_memory(encoder_config, device):
+    encoder = DriveEncoder(**encoder_config)
+    # Match LSTMWrapper's effective encoder initialization: gain 1 for matrix
+    # weights, zero biases, and the original LayerNorm scales left intact.
+    for name, param in encoder.named_parameters():
+        if 'bias' in name:
+            nn.init.constant_(param, 0)
+        elif 'weight' in name and param.ndim >= 2:
+            nn.init.orthogonal_(param, 1.0)
+    return ObservationMemory(encoder.to(device), encoder.hidden_size, device)
 
 
 class CollectionMemoryWindow:
@@ -71,12 +87,11 @@ def sequence_features(memory, data, successor=False):
 
 
 @torch.no_grad()
-def replay_successor_history(replay, anchors, data, include_current=False,
-                             normalizer=None, normalize=None):
+def replay_successor_history(replay, anchors, data, include_current=False):
     """Reuse sampled raw prefixes; read only the n-step tail from replay.
 
-    Timeouts use the accepted preceding-state proxy. Moment updates retain the
-    old current-then-next multiplicities without materializing sampled next obs.
+    Timeouts use the accepted preceding-state proxy. Drive consumes raw,
+    environment-scaled observations, including integer road categories.
     Return current-output indices too, so delayed Actor updates share one unroll.
     """
     length = replay.length
@@ -106,18 +121,6 @@ def replay_successor_history(replay, anchors, data, include_current=False,
         raw_current.shape[0], replay.n_steps, raw_current.shape[-1],
     )), dim=1)
     observations.scatter_(1, tail_offsets[..., None].expand_as(tail), tail)
-    if normalizer is not None:
-        normalizer.update_masked(raw_current, mask)
-        # The old next sample was obs[t + effective_n_steps], including at a
-        # timeout (normal reset obs in recurrent collection, no final-obs branch).
-        next_weights = observations.new_zeros(observations.shape[:2])
-        next_weights.scatter_add_(1, offsets + steps, mask.to(observations.dtype))
-        normalizer.update_masked(observations, next_weights)
-        observations = normalize(observations.flatten(0, 1), update=False).reshape_as(observations)
-        data['observations'] = observations.gather(
-            1, current_indices[..., None].expand_as(raw_current),
-        ).flatten(0, 1)
-
     history_offsets = torch.arange(length + replay.n_steps, device=anchors.device)
     previous_times = (starts[:, None] + torch.minimum(
         (history_offsets - 1).clamp_min(0), available[:, None] - 1,
@@ -160,14 +163,28 @@ def replay_successor_history(replay, anchors, data, include_current=False,
 
 
 class RecurrentActor(Actor):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.hidden_size = self.net[2].out_features
-        self.memory = ObservationMemory(self.net, self.hidden_size, self.device)
-        del self.net
+    def __init__(self, n_obs, n_act, num_envs, init_scale, hidden_dim,
+                 std_min, std_max, sim_type, sim_dimension, seq_len,
+                 encoder_config, device=None):
+        nn.Module.__init__(self)
+        if sim_type:
+            raise ValueError('PPO-aligned Drive recurrence does not use SimNorm')
+        if n_obs != encoder_config['observation_size'] or hidden_dim != encoder_config['hidden_size']:
+            raise ValueError('Actor dimensions must match the Drive encoder and LSTM')
+        self.device = device
+        self.n_act = n_act
+        self.hidden_size = hidden_dim
+        self.memory = drive_memory(encoder_config, device)
+        self.fc_mu = nn.Sequential(nn.Linear(hidden_dim, n_act, device=device), nn.Tanh())
+        nn.init.normal_(self.fc_mu[0].weight, 0.0, init_scale)
+        nn.init.constant_(self.fc_mu[0].bias, 0.0)
+        self.register_buffer('noise_scales', torch.rand(num_envs, 1, device=device) * (std_max - std_min) + std_min)
+        self.register_buffer('std_min', torch.as_tensor(std_min, device=device))
+        self.register_buffer('std_max', torch.as_tensor(std_max, device=device))
+        self.n_envs = num_envs
 
     def decode(self, features):
-        return self.fc_mu(self.fc_head(features))
+        return self.fc_mu(features)
 
     def forward(self, observations, state=None):
         h, c = self.memory.step(observations, state)
@@ -195,28 +212,38 @@ class RecurrentActor(Actor):
         return actions + torch.randn_like(actions) * self.noise_scales, state
 
 
+class RecurrentQHead(DistributionalQNetwork):
+    """Independent action-conditioned head; reuse FastTD3's C51 projection."""
+    def __init__(self, n_obs, n_act, hidden_dim, num_atoms, v_min, v_max, device):
+        nn.Module.__init__(self)
+        self.net = nn.Sequential(nn.Linear(n_obs + n_act, hidden_dim, device=device), nn.ReLU())
+        self.fc_head = nn.Linear(hidden_dim, num_atoms, device=device)
+        self.v_min, self.v_max, self.num_atoms = v_min, v_max, num_atoms
+
+
 class RecurrentCritic(Critic):
-    def __init__(self, *args, **kwargs):
-        n_obs = kwargs['n_obs']
-        size = kwargs['hidden_dim'] // 2
-        kwargs['n_obs'] = size
-        super().__init__(*args, **kwargs)
-        for q in (self.qnet1, self.qnet2):
-            encoder = nn.Sequential(nn.Linear(n_obs, size, device=self.device), nn.ReLU())
-            q.memory = ObservationMemory(encoder, size, self.device)
+    def __init__(self, n_obs, n_act, num_atoms, v_min, v_max, hidden_dim,
+                 sim_type, sim_dimension, seq_len, encoder_config, device=None):
+        nn.Module.__init__(self)
+        if sim_type:
+            raise ValueError('PPO-aligned Drive recurrence does not use SimNorm')
+        if n_obs != encoder_config['observation_size']:
+            raise ValueError('Critic observations must match the Drive encoder')
+        self.memory = drive_memory(encoder_config, device)
+        head_args = (self.memory.hidden_size, n_act, hidden_dim, num_atoms, v_min, v_max, device)
+        self.qnet1 = RecurrentQHead(*head_args)
+        self.qnet2 = RecurrentQHead(*head_args)
+        self.register_buffer('q_support', torch.linspace(v_min, v_max, num_atoms, device=device))
+        self.device = device
 
     def sequence_values(self, data, actions, successor=False):
-        first = sequence_features(self.qnet1.memory, data, successor).flatten(0, 1)
-        second = sequence_features(self.qnet2.memory, data, successor).flatten(0, 1)
-        first = self.qnet1.fc_head(self.qnet1.net(torch.cat((first, actions), dim=-1)))
-        second = self.qnet2.fc_head(self.qnet2.net(torch.cat((second, actions), dim=-1)))
-        return first, second
+        features = sequence_features(self.memory, data, successor).flatten(0, 1)
+        return self.qnet1(features, actions), self.qnet2(features, actions)
 
     def sequence_projection(self, data, actions, rewards, bootstrap, discount):
-        first = sequence_features(self.qnet1.memory, data, successor=True).flatten(0, 1)
-        second = sequence_features(self.qnet2.memory, data, successor=True).flatten(0, 1)
-        first = self.qnet1.projection(first, actions, rewards, bootstrap, discount, self.q_support, self.device)
-        second = self.qnet2.projection(second, actions, rewards, bootstrap, discount, self.q_support, self.device)
+        features = sequence_features(self.memory, data, successor=True).flatten(0, 1)
+        first = self.qnet1.projection(features, actions, rewards, bootstrap, discount, self.q_support, self.device)
+        second = self.qnet2.projection(features, actions, rewards, bootstrap, discount, self.q_support, self.device)
         return first, second
 
     def forward(self, observations, actions):

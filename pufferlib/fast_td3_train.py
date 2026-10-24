@@ -46,8 +46,10 @@ from pufferlib.fast_td3_utils import (
 )
 
 from pufferlib.fast_td3_recurrent import (
-    CollectionMemoryWindow, RecurrentActor, RecurrentCritic, replay_successor_history,
+    CollectionMemoryWindow, RecurrentActor, RecurrentCritic, replay_successor_history, RECURRENT_ARCHITECTURE,
 )
+
+from pufferlib.drive_encoder import drive_encoder_config
 
 torch.set_float32_matmul_precision("high")
 
@@ -224,6 +226,12 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     full_args = args or load_config(env_name)
     train_config = full_args["train"]
     use_rnn = train_config.get("use_rnn", False)
+    if use_rnn:
+        if train_config['agent'] != 'fasttd3' or train_config['sim_type']:
+            raise pufferlib.APIUsageError('Drive recurrence requires FastTD3 without SimNorm')
+        if train_config['obs_normalization']:
+            raise pufferlib.APIUsageError('Drive recurrence uses PPO raw inputs; set --train.obs-normalization False')
+        train_config['recurrent_architecture'] = RECURRENT_ARCHITECTURE
     full_args["env"]["capture_final_observations"] = not use_rnn
     full_args["env"]["capture_transition_terminals"] = True
     use_per = train_config.get("prioritized_replay", False)
@@ -371,6 +379,13 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         "hidden_dim": args.critic_hidden_dim,
         "device": device,
     }
+
+    if use_rnn:
+        args.drive_encoder = drive_encoder_config(vecenv.driver_env, **full_args['policy'])
+        if (full_args['rnn']['input_size'] != args.drive_encoder['hidden_size']
+                or full_args['rnn']['hidden_size'] != args.drive_encoder['hidden_size']):
+            raise pufferlib.APIUsageError('Drive recurrence requires matching encoder/LSTM widths')
+        actor_kwargs['encoder_config'] = critic_kwargs['encoder_config'] = args.drive_encoder
 
     if env_type == "mtbench":
         actor_kwargs["n_obs"] = n_obs - envs.num_tasks + args.task_embedding_dim
@@ -816,6 +831,11 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         )
         if torch_checkpoint["args"].get("use_rnn", False) != use_rnn:
             raise pufferlib.APIUsageError("Checkpoint and training recurrent architectures differ")
+        if use_rnn and (
+            torch_checkpoint['args'].get('recurrent_architecture') != RECURRENT_ARCHITECTURE
+            or torch_checkpoint['args'].get('drive_encoder') != args.drive_encoder
+        ):
+            raise pufferlib.APIUsageError('Checkpoint uses a different recurrent frontend; start a fresh run')
         actor.load_state_dict(torch_checkpoint["actor_state_dict"])
         obs_normalizer.load_state_dict(torch_checkpoint["obs_normalizer_state"])
         if critic_obs_normalizer is not None:
@@ -1072,8 +1092,6 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 if use_rnn:
                     successor_states, successor_indices, actor_current_indices = replay_successor_history(
                         per, replay_indices, data, include_current=update_actor,
-                        normalizer=obs_normalizer if args.obs_normalization else None,
-                        normalize=normalize_obs,
                     )
                 elif use_segments and args.obs_normalization:
                     for key in ("observations", ("next", "observations")):

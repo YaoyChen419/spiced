@@ -1,20 +1,52 @@
-# Recurrent FastTD3: PPO-style single-call sequence memory
+# Recurrent FastTD3 with the PPO Drive frontend
 
-## Scope and retained baseline
+## Architecture and retained algorithm
 
-This change aligns recurrent memory lifecycle with the repository PPO collector.
-Actor and twin Q networks keep independent LSTMs and their ea432f68 widths
-(Actor 256, each Q 512). Encoders, optimizer settings, normalization order,
-distributional TD loss, policy loss, PER settings, n-step reward accumulation,
-target smoothing and target-Q soft updates remain unchanged. Timeout bootstrap
-now deliberately approximates final-state features with the last action-state
-features, following the repository PPO collector's previous-state proxy idea.
-This approximation is not an exact final-observation TD target.
+The continuous-action baseline is ppo-continue. PPO and recurrent FastTD3 now
+share the same DriveEncoder implementation, extracted from ocean/torch.py.
+PPO inherits it with unchanged parameter names, module construction order,
+forward operations and action/value heads. Its LSTMWrapper is unchanged.
 
-Default training still performs two Q updates per 65536 received agent slots,
-with batch size 32768 and one Actor update per two Q updates (nominal UTD=1).
-Replay capacity remains 256. No claim of unchanged upstream FastTD3 architecture
-or complete PPO architecture parity is made.
+The released ego, partner and road branches are Linear -> LayerNorm -> Linear,
+width 64. Road categories use seven-class one-hot; partner/road objects use
+ordinary max pooling. Concatenate three 64-wide features, then GELU ->
+Linear(192,256) -> ReLU. No padding masks, extra features or raw-state shortcut.
+
+```text
+Actor: DriveEncoder -> LSTM(256,256) -> Linear(256,3) -> Tanh
+Critic: DriveEncoder -> LSTM(256,256) -> concatenate current action (259)
+    -> Q1: Linear(259,256) -> ReLU -> Linear(256,101)
+    -> Q2: Linear(259,256) -> ReLU -> Linear(256,101)
+```
+
+Actor and Critic backbones are independent. The twin Q heads are independent;
+both TD losses train the shared Critic backbone through one optimizer. Target Q
+is a complete Critic copy, including its one shared memory, updated by the
+existing Polyak rule. The online Actor supplies target actions as before.
+
+Encoder initialization matches LSTMWrapper's effective gain-1 matrix weights,
+zero biases and unchanged LayerNorm scales. LSTM defaults and LSTM/LSTMCell
+weight sharing remain. The deterministic Actor head retains FastTD3 init_scale;
+Q heads retain its C51 projection rather than PPO's scalar V objective.
+
+This matches feature/memory components, not total model capacity, compute or
+optimizer. PPO shares one backbone between policy and V; FastTD3 retains its
+separate Actor and shared twin-Q Critic, PER, replay, n-step TD, smoothing and
+delayed updates. Loss formulas, collection/update timing and TD support are
+unchanged by this architecture revision; retain experiment overrides separately.
+
+Use environment-scaled inputs directly, matching PPO. Running observation
+normalization must be False; road category integers must remain intact. Network
+LayerNorm remains. No previous action or received reward is appended.
+
+Drive policy input_size=64 and hidden_size=256; RNN input/hidden widths are 256.
+actor_hidden_dim must match that width; critic_hidden_dim is the Q-head width,
+default 256. SimNorm is outside this matched frontend.
+
+New checkpoints store recurrent_architecture=drive_shared_critic_v1 and encoder
+dimensions, used by evaluation to reconstruct the Actor. Legacy recurrent
+checkpoints require their original code and are rejected explicitly here.
+Start a fresh run. PPO state-dict keys remain compatible after extraction.
 
 ## Independent collector memory window
 
@@ -79,12 +111,11 @@ The small CPU topology transfer/packing is performed once per sampled batch, not
 per network or branch position. PackedSequence.batch_sizes remains on CPU.
 
 On delayed policy-update iterations, run the Actor once over the union of current
-and successor histories. Gather current actions with gradients and successor
-actions without gradients from the same recurrent features. Actor weights stay
-unchanged during the intervening Q optimizer step. Recompute online Q features for
-the policy loss after that step; never reuse stale Q features. With 64 Q updates
-and policy_frequency=2 this removes 32 of 416 recurrent forward calls per block.
-This call count is not a measured speedup or a claim of one LSTM call per TD3 update.
+and successor histories. Current actions retain gradients; target actions are
+detached. Recompute Critic features after its optimizer step for the policy loss.
+Each Critic forward computes its backbone once before applying both Q heads.
+Two Q updates plus one Actor update require seven sequence forwards, versus
+twelve before sharing the Critic. This count does not prove a wall-time speedup.
 
 Recurrent replay stores observations once in the ring and only one latest next
 observation per worker/agent. The one-step writer shares that frontier cache;
@@ -96,13 +127,8 @@ dead/masked context. Read only up to n_steps additional observations per segment
 use the frontier cache when the needed observation lies past the latest written
 transition. Short-segment padding must not be mistaken for real history.
 
-Normalization retains the current-then-next masked moment update order and sample
-counts. Compute next statistics on the shared raw history with occurrence weights
-at t + effective_n_steps, retaining repeated next samples without duplicating
-observations. Normalize the combined history once with the final statistics, then
-gather current observations from it. Reduction order can differ in floating point.
-The accepted timeout proxy applies only to network target features; next-statistic
-indices still refer to the observations after the accumulated transitions.
+Running normalization and its replay moment updates are disabled in this matched
+frontend. Raw prefixes and tails feed the shared Drive implementation directly.
 
 Standard evaluation initializes memory once per rollout and then carries it
 through episode boundaries, matching the repository PPO evaluation path.
@@ -127,20 +153,13 @@ normal observations or platform terminal flags. Vehicle dynamics, reward formula
 seed schedules and platform done/truncation behavior are unchanged. The C binding
 must be rebuilt for the independent terminal-buffer interface before running.
 
-Rebuild the C binding after pulling this change:
-
-```bash
-python setup.py build_c --inplace --force
-python -m pufferlib.pufferl train puffer_drive --train.rnn-memory-window-agent-steps 524288
-```
-
-The command uses repository defaults; preserve any previous explicit PER/n-step
-and other experiment overrides separately. Start a fresh run to compare changed
-memory semantics. No long-run learning conclusion follows from source review.
+The earlier independent terminal-buffer revision requires its matching C binding.
+No additional C rebuild is needed specifically for this Python network revision.
+No simulation, dynamics, rewards, environment flags, seeds or data change here.
 
 ## Source basis and review limits
 
-- Repository main: models.LSTMWrapper and pufferl.PuffeRL.evaluate's explicit
+- Repository ppo-continue: Drive, models.LSTMWrapper and pufferl.PuffeRL.evaluate's explicit
   "Truncation bootstrap hack" using the preceding value.
 - [Time Limits in Reinforcement Learning](https://proceedings.mlr.press/v80/pardo18a/pardo18a.pdf)
   motivates bootstrap at external truncation, but does not establish the proxy
@@ -151,7 +170,11 @@ memory semantics. No long-run learning conclusion follows from source review.
 - [PyTorch LSTM](https://docs.pytorch.org/docs/stable/generated/torch.nn.LSTM.html)
   supports dense and packed sequences in one forward call.
 
+- [POMDP Baselines Critic](https://github.com/twni2016/pomdp-baselines/blob/main/policies/models/recurrent_critic.py)
+  supplies the independent Actor/Critic, shared Critic history and twin-head
+  reference. Its extra action/reward inputs and shortcut branches are not copied.
+
 This revision receives source/diff and syntax review only, at the user's request.
 No unit tests, simulator runs, training, GPU benchmark or learning-equivalence
-claim accompanies it. Parameter names and tensor shapes remain compatible with
-existing weights, but the timeout target and normalization snapshot have changed.
+claim accompanies it. The new FastTD3 architecture requires new weights; no learning-equivalence or
+throughput claim accompanies these source checks.

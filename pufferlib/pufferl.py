@@ -1819,7 +1819,7 @@ def resolve_fasttd3_checkpoint_path(args, env_name=""):
 
 def load_fasttd3_policy(args, vecenv, env_name=""):
     from pufferlib.fast_td3 import Actor
-    from pufferlib.fast_td3_recurrent import RecurrentActor
+    from pufferlib.fast_td3_recurrent import RecurrentActor, RECURRENT_ARCHITECTURE
     from pufferlib.fast_td3_utils import EmpiricalNormalization
 
     device = args["train"]["device"]
@@ -1829,7 +1829,15 @@ def load_fasttd3_policy(args, vecenv, env_name=""):
     checkpoint_args = checkpoint["args"]
     actor_state = checkpoint["actor_state_dict"]
     recurrent = checkpoint_args.get("use_rnn", False)
-    n_obs = actor_state["memory.encoder.0.weight" if recurrent else "net.0.weight"].shape[-1]
+    if recurrent:
+        if checkpoint_args.get('recurrent_architecture') != RECURRENT_ARCHITECTURE:
+            raise pufferlib.APIUsageError('Legacy recurrent checkpoint requires its original code version')
+        if checkpoint_args['obs_normalization']:
+            raise pufferlib.APIUsageError('Drive recurrent checkpoints must use PPO raw observation inputs')
+        encoder_config = checkpoint_args['drive_encoder']
+        n_obs = encoder_config['observation_size']
+    else:
+        n_obs = actor_state['net.0.weight'].shape[-1]
     n_act = actor_state["fc_mu.0.weight"].shape[0]
     if vecenv.single_action_space.dtype != np.float32:
         raise pufferlib.APIUsageError("FastTD3 requires a continuous float32 action space")
@@ -1851,6 +1859,7 @@ def load_fasttd3_policy(args, vecenv, env_name=""):
         sim_type=checkpoint_args["sim_type"],
         sim_dimension=checkpoint_args["sim_dimension"],
         seq_len=checkpoint_args["actor_seq_len"],
+        **({'encoder_config': encoder_config} if recurrent else {}),
         device=device,
     )
     actor.load_state_dict(actor_state)
