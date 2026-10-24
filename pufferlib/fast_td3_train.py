@@ -857,10 +857,11 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     memory_by_id = (torch.zeros(vecenv.num_agents, actor.hidden_size, device=device),
                     torch.zeros(vecenv.num_agents, actor.hidden_size, device=device)) if use_rnn else None
     collection_slots = 0
+    collection_steps = np.zeros(num_workers, dtype=np.int64)
     memory_reset_pending = np.zeros(num_workers, dtype=bool)
-    if use_rnn and (args.rnn_memory_window_agent_steps < args.num_envs
-                    or args.rnn_memory_window_agent_steps % args.num_envs):
-        raise pufferlib.APIUsageError('PPO memory window must be a positive multiple of the observation batch')
+    if use_rnn and (args.rnn_memory_window_agent_steps < agents_per_worker * args.per_sequence_length
+                    or args.rnn_memory_window_agent_steps % (agents_per_worker * args.per_sequence_length)):
+        raise pufferlib.APIUsageError('PPO memory window must contain complete worker sequence fragments')
     dones = None
     pbar = tqdm.tqdm(total=args.total_timesteps, initial=global_step)
     run_start_time = time.time()
@@ -943,17 +944,24 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 actions = actions.clone()
             noise_scales_by_id[current_ids] = actor_detach.noise_scales
 
-        next_obs, rewards, dones, infos = envs.step(actions.float())
         if use_rnn:
-            collection_slots += obs.shape[0]
-            if collection_slots == args.rnn_memory_window_agent_steps:
-                collection_slots = 0
-                for state in memory_by_id:
-                    state.zero_()
-                envs.agent_dead.fill(False)
-                # A late worker still owns its outstanding old-window action.
-                # Mark its boundary only after that transition has been received.
-                memory_reset_pending.fill(True)
+            # PPO closes its collection window by completed BPTT rows, not raw recv count.
+            action_workers = envs.agent_ids[::agents_per_worker] // agents_per_worker
+            collection_steps[action_workers] += 1
+            finished = collection_steps == args.per_sequence_length
+            collection_slots += int(finished.sum()) * agents_per_worker * args.per_sequence_length
+            collection_steps[finished] = 0
+            reset_memory = collection_slots >= args.rnn_memory_window_agent_steps
+        next_obs, rewards, dones, infos = envs.step(actions.float())
+        if use_rnn and reset_memory:
+            collection_slots = 0
+            collection_steps.fill(0)
+            for state in memory_by_id:
+                state.zero_()
+            envs.agent_dead.fill(False)
+            # A late worker still owns its outstanding old-window action.
+            # Mark its boundary only after that transition has been received.
+            memory_reset_pending.fill(True)
         previous = infos["transition"]
         if previous is None:
             obs = next_obs

@@ -12,10 +12,13 @@ Training fragments start from zero, as in the PPO LSTMWrapper.
 FP32 follows PPO: matmul high, no extra cuDNN TF32 override, benchmark enabled.
 Running observation normalization is off; the encoder's LayerNorm is retained.
 
-Collection clears all h/c at each 524288-observation PPO window, independently of
+Collection clears all h/c after completed 32-step BPTT rows reach the PPO
+524288-observation collection batch, independently of
 TD3 learning starts, updates and learning interval. Episode flags do not clear h/c.
 Evaluation starts at zero and carries memory, as does PPO evaluation.
-The window is counted by observations processed, including masked/dead context.
+Like PPO's full_rows counter, only completed rows advance the window count;
+unfinished worker rows are discarded at the next window start. Context includes
+masked/dead observations. Raw recv counting is not used as a substitute.
 Late asynchronous workers' outstanding actions still belong to the old window:
 their replay boundary is marked after that transition arrives, before their next
 zero-state action. There are no epoch tags or episode-specific memory heuristics.
