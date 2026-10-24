@@ -54,9 +54,10 @@ Step 2 directly reuses native DistributionalQNetwork heads, with H=256:
 259 -> 256 -> 128 -> 64 -> 101. This removes the duplicate custom head class.
 Each head has 114277 parameters. Step 3 restores native independent Q networks:
 Q1 and Q2 each own a Drive256/LSTM256 and head; Critic total is 1410250.
-The shared-trunk commit remains available as a later ablation, not the mainline.
+The shared-trunk commit is an implementation reference; a later ablation must
+change sharing alone on the same final component and support settings.
 Actor weights are separate; all three online memory encoders use the same supplied
-components. Default two-Q/one-actor block has 12 LSTM sequence calls after actor
+components. Default two-critic-update/one-actor-update block has 12 LSTM sequence calls after actor
 reuse (2 Actor, 6 online Q, 4 target Q). Distinct Q parameters require distinct
 forwards; these are not repeated computations of the same network.
 Actor: Drive256 -> LSTM256 -> Linear(256,3) -> Tanh.
@@ -89,3 +90,29 @@ used as a hard support limit because timeouts still bootstrap.
 Training resume rejects mismatched support/atom counts, head width, memory window
 or architecture metadata; an old q_support buffer must not overwrite a new range.
 No UTD, learning rate, replay capacity, reward or environment adjustment is made.
+
+## Final compute/interface review
+
+Recurrent return length remains exactly one; no unused n-step replay machinery is
+added. Each sampled fragment can end at a memory boundary but cannot contain one,
+so history preparation reads one reset marker per fragment (not T+1 markers).
+Only three metadata columns cross to the host per fragment for packing.
+PyTorch default auto-dynamic compilation handles changing packed token counts;
+globally forcing every feature dimension dynamic is avoided. C51 projection,
+clipped double-Q selection, delayed actor schedule and Polyak rule remain native.
+No unused JAX imports, extra normalization, dead schedulers or full next-observation
+ring remain on this recurrent path. Invalid observations needed for later history
+are context, not loss samples. Distinct twin encoders are an intentional algorithm
+cost. Old component/shape/support checkpoints are rejected explicitly.
+
+## Native sample-based UTD
+
+Use U * B / N, not U alone. Native B=32768 and policy delay=2.
+HumanoidBench 2*32768/128=512 (Actor256); Playground 2*32768/1024=64
+(Actor32); IsaacLab 2*32768/4096=16 (Actor8); Isaac locomotion
+4*32768/4096=32 (Actor16); Go1 8*32768/1024=256 (Actor128).
+This branch retains 2*32768/65536=1 (Actor0.5), ignoring validity masks in this
+nominal convention. CLI interval16384 would give 4/2; it is not changed here.
+Reference: https://github.com/younggyoseo/FastTD3/blob/main/fast_td3/hyperparams.py
+The final two packed layouts and critic-only compiled iteration passed on tiny
+CUDA inputs. No simulator, throughput or learning benchmark was run.

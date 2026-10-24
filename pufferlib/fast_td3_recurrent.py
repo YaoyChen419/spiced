@@ -10,7 +10,7 @@ from torch.nn.utils.rnn import PackedSequence, pack_padded_sequence
 from pufferlib.fast_td3 import Actor, Critic, DistributionalQNetwork
 from pufferlib.drive_encoder import DriveEncoder
 
-RECURRENT_ARCHITECTURE = 'drive_independent_q256_ppo_memory_v4'
+RECURRENT_ARCHITECTURE = 'drive_independent_q256_ppo_memory_v5'
 
 def drive_memory(encoder_config, device):
     encoder = DriveEncoder(**encoder_config)
@@ -67,7 +67,7 @@ def sequence_features(memory, data, successor=False):
 
 
 def replay_successor_history(replay, anchors, data, include_current=False):
-    """Reuse sampled raw prefixes; read only the n-step tail from replay.
+    """Reuse sampled raw prefixes; read only the one-step tail from replay.
 
     Timeouts use the accepted preceding-state proxy. Drive consumes raw,
     environment-scaled observations, including integer road categories.
@@ -89,7 +89,7 @@ def replay_successor_history(replay, anchors, data, include_current=False):
     agents = anchors % replay.agents
     starts = anchors // replay.agents % replay.capacity
     available = (replay.latest_slots[workers] - starts) % replay.capacity + 1
-    tail_offsets = segment_lengths[:, None] + torch.arange(replay.n_steps, device=anchors.device)
+    tail_offsets = segment_lengths[:, None] + torch.arange(1, device=anchors.device)
     tail_times = (starts[:, None] + torch.minimum(tail_offsets, available[:, None] - 1)) % replay.capacity
     rows, columns = workers[:, None], agents[:, None]
     tail = replay.storage['observations'][rows, tail_times, columns]
@@ -97,17 +97,14 @@ def replay_successor_history(replay, anchors, data, include_current=False):
     tail = torch.where((tail_offsets < available[:, None])[..., None], tail, frontier[:, None])
     raw_current = data['observations'].reshape(*steps.shape, -1)
     observations = torch.cat((raw_current, raw_current.new_zeros(
-        raw_current.shape[0], replay.n_steps, raw_current.shape[-1],
+        raw_current.shape[0], 1, raw_current.shape[-1],
     )), dim=1)
     observations.scatter_(1, tail_offsets[..., None].expand_as(tail), tail)
-    history_offsets = torch.arange(length + replay.n_steps, device=anchors.device)
-    previous_times = (starts[:, None] + torch.minimum(
-        (history_offsets - 1).clamp_min(0), available[:, None] - 1,
-    )) % replay.capacity
-    resets = replay.memory_ends[rows, previous_times, columns]
-    resets[:, 0] = False
-    # One host topology transfer per batch, shared by Actor and target Qs.
-    topology = torch.cat((lengths[:, None], segment_lengths[:, None], resets.long()), dim=1).cpu()
+    # record/end_memory ensure a fragment cannot contain an internal window reset.
+    # Only its successor tail may reset: read one marker, not all T+1 markers.
+    end_times = (starts + segment_lengths - 1) % replay.capacity
+    window_ends = replay.memory_ends[workers, end_times, agents]
+    topology = torch.stack((lengths, segment_lengths, window_ends.long()), dim=1).cpu()
     # Pack short current fragments too; do not encode/unroll padded observations.
     current_lengths = topology[:, 1]
     if not bool((current_lengths == length).all()):
@@ -122,7 +119,10 @@ def replay_successor_history(replay, anchors, data, include_current=False):
         data['_current_indices'] = inverse_current[current_offsets + current_indices]
     lengths_cpu = topology[:, 0]
     width = int(lengths_cpu.max())
-    resets_cpu = topology[:, 2:width + 2].bool()
+    resets_cpu = torch.zeros(raw_current.shape[0], width, dtype=torch.bool)
+    tail_resets = topology[:, 2].bool() & (current_lengths < width)
+    reset_rows = tail_resets.nonzero().flatten()
+    resets_cpu[reset_rows, current_lengths[reset_rows]] = True
     observations = observations[:, :width]
     if bool((lengths_cpu == width).all()) and not bool(resets_cpu.any()):
         row_offsets = torch.arange(observations.shape[0], device=anchors.device)[:, None] * width

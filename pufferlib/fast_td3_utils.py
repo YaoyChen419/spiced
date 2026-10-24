@@ -141,6 +141,8 @@ class SimpleReplayBuffer(nn.Module):
 
     @torch.no_grad()
     def sample(self, batch_size: int, out: Optional[TensorDict] = None):
+        if self.latest_next_observations is not None:
+            raise ValueError('Compact recurrent replay must be sampled through PrioritizedReplay')
         # we will sample n_env * batch_size transitions
         if out is not None and (
             self.n_steps != 1 or self.asymmetric_obs or self.valid.device.type != "cpu"
@@ -453,7 +455,6 @@ class PrioritizedReplay:
     def __init__(self, workers, agents, capacity, n_obs, n_act, device, alpha, eps, length=1,
                  keep_episode_memory=False):
         self.keep_episode_memory = keep_episode_memory
-        self.n_steps = 1
         shape = (workers, capacity, agents)
         self.storage = {
             name: torch.zeros((*shape, *features), device=device, dtype=dtype)

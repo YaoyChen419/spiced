@@ -780,10 +780,12 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             graph_update_main = torch.compile(update_main, mode="reduce-overhead", dynamic=False)
             graph_update_pol = torch.compile(update_pol, mode="reduce-overhead", dynamic=False)
         compile_mode = "default" if use_cuda_graphs or use_rnn else args.compile_mode
-        update_main = torch.compile(update_main, mode=compile_mode, dynamic=not use_rnn)
-        update_pol = torch.compile(update_pol, mode=compile_mode, dynamic=not use_rnn)
+        # Packed token counts vary; PyTorch auto-dynamic specializes only dimensions
+        # that change, keeping feature/head widths static.
+        update_main = torch.compile(update_main, mode=compile_mode, dynamic=None if use_rnn else True)
+        update_pol = torch.compile(update_pol, mode=compile_mode, dynamic=None if use_rnn else True)
         if use_rnn:
-            prepare_actor_actions = torch.compile(prepare_actor_actions, mode=compile_mode, dynamic=not use_rnn)
+            prepare_actor_actions = torch.compile(prepare_actor_actions, mode=compile_mode, dynamic=None if use_rnn else True)
         policy = torch.compile(
             policy, mode="reduce-overhead" if use_cuda_graphs else None, dynamic=False
         )
