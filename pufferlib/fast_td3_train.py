@@ -480,7 +480,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     qnet = critic_cls(**critic_kwargs)
     if use_rnn:
         qnet_target = copy.deepcopy(qnet).eval()
-        qnet_target.memory.lstm.flatten_parameters()
+        for q in (qnet_target.qnet1, qnet_target.qnet2):
+            q.memory.lstm.flatten_parameters()
     else:
         qnet_target = critic_cls(**critic_kwargs)
         qnet_target.load_state_dict(qnet.state_dict())

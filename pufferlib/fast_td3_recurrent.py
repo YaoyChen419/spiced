@@ -10,7 +10,7 @@ from torch.nn.utils.rnn import PackedSequence, pack_padded_sequence
 from pufferlib.fast_td3 import Actor, Critic, DistributionalQNetwork
 from pufferlib.drive_encoder import DriveEncoder
 
-RECURRENT_ARCHITECTURE = 'drive_shared_q256_ppo_memory_v3'
+RECURRENT_ARCHITECTURE = 'drive_independent_q256_ppo_memory_v4'
 
 def drive_memory(encoder_config, device):
     encoder = DriveEncoder(**encoder_config)
@@ -212,23 +212,26 @@ class RecurrentCritic(Critic):
             raise ValueError('PPO-aligned Drive recurrence does not use SimNorm')
         if n_obs != encoder_config['observation_size']:
             raise ValueError('Critic observations must match the Drive encoder')
-        self.memory = drive_memory(encoder_config, device)
-        head_args = dict(n_obs=self.memory.hidden_size, n_act=n_act, hidden_dim=hidden_dim,
+        head_args = dict(n_obs=encoder_config['hidden_size'], n_act=n_act, hidden_dim=hidden_dim,
                          num_atoms=num_atoms, v_min=v_min, v_max=v_max, device=device,
                          sim_type=sim_type, sim_dimension=sim_dimension, seq_len=seq_len)
         self.qnet1 = DistributionalQNetwork(**head_args)
         self.qnet2 = DistributionalQNetwork(**head_args)
+        for q in (self.qnet1, self.qnet2):
+            q.memory = drive_memory(encoder_config, device)
         self.register_buffer('q_support', torch.linspace(v_min, v_max, num_atoms, device=device))
         self.device = device
 
     def sequence_values(self, data, actions, successor=False):
-        features = sequence_features(self.memory, data, successor).flatten(0, 1)
-        return self.qnet1(features, actions), self.qnet2(features, actions)
+        first = sequence_features(self.qnet1.memory, data, successor).flatten(0, 1)
+        second = sequence_features(self.qnet2.memory, data, successor).flatten(0, 1)
+        return self.qnet1(first, actions), self.qnet2(second, actions)
 
     def sequence_projection(self, data, actions, rewards, bootstrap, discount):
-        features = sequence_features(self.memory, data, successor=True).flatten(0, 1)
-        first = self.qnet1.projection(features, actions, rewards, bootstrap, discount, self.q_support, self.device)
-        second = self.qnet2.projection(features, actions, rewards, bootstrap, discount, self.q_support, self.device)
+        first = sequence_features(self.qnet1.memory, data, successor=True).flatten(0, 1)
+        second = sequence_features(self.qnet2.memory, data, successor=True).flatten(0, 1)
+        first = self.qnet1.projection(first, actions, rewards, bootstrap, discount, self.q_support, self.device)
+        second = self.qnet2.projection(second, actions, rewards, bootstrap, discount, self.q_support, self.device)
         return first, second
 
     def forward(self, observations, actions):

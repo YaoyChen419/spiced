@@ -49,8 +49,13 @@ Rebuild the Drive extension before deployment. No simulator run was performed.
 
 Step 2 directly reuses native DistributionalQNetwork heads, with H=256:
 259 -> 256 -> 128 -> 64 -> 101. This removes the duplicate custom head class.
-Each head has 114277 parameters; shared Critic total is 819402.
-Sharing is changed separately in the next commit; support tuning is separate.
+Each head has 114277 parameters. Step 3 restores native independent Q networks:
+Q1 and Q2 each own a Drive256/LSTM256 and head; Critic total is 1410250.
+The shared-trunk commit remains available as a later ablation, not the mainline.
+Actor weights are separate; all three online memory encoders use the same supplied
+components. Default two-Q/one-actor block has 12 LSTM sequence calls after actor
+reuse (2 Actor, 6 online Q, 4 target Q). Distinct Q parameters require distinct
+forwards; these are not repeated computations of the same network.
 Actor: Drive256 -> LSTM256 -> Linear(256,3) -> Tanh.
 Checkpoints from older component contracts are rejected; start a fresh run.
 No extra previous action/reward inputs, raw-state shortcuts, burn-in, auxiliary
