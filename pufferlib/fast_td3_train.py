@@ -47,8 +47,7 @@ from pufferlib.fast_td3_utils import (
 from pufferlib.drive_encoder import drive_encoder_config
 from pufferlib.fast_td3_recurrent import RecurrentActor, RecurrentCritic, RECURRENT_ARCHITECTURE
 
-torch.set_float32_matmul_precision("highest")
-torch.backends.cudnn.allow_tf32 = False
+torch.set_float32_matmul_precision("high")
 
 
 def _collect_environment_stats(stats, infos):

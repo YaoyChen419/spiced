@@ -5,7 +5,7 @@
 Base commit: 6ba3927b876a21565ac35a2797480e5eb5371154.
 This branch changes the network frontend and Q heads only, together with the
 required raw-input configuration and checkpoint loading metadata. Follow-up
-cleanup uses strict FP32 and removes redundant actor passes and inactive setup.
+cleanup uses SPiCED-aligned FP32 and removes redundant actor passes and inactive setup.
 Replay, one-step targets, collector memory resets, update timing, PER, target
 updates and timeout final-observation bootstrapping retain the base code.
 No later ftLSTM replay, packed-history or collection-window changes are imported.
@@ -77,8 +77,12 @@ error was 1.12e-8; checkpoint output error was zero. Predicted parameter counts
 Actual fixed-shape torch.compile critic/actor updates completed with finite losses.
 No simulator run, training benchmark or learning-performance claim.
 
-Precision: amp=False, matmul highest, cuDNN TF32 disabled in training and FP32
-checkpoint evaluation. Unused JAX/XLA imports/settings have been removed.
+Precision follows SPiCED PPO: FP32 operations (amp=False), matmul high, and
+no additional cuDNN TF32 override in training or checkpoint evaluation. Unused JAX/XLA imports/settings have been removed.
 Target deepcopy is followed by one LSTM flatten_parameters() to avoid per-pass
 cuDNN weight compaction. Dynamic-shape backward compilation failed in local
 PyTorch 2.13; fixed sequence/batch shapes compile correctly with dynamic=False.
+
+The tiny strict-FP32 results above predate precision alignment; they are not
+measurements of the restored high/TF32-eligible runtime. No extra model-capacity,
+input, normalization, or LSTM stabilizer changes accompany precision alignment.
