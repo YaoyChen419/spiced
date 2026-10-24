@@ -4,7 +4,8 @@
 
 Base commit: 6ba3927b876a21565ac35a2797480e5eb5371154.
 This branch changes the network frontend and Q heads only, together with the
-required raw-input configuration and checkpoint loading metadata.
+required raw-input configuration and checkpoint loading metadata. Follow-up
+cleanup uses strict FP32 and removes redundant actor passes and inactive setup.
 Replay, one-step targets, collector memory resets, update timing, PER, target
 updates and timeout final-observation bootstrapping retain the base code.
 No later ftLSTM replay, packed-history or collection-window changes are imported.
@@ -32,8 +33,10 @@ Base critic update: actor successor 1 + target Q histories 2 + online Q historie
 Base actor update: actor current 1 + online Q histories 2 = 3.
 Default two critic updates and one actor update therefore use 13 sequence calls.
 This branch shares each pair of Q histories: 3 per critic update, 2 per actor
-update, or 8 per default two-update block. Counts exclude backward kernels.
-Actor current/successor passes remain separate as in the baseline.
+update, or 8 before actor-pass reuse. Reusing the actor prefix/successor pass reduces
+this to 7 per default two-update block. Counts exclude backward kernels.
+Actor current/successor outputs share one history pass. The target actions are
+detached; current actions retain their graph across the critic optimizer step.
 
 The one-step successor tensor [o0, next(o0), ..., next(oT-1)] and shifted output
 are aligned inside a contiguous fragment. Stored final observations supply timeout
@@ -59,10 +62,23 @@ LSTM/LSTMCell parameters and zero-state fused sequence-training functionality.
 The previous documentation's 32-step collector reset and extra tail-cell claims
 did not match the actual baseline code and have been removed.
 
-Baseline redundant full next-observation storage/gather, repeated actor passes and
-unused symmetric critic normalizer remain outside this network-only comparison.
+Full next-observation storage/gather is retained to reconstruct the exact one-step
+T+1 history including saved final observations. Repeated actor history passes and
+the unused symmetric critic normalizer have been removed. Constant-LR schedulers
+and Identity normalization compilation are skipped.
 No runtime speed or convergence claim follows from this static review.
 
 ## Review limits
 
-Only source/AST/configuration/diff review; no tests, training or simulator runs.
+CUDA FP32 checks used two four-step sequences and actual model, replay, update
+and checkpoint loader code. Cell/sequence max error was 1.49e-7; actor reuse max
+error was 1.12e-8; checkpoint output error was zero. Predicted parameter counts
+(Actor 591619, Critic 907466), output shapes and seven LSTM calls matched.
+Actual fixed-shape torch.compile critic/actor updates completed with finite losses.
+No simulator run, training benchmark or learning-performance claim.
+
+Precision: amp=False, matmul highest, cuDNN TF32 disabled in training and FP32
+checkpoint evaluation. Unused JAX/XLA imports/settings have been removed.
+Target deepcopy is followed by one LSTM flatten_parameters() to avoid per-pass
+cuDNN weight compaction. Dynamic-shape backward compilation failed in local
+PyTorch 2.13; fixed sequence/batch shapes compile correctly with dynamic=False.

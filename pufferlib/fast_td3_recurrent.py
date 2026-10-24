@@ -1,7 +1,7 @@
 """Drive/LSTM networks on the unchanged 6ba3927b one-step replay path.
 
 Collection carries episode memory; replay starts each segment from zero.
-See docs/src/fasttd3_lstm.md for this inherited context mismatch.
+See docs/src/fasttd3_lstm.md for comparison with PPO memory initialization.
 """
 import torch
 from torch import nn
@@ -87,6 +87,13 @@ class RecurrentActor(Actor):
     def sequence(self, data, successor=False):
         features = sequence_features(self.memory, data, successor)
         return self.decode(features.flatten(0, 1))
+
+    def replay_actions(self, data, update_actor):
+        features = self.memory.sequence(data['_successor_states'])
+        current = self.decode(features[:, :-1].flatten(0, 1)) if update_actor else None
+        with torch.no_grad():
+            successor = self.decode(features[:, 1:].detach().flatten(0, 1))
+        return current, successor
 
     def explore(self, obs, state, dones=None, has_dones=None):
         if dones is not None and has_dones:

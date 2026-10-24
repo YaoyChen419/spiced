@@ -1829,6 +1829,9 @@ def load_fasttd3_policy(args, vecenv, env_name=""):
 
     checkpoint = torch.load(load_path, map_location=device, weights_only=False)
     checkpoint_args = checkpoint["args"]
+    if not checkpoint_args.get('amp', False):
+        torch.set_float32_matmul_precision('highest')
+        torch.backends.cudnn.allow_tf32 = False
     actor_state = checkpoint["actor_state_dict"]
     recurrent = checkpoint_args.get("use_rnn", False)
     if recurrent:

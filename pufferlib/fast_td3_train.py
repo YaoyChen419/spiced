@@ -7,8 +7,6 @@ if sys.platform != "darwin":
     os.environ["MUJOCO_GL"] = "egl"
 else:
     os.environ["MUJOCO_GL"] = "glfw"
-os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
-os.environ["JAX_DEFAULT_MATMUL_PRECISION"] = "highest"
 
 import copy
 import random
@@ -49,12 +47,8 @@ from pufferlib.fast_td3_utils import (
 from pufferlib.drive_encoder import drive_encoder_config
 from pufferlib.fast_td3_recurrent import RecurrentActor, RecurrentCritic, RECURRENT_ARCHITECTURE
 
-torch.set_float32_matmul_precision("high")
-
-try:
-    import jax.numpy as jnp
-except ImportError:
-    pass
+torch.set_float32_matmul_precision("highest")
+torch.backends.cudnn.allow_tf32 = False
 
 
 def _collect_environment_stats(stats, infos):
@@ -329,14 +323,12 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         n_critic_obs = n_obs
     action_low, action_high = -1.0, 1.0
 
-    if args.obs_normalization:
-        obs_normalizer = EmpiricalNormalization(shape=n_obs, device=device)
-        critic_obs_normalizer = EmpiricalNormalization(
-            shape=n_critic_obs, device=device
-        )
-    else:
-        obs_normalizer = nn.Identity()
-        critic_obs_normalizer = nn.Identity()
+    obs_normalizer = (EmpiricalNormalization(shape=n_obs, device=device)
+                      if args.obs_normalization else nn.Identity())
+    critic_obs_normalizer = None
+    if envs.asymmetric_obs:
+        critic_obs_normalizer = (EmpiricalNormalization(shape=n_critic_obs, device=device)
+                                 if args.obs_normalization else nn.Identity())
 
     if args.reward_normalization:
         if env_type in ["mtbench"]:
@@ -486,6 +478,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     qnet = critic_cls(**critic_kwargs)
     if use_rnn:
         qnet_target = copy.deepcopy(qnet).eval()
+        qnet_target.memory.lstm.flatten_parameters()
     else:
         qnet_target = critic_cls(**critic_kwargs)
         qnet_target.load_state_dict(qnet.state_dict())
@@ -503,17 +496,17 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         fused=device.type == "cuda",
     )
 
-    # Add learning rate schedulers
+    # Constant rates need no scheduler or scheduler.step() calls.
     q_scheduler = optim.lr_scheduler.CosineAnnealingLR(
         q_optimizer,
         T_max=args.total_timesteps,
         eta_min=torch.tensor(args.critic_learning_rate_end, device=device),
-    )
+    ) if args.critic_learning_rate != args.critic_learning_rate_end else None
     actor_scheduler = optim.lr_scheduler.CosineAnnealingLR(
         actor_optimizer,
         T_max=args.total_timesteps,
         eta_min=torch.tensor(args.actor_learning_rate_end, device=device),
-    )
+    ) if args.actor_learning_rate != args.actor_learning_rate_end else None
 
     # Each PufferLib worker owns continuous trajectories for its agent IDs.
     num_workers = getattr(vecenv, "num_workers", 1)
@@ -607,6 +600,10 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
         return evaluator.collect_stats()
 
+    def prepare_actor_actions(data, update_actor):
+        with autocast(device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled):
+            return actor.replay_actions(data, update_actor)
+
     def update_main(data):
         logs_dict = {}
         with autocast(
@@ -635,7 +632,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             )
 
             with torch.no_grad():
-                next_actions = actor.sequence(data, successor=True) if use_rnn else actor(next_observations)
+                next_actions = data["_next_actions"] if use_rnn else actor(next_observations)
                 next_state_actions = (next_actions + clipped_noise).clamp(
                     action_low, action_high
                 )
@@ -726,7 +723,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 else data["observations"]
             )
 
-            actions = actor.sequence(data) if use_rnn else actor(data["observations"])
+            actions = data["_actor_actions"] if use_rnn else actor(data["observations"])
             qf1, qf2 = (qnet.sequence_values(data, actions) if use_rnn else qnet(critic_observations, actions))
             qf1_value = qnet.get_value(F.softmax(qf1, dim=1))
             qf2_value = qnet.get_value(F.softmax(qf2, dim=1))
@@ -778,21 +775,29 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             graph_update_main = torch.compile(update_main, mode="reduce-overhead", dynamic=False)
             graph_update_pol = torch.compile(update_pol, mode="reduce-overhead", dynamic=False)
         compile_mode = "default" if use_cuda_graphs or use_rnn else args.compile_mode
-        update_main = torch.compile(update_main, mode=compile_mode, dynamic=True)
-        update_pol = torch.compile(update_pol, mode=compile_mode, dynamic=True)
+        update_main = torch.compile(update_main, mode=compile_mode, dynamic=not use_rnn)
+        update_pol = torch.compile(update_pol, mode=compile_mode, dynamic=not use_rnn)
+        if use_rnn:
+            prepare_actor_actions = torch.compile(prepare_actor_actions, mode=compile_mode, dynamic=not use_rnn)
         policy = torch.compile(
             policy, mode="reduce-overhead" if use_cuda_graphs else None, dynamic=False
         )
-        normalize_obs = torch.compile(obs_normalizer.forward, mode=None, dynamic=True)
+        normalize_obs = (torch.compile(obs_normalizer.forward, mode=None, dynamic=True)
+                         if args.obs_normalization else obs_normalizer.forward)
         if use_segments and args.obs_normalization:
             obs_normalizer.update_masked = torch.compile(obs_normalizer.update_masked, dynamic=True)
-        normalize_critic_obs = torch.compile(critic_obs_normalizer.forward, mode=None, dynamic=True)
+        normalize_critic_obs = None
+        if critic_obs_normalizer is not None:
+            normalize_critic_obs = (torch.compile(critic_obs_normalizer.forward, mode=None, dynamic=True)
+                                    if args.obs_normalization else critic_obs_normalizer.forward)
         if args.reward_normalization:
             update_stats = torch.compile(reward_normalizer.update_stats, mode=None, dynamic=True)
-        normalize_reward = torch.compile(reward_normalizer.forward, mode=None, dynamic=True)
+        normalize_reward = (torch.compile(reward_normalizer.forward, mode=None, dynamic=True)
+                            if args.reward_normalization else reward_normalizer.forward)
     else:
         normalize_obs = obs_normalizer.forward
-        normalize_critic_obs = critic_obs_normalizer.forward
+        normalize_critic_obs = (critic_obs_normalizer.forward
+                                if critic_obs_normalizer is not None else None)
         if args.reward_normalization:
             update_stats = reward_normalizer.update_stats
         normalize_reward = reward_normalizer.forward
@@ -821,9 +826,10 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             raise pufferlib.APIUsageError('Checkpoint architecture differs; start a fresh run')
         actor.load_state_dict(torch_checkpoint["actor_state_dict"])
         obs_normalizer.load_state_dict(torch_checkpoint["obs_normalizer_state"])
-        critic_obs_normalizer.load_state_dict(
-            torch_checkpoint["critic_obs_normalizer_state"]
-        )
+        if critic_obs_normalizer is not None:
+            critic_obs_normalizer.load_state_dict(
+                torch_checkpoint["critic_obs_normalizer_state"]
+            )
         qnet.load_state_dict(torch_checkpoint["qnet_state_dict"])
         qnet_target.load_state_dict(torch_checkpoint["qnet_target_state_dict"])
         global_step = torch_checkpoint["global_step"]
@@ -1092,6 +1098,11 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 else:
                     data["next"]["rewards"] = normalize_reward(raw_rewards)
 
+                update_actor = (
+                    i % args.policy_frequency == 1
+                    if args.num_updates > 1
+                    else global_step % args.policy_frequency == 0
+                )
                 graph_update = use_cuda_graphs and data.numel() == full_batch_size
                 if graph_update:
                     mark_step()
@@ -1102,6 +1113,9 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     current = data["observations"].reshape(-1, args.per_sequence_length, n_obs)
                     successors = data["next"]["observations"].reshape_as(current)
                     data["_successor_states"] = torch.cat((current[:, :1], successors), dim=1)
+                    # Actor weights are unchanged by the intervening critic step.
+                    with torch.set_grad_enabled(update_actor):
+                        data["_actor_actions"], data["_next_actions"] = prepare_actor_actions(data, update_actor)
 
                 # LeanRL-style updates return detached metrics instead of mutating a log input.
                 metrics = (graph_update_main if graph_update else update_main)(data)
@@ -1112,11 +1126,6 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     key: value.clone() if graph_update else value
                     for key, value in metrics.items()
                 })
-                update_actor = (
-                    i % args.policy_frequency == 1
-                    if args.num_updates > 1
-                    else global_step % args.policy_frequency == 0
-                )
                 if update_actor:
                     qnet.requires_grad_(False)
                     metrics = (graph_update_pol if graph_update else update_pol)(data)
@@ -1126,6 +1135,9 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     })
                     qnet.requires_grad_(True)
 
+                if use_rnn:
+                    data.pop("_actor_actions")
+                    data.pop("_next_actions")
                 soft_update(qnet, qnet_target, args.tau)
 
             if next_checkpoint_step is not None and agent_steps >= next_checkpoint_step:
@@ -1190,8 +1202,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                     "environment/perc_transitions_used": (
                         interval_valid / interval_received if interval_received else 0.0
                     ),
-                    "critic_lr": q_scheduler.get_last_lr()[0],
-                    "actor_lr": actor_scheduler.get_last_lr()[0],
+                    "critic_lr": q_optimizer.param_groups[0]["lr"].item(),
+                    "actor_lr": actor_optimizer.param_groups[0]["lr"].item(),
                     **logs,
                 }
                 logger.log(logs, step=agent_steps)
@@ -1203,8 +1215,10 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
                 last_log_agent_steps = agent_steps
 
         global_step += 1
-        actor_scheduler.step()
-        q_scheduler.step()
+        if actor_scheduler is not None:
+            actor_scheduler.step()
+        if q_scheduler is not None:
+            q_scheduler.step()
         pbar.update(1)
 
     final_path = save_checkpoint()
@@ -1217,8 +1231,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         "SPS": (agent_steps - last_log_agent_steps) / (now - last_log_time),
         "agent_steps": agent_steps,
         "uptime": now - run_start_time,
-        "critic_lr": q_scheduler.get_last_lr()[0],
-        "actor_lr": actor_scheduler.get_last_lr()[0],
+        "critic_lr": q_optimizer.param_groups[0]["lr"].item(),
+        "actor_lr": actor_optimizer.param_groups[0]["lr"].item(),
     })
     if interval_received:
         final_logs["environment/perc_transitions_used"] = interval_valid / interval_received
