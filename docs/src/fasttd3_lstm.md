@@ -1,7 +1,7 @@
 # Recurrent FastTD3 with SPiCED components
 
 Base: `6ba3927b876a21565ac35a2797480e5eb5371154`.
-Branch: `codex/ftlstm-6ba-drive-q256`.
+Branch: `codex/ftlstm-shared-q256` (ablation from `191138a5`).
 
 ## Component contract
 
@@ -52,14 +52,20 @@ Rebuild the Drive extension before deployment. No simulator run was performed.
 
 Step 2 directly reuses native DistributionalQNetwork heads, with H=256:
 259 -> 256 -> 128 -> 64 -> 101. This removes the duplicate custom head class.
-Each head has 114277 parameters. Step 3 restores native independent Q networks:
-Q1 and Q2 each own a Drive256/LSTM256 and head; Critic total is 1410250.
-The shared-trunk commit is an implementation reference; a later ablation must
-change sharing alone on the same final component and support settings.
-Actor weights are separate; all three online memory encoders use the same supplied
-components. Default two-critic-update/one-actor-update block has 12 LSTM sequence calls after actor
-reuse (2 Actor, 6 online Q, 4 target Q). Distinct Q parameters require distinct
-forwards; these are not repeated computations of the same network.
+Each head has 114277 parameters. Q1/Q2 share one Drive256/LSTM256;
+the two distributional heads remain independent. Critic total is 819402,
+versus 1410250 for the independent-trunk reference at 191138a5.
+Actor owns its separate Drive256/LSTM256. Target Critic owns a separate copy
+of the shared trunk and both heads. Both Q losses train the shared trunk;
+optimizer and Polyak iteration visit each shared Parameter once.
+Default two-critic-update/one-actor-update block has 7 LSTM sequence calls:
+2 Actor, 3 online Critic, 2 target Critic. Features are shared within a
+forward, never cached across a critic optimizer step.
+Replay, memory lifecycle, support, update schedule and defaults match 191138a5.
+AMP remains off by default. Enable BF16 with --train.amp True (amp_dtype=bf16
+is already the default). Parameters/replay and explicit FP32 numerical paths
+remain FP32. Changing both sharing and precision is a throughput experiment,
+not a single-factor learning comparison. Start a fresh training run.
 Actor: Drive256 -> LSTM256 -> Linear(256,3) -> Tanh.
 Checkpoints from older component contracts are rejected; start a fresh run.
 No extra previous action/reward inputs, raw-state shortcuts, burn-in, auxiliary
@@ -102,8 +108,8 @@ globally forcing every feature dimension dynamic is avoided. C51 projection,
 clipped double-Q selection, delayed actor schedule and Polyak rule remain native.
 No unused JAX imports, extra normalization, dead schedulers or full next-observation
 ring remain on this recurrent path. Invalid observations needed for later history
-are context, not loss samples. Distinct twin encoders are an intentional algorithm
-cost. Old component/shape/support checkpoints are rejected explicitly.
+are context, not loss samples. This ablation shares the twin encoder/LSTM
+while retaining independent Q heads. Old component/shape/support checkpoints are rejected explicitly.
 
 ## Native sample-based UTD
 
