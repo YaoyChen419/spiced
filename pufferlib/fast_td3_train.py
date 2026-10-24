@@ -92,13 +92,6 @@ class PufferDriveEnv:
         self.agents_per_worker = vecenv.num_agents // getattr(vecenv, "num_workers", 1)
         self.agent_dead = np.zeros(vecenv.num_agents, dtype=bool)
         self.pending = {}
-        # Replay consumes these staging buffers before the next environment step.
-        self.previous_obs = torch.empty(
-            self.num_envs, self.num_obs, device=device, dtype=torch.float
-        )
-        self.previous_actions = torch.empty(
-            self.num_envs, self.num_actions, device=device, dtype=torch.float
-        )
 
     def reset(self):
         self.vecenv.async_reset(self.seed)
@@ -120,20 +113,20 @@ class PufferDriveEnv:
         self.vecenv.send(actions.detach().cpu().numpy())
         observations, rewards, terminals, truncations, infos, agent_ids, masks = self.vecenv.recv()
 
-        previous_obs = self.previous_obs
-        previous_actions = self.previous_actions
+        previous_obs, previous_actions = [], []
         transition_ready = np.zeros(self.num_envs, dtype=bool)
         for start in range(0, self.num_envs, self.agents_per_worker):
             end = start + self.agents_per_worker
             worker_previous = self.pending.pop(int(agent_ids[start]), None)
             if worker_previous is None:
-                previous_obs[start:end].zero_()
-                previous_actions[start:end].zero_()
+                previous_obs.append(None)
+                previous_actions.append(None)
                 continue  # Initial observations have no preceding action.
             if not np.array_equal(worker_previous[0], agent_ids[start:end]):
                 raise RuntimeError("PufferDrive agent IDs changed within a worker")
-            previous_obs[start:end] = worker_previous[1]
-            previous_actions[start:end] = worker_previous[2]
+            # Keep the owning tensor views until replay consumes them this iteration.
+            previous_obs.append(worker_previous[1])
+            previous_actions.append(worker_previous[2])
             transition_ready[start:end] = True
         previous = (
             (agent_ids.copy(), previous_obs, previous_actions)
@@ -1002,8 +995,6 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
         transition = TensorDict(
             {
-                "observations": previous[1],
-                "actions": previous[2],
                 "next": {
                     "observations": true_next_obs,
                     "rewards": torch.as_tensor(
@@ -1037,6 +1028,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         )):
             if not infos['transition_ready_cpu'][row * agents_per_worker]:
                 continue
+            worker_transition["observations"] = previous[1][row]
+            worker_transition["actions"] = previous[2][row]
             rb = replay_buffers[worker_id]
             valid_tensor = torch.from_numpy(worker_valid)
             rb.extend(worker_transition, valid=valid_tensor)

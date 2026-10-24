@@ -107,19 +107,9 @@ class DistributionalQNetwork(nn.Module):
         x = self.fc_head(x)
         return x
 
-    def projection(
-        self,
-        obs: torch.Tensor,
-        actions: torch.Tensor,
-        rewards: torch.Tensor,
-        bootstrap: torch.Tensor,
-        discount: float,
-        q_support: torch.Tensor,
-        device: torch.device,
-    ) -> torch.Tensor:
+    def projection_indices(self, rewards, bootstrap, discount, q_support):
+        """Parameter-free C51 geometry, shared by the twin Q projections."""
         delta_z = (self.v_max - self.v_min) / (self.num_atoms - 1)
-        batch_size = rewards.shape[0]
-
         target_z = (
             rewards.unsqueeze(1)
             + bootstrap.unsqueeze(1) * discount.unsqueeze(1) * q_support
@@ -132,26 +122,31 @@ class DistributionalQNetwork(nn.Module):
         is_int = l == u
         l_mask = is_int & (l > 0)
         u_mask = is_int & (l == 0)
-
         l = torch.where(l_mask, l - 1, l)
         u = torch.where(u_mask, u + 1, u)
+        # Broadcast one integer offset per row instead of allocating [batch, atoms].
+        offset = torch.arange(rewards.shape[0], device=rewards.device)[:, None] * self.num_atoms
+        return ((l + offset).reshape(-1), (u + offset).reshape(-1),
+                u.float() - b, b - l.float())
 
+    def projection(
+        self,
+        obs: torch.Tensor,
+        actions: torch.Tensor,
+        rewards: torch.Tensor,
+        bootstrap: torch.Tensor,
+        discount: float,
+        q_support: torch.Tensor,
+        device: torch.device,
+        projection_data=None,
+    ) -> torch.Tensor:
+        if projection_data is None:
+            projection_data = self.projection_indices(rewards, bootstrap, discount, q_support)
+        lower, upper, lower_weight, upper_weight = projection_data
         next_dist = F.softmax(self.forward(obs, actions), dim=1)
         proj_dist = torch.zeros_like(next_dist)
-        offset = (
-            torch.linspace(
-                0, (batch_size - 1) * self.num_atoms, batch_size, device=device
-            )
-            .unsqueeze(1)
-            .expand(batch_size, self.num_atoms)
-            .long()
-        )
-        proj_dist.view(-1).index_add_(
-            0, (l + offset).view(-1), (next_dist * (u.float() - b)).view(-1)
-        )
-        proj_dist.view(-1).index_add_(
-            0, (u + offset).view(-1), (next_dist * (b - l.float())).view(-1)
-        )
+        proj_dist.view(-1).index_add_(0, lower, (next_dist * lower_weight).reshape(-1))
+        proj_dist.view(-1).index_add_(0, upper, (next_dist * upper_weight).reshape(-1))
         return proj_dist
 
 

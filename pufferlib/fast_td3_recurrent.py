@@ -227,8 +227,9 @@ class RecurrentCritic(Critic):
 
     def sequence_projection(self, data, actions, rewards, bootstrap, discount):
         features = sequence_features(self.memory, data, successor=True).flatten(0, 1)
-        first = self.qnet1.projection(features, actions, rewards, bootstrap, discount, self.q_support, self.device)
-        second = self.qnet2.projection(features, actions, rewards, bootstrap, discount, self.q_support, self.device)
+        projection = self.qnet1.projection_indices(rewards, bootstrap, discount, self.q_support)
+        first = self.qnet1.projection(features, actions, rewards, bootstrap, discount, self.q_support, self.device, projection)
+        second = self.qnet2.projection(features, actions, rewards, bootstrap, discount, self.q_support, self.device, projection)
         return first, second
 
     def forward(self, observations, actions):

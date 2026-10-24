@@ -122,3 +122,16 @@ nominal convention. CLI interval16384 would give 4/2; it is not changed here.
 Reference: https://github.com/younggyoseo/FastTD3/blob/main/fast_td3/hyperparams.py
 The final two packed layouts and critic-only compiled iteration passed on tiny
 CUDA inputs. No simulator, throughput or learning benchmark was run.
+
+## Equivalent overhead cleanup
+
+The async adapter retains each returning worker's owning observation/action views
+until that iteration writes replay directly. It no longer copies them through a
+second full-batch staging buffer. Initial worker observations still have no
+transition; validity, terminal/timeout flags, delayed boundaries and PER are unchanged.
+Twin target Qs reuse the parameter-free C51 bin indices and interpolation weights.
+Each Q keeps its own distribution, with the same two index_add_ operations, endpoint
+handling and projection dtype. Row offsets are integer [batch,1] broadcasts.
+No trainable feature is cached across optimizer steps. Networks, replay sampling,
+precision defaults, losses, optimizer/Polyak order and all training defaults stay
+unchanged. Q512 remains a CLI-only capacity experiment. Formal SPS is not measured.
