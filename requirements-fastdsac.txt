@@ -1,0 +1,4 @@
+# Native FastDSAC core dependencies (upstream requirements/requirements.txt).
+# Python >= 3.10. Install separately; this file has not been executed.
+torch==2.6.0
+tensordict==0.7.2

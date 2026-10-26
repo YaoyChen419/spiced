@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "date": "2026-10-26",
-  "stage": "1A",
+  "stage": "1B",
   "review_mode": "static_only",
-  "implementation_started": false,
+  "implementation_started": true,
   "branch": "fastdsac",
   "platform": {
     "repository": "https://github.com/YaoyChen419/spiced",
@@ -93,5 +93,27 @@
     "ref": "ftlstm-sharedQ",
     "commit": "0a9ffcefee3ee0f2893967b96ad323356e5ca3ec",
     "inheritance": "none"
-  }
+  },
+  "derived_source_files": [
+    {
+      "path": "pufferlib/fast_dsac/networks.py",
+      "transform": "none",
+      "upstream": "fast_dsac/fastdsac_net.py"
+    },
+    {
+      "path": "pufferlib/fast_dsac/config.py",
+      "transform": "extract BaseArgs without task CLI",
+      "upstream": "fast_dsac/hyperparams.py"
+    },
+    {
+      "path": "pufferlib/fast_dsac/utils.py",
+      "transform": "extract native Replay, normalizers and mark_step",
+      "upstream": "fast_dsac/fast_dsac_utils.py"
+    },
+    {
+      "path": "pufferlib/fast_dsac/learner.py",
+      "transform": "extract native computation closures into explicit construction factory",
+      "upstream": "fast_dsac/fastdsac.py"
+    }
+  ]
 }

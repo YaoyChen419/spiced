@@ -1,0 +1,40 @@
+{
+  "stage": "1B",
+  "review_mode": "static_only",
+  "algorithm_source_commit": "7c916b430d474ee80df0dc391ddfd1c90c50bbe0",
+  "parsed_python_files": [
+    "__init__.py",
+    "config.py",
+    "learner.py",
+    "networks.py",
+    "utils.py"
+  ],
+  "comparisons": {
+    "network_file_bytes_equal": true,
+    "BaseArgs_ast_equal": true,
+    "SimpleReplayBuffer_ast_equal": true,
+    "EmpiricalNormalization_ast_equal": true,
+    "RewardNormalizer_ast_equal": true,
+    "mark_step_ast_equal": true,
+    "q_evaluate_ast_equal": true,
+    "compute_target_q_ast_equal": true,
+    "ema_update_tensor_ast_equal": true,
+    "update_main_ast_equal": true,
+    "update_pol_ast_equal": true,
+    "soft_update_ast_equal": true,
+    "batch_update_ast_equal_after_loop_index_rename": true,
+    "compile_setup_ast_equal": true,
+    "native_construction_sequence_ast_equal": true,
+    "IdentityWithUpdate_ast_equal": true,
+    "license_file_bytes_equal": true,
+    "normalizer_and_network_kwargs_ast_equal": true,
+    "scheduler_step_sequence_ast_equal": true,
+    "locked_native_source_hashes_match": true
+  },
+  "target_modules_imported": false,
+  "algorithm_executed": false,
+  "tests_run": false,
+  "bytecode_or_torch_compile_run": false,
+  "simulator_or_training_run": false,
+  "limits": "Source/AST comparisons do not establish importability, runtime compatibility, numerical equivalence or learning performance."
+}
