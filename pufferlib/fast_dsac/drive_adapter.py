@@ -7,7 +7,7 @@ import pufferlib
 
 
 class DriveTransitions:
-    """Own transition data across send/recv; 1C uses full-vector logical steps."""
+    """Own transition data across send/recv using native full-vector logical steps."""
 
     def __init__(self, vecenv, device):
         self.vecenv = vecenv
@@ -16,7 +16,7 @@ class DriveTransitions:
         self.n_obs = vecenv.single_observation_space.shape[0]
         self.n_act = vecenv.single_action_space.shape[0]
         if vecenv.agents_per_batch != self.num_agents:
-            raise pufferlib.APIUsageError("1C requires full-vector batches; partial async budget mapping is pending 1D")
+            raise pufferlib.APIUsageError("The native baseline requires full-vector batches; partial collection needs a separate schedule contract")
         if vecenv.single_action_space.dtype != np.float32 or self.n_act != 3:
             raise pufferlib.APIUsageError("FastDSAC delta_local requires a float32 continuous action space of size 3")
         if not vecenv.driver_env.capture_transitions:
@@ -55,6 +55,7 @@ class DriveTransitions:
         order = np.argsort(previous_ids)[ids]
         rows = torch.as_tensor(order, device=self.device)
         valid = previous_valid[order] & masks
+        id_to_row = np.argsort(ids)
         terminated = np.zeros(self.num_agents, dtype=bool)
         truncated = np.zeros(self.num_agents, dtype=bool)
         final_valid = np.zeros(self.num_agents, dtype=bool)
@@ -71,16 +72,26 @@ class DriveTransitions:
             if start < 0 or end > self.num_agents or count <= 0 or covered[start:end].any():
                 raise pufferlib.APIUsageError("Overlapping or out-of-range Drive transition offsets")
             covered[start:end] = True
-            terminated[start:end] = transition["terminals"]
-            truncated[start:end] = transition["truncations"]
+            # Vector metadata offsets name stable agent IDs, not receive row positions.
+            metadata_rows = id_to_row[start:end]
+            terminal_flags = np.asarray(transition["terminals"], dtype=bool)
+            truncation_flags = np.asarray(transition["truncations"], dtype=bool)
+            if terminal_flags.shape != (count,) or truncation_flags.shape != (count,):
+                raise pufferlib.APIUsageError("Transition flags differ from the declared agent count")
+            terminated[metadata_rows] = terminal_flags
+            truncated[metadata_rows] = truncation_flags
             local_indices = np.asarray(transition["final_indices"], dtype=np.int64)
-            if np.any((local_indices < 0) | (local_indices >= count)):
-                raise pufferlib.APIUsageError("Final observation indices are out of range")
-            indices = start + local_indices
+            final_values = np.asarray(transition["final_observations"])
+            if (local_indices.ndim != 1 or np.any((local_indices < 0) | (local_indices >= count))
+                    or np.unique(local_indices).size != local_indices.size):
+                raise pufferlib.APIUsageError("Final observation indices are invalid or duplicated")
+            if final_values.shape != (local_indices.size, self.n_obs):
+                raise pufferlib.APIUsageError("Final observations differ from the declared index/observation shape")
+            indices = id_to_row[start + local_indices]
             final_valid[indices] = True
             if indices.size:
                 next_observations[torch.as_tensor(indices, device=self.device)] = torch.as_tensor(
-                    transition["final_observations"], device=self.device,
+                    final_values, device=self.device,
                 )
         if not covered.all():
             raise pufferlib.APIUsageError("Drive did not provide complete transition metadata")
@@ -102,7 +113,7 @@ class DriveTransitions:
             },
         }, batch_size=[self.num_agents], device=self.device)
         # Store each row at its stable agent ID, independent of receive ordering.
-        stable = torch.as_tensor(np.argsort(ids), device=self.device)
+        stable = torch.as_tensor(id_to_row, device=self.device)
         self.last_environment_infos = environment_infos
         self.last_raw_rewards = rewards
-        return data[stable], torch.as_tensor(valid[np.argsort(ids)], device=self.device)
+        return data[stable], torch.as_tensor(valid[id_to_row], device=self.device)

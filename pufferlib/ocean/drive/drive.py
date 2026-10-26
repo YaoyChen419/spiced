@@ -313,7 +313,7 @@ class Drive(pufferlib.PufferEnv):
                 render_mode=render_mode,
                 lambda_value=lambda_value,
                 fix_lambdas=self.fix_lambdas,
-                fix_reward=self.fix_rewards,
+                fix_rewards=int(self.fix_rewards),
                 async_resets=self.async_resets,
                 dynamics_model=self._dynamics_model_flag,
             )

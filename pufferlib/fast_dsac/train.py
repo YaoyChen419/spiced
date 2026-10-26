@@ -1,7 +1,7 @@
 """Minimal SPiCED training dispatch for the unchanged native FastDSAC learner.
 
-Stage 1C only: evaluation/checkpoint loading and partial-batch async schedules
-are deliberately rejected until their interface work is reviewed.
+Evaluation/checkpoint loading is a separate lifecycle task. This native baseline
+uses complete vector steps rather than introducing a new async update schedule.
 """
 import copy
 from dataclasses import asdict, fields
@@ -35,9 +35,9 @@ def _configuration(env_name, full_args):
     if any(key not in overrides for key in ("buffer_size", "total_timesteps", "seed")):
         raise pufferlib.APIUsageError("Explicitly specify replay depth, native vector-iteration budget and seed")
     if any(overrides.get(key) != 0 for key in ("eval_interval", "render_interval", "save_interval")):
-        raise pufferlib.APIUsageError("1C requires explicit zero eval/render/save intervals; lifecycle is pending 1E")
+        raise pufferlib.APIUsageError("This integration requires explicit zero eval/render/save intervals; lifecycle is pending 1E")
     if overrides.get("use_wandb") is not False:
-        raise pufferlib.APIUsageError("1C requires use_wandb=False; external logging is pending 1E")
+        raise pufferlib.APIUsageError("This integration requires use_wandb=False; external logging is pending 1E")
     args = BaseArgs(**overrides)
     if args.use_domain_randomization or args.use_push_randomization or args.use_tuned_reward:
         raise pufferlib.APIUsageError("Humanoid/Playground task overrides do not define SPiCED semantics")
@@ -47,21 +47,22 @@ def _configuration(env_name, full_args):
     if type(args.learning_starts) is not int or args.learning_starts < 0:
         raise pufferlib.APIUsageError("learning_starts must be a nonnegative native vector-iteration count")
     if args.num_steps != 1:
-        raise pufferlib.APIUsageError("1C supports the native one-step baseline only")
+        raise pufferlib.APIUsageError("This integration supports the native one-step baseline only")
     if args.reward_normalization:
-        raise pufferlib.APIUsageError("Masked collection reward-normalizer state mapping is pending 1D; native default is False")
+        raise pufferlib.APIUsageError("This baseline supports native reward_normalization=False; masked reward statistics need a separate contract")
     if args.checkpoint_path or full_args.get("load_model_path") or full_args.get("load_id"):
         raise pufferlib.APIUsageError("FastDSAC checkpoint loading is pending 1E")
     if full_args.get("wandb") or full_args.get("neptune") or "LOCAL_RANK" in os.environ:
-        raise pufferlib.APIUsageError("1C supports local single-device training; external logger lifecycle is pending 1E")
+        raise pufferlib.APIUsageError("This integration supports local single-device training; external logger lifecycle is pending 1E")
     config = copy.deepcopy(full_args)
+    config["fastdsac_requested"] = asdict(args)
     env = config["env"]
     if env["dynamics_model"] != "delta_local":
         raise pufferlib.APIUsageError("This integration contract uses delta_local")
     if env.get("lambda_value", 0) != 0 or not env.get("fix_lambdas", True):
         raise pufferlib.APIUsageError("The native FastDSAC baseline does not add an anchor loss")
     if config["vec"].get("backend", "Multiprocessing") not in ("Multiprocessing", "Serial"):
-        raise pufferlib.APIUsageError("1C supports Multiprocessing or Serial vectorization")
+        raise pufferlib.APIUsageError("This integration supports Multiprocessing or Serial vectorization")
     # Explicit interface projection, independent of PPO's train hyperparameters.
     config["rnn_name"] = None
     config["train"]["use_rnn"] = False
@@ -72,7 +73,7 @@ def _configuration(env_name, full_args):
     args.env_name = env_name
     device = torch.device(config["train"]["device"])
     if device.type not in ("cpu", "cuda"):
-        raise pufferlib.APIUsageError("1C supports CPU or CUDA")
+        raise pufferlib.APIUsageError("This integration supports CPU or CUDA")
     args.cuda = device.type == "cuda"
     args.device_rank = device.index or 0
     return args, config, device
@@ -95,9 +96,6 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
     try:
         transitions = DriveTransitions(vecenv, device)
         args.num_envs = transitions.num_agents
-        learner = build_fastdsac(args, transitions.n_obs, transitions.n_act, device)
-        replay = DriveReplay(args.num_envs, args.buffer_size, transitions.n_obs,
-                             transitions.n_act, args.gamma, device)
         config["fastdsac_effective"] = asdict(args)
         config["fastdsac_interface"] = {
             "logical_step": "one complete vector return",
@@ -106,12 +104,18 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
             "source_vector_batch_size": full_args["vec"].get("batch_size"),
             "effective_vector_batch_size": config["vec"]["batch_size"],
             "reward": "SPiCED clip[-1,1] then native normalization",
+            "replay_storage_bytes": args.num_envs * args.buffer_size * (
+                4 * (2 * transitions.n_obs + transitions.n_act + 1) + 8 + 8 + 1
+            ),
         }
         print(json.dumps({key: config[key] for key in
-                          ("fastdsac_effective", "fastdsac_interface", "env", "vec")}, indent=2))
+                          ("fastdsac_requested", "fastdsac_effective", "fastdsac_interface", "env", "vec")}, indent=2))
+        learner = build_fastdsac(args, transitions.n_obs, transitions.n_act, device)
+        replay = DriveReplay(args.num_envs, args.buffer_size, transitions.n_obs,
+                             transitions.n_act, args.gamma, device)
         logger = logger or NoLogger(config)
         observations = transitions.reset(args.seed)
-        received = valid_received = sampled = trained = q_updates = actor_updates = 0
+        received = valid_received = sampled = trained = actor_samples = q_updates = actor_updates = 0
         all_logs = []
         for global_step in range(args.total_timesteps):
             mark_step()
@@ -141,14 +145,20 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
                     if (update_index % args.policy_frequency == 1 if args.num_updates > 1
                             else global_step % args.policy_frequency == 0):
                         actor_updates += 1
+                        actor_samples += batch.numel()
             learner.step_schedulers()
             if global_step % 100 == 0 or global_step + 1 == args.total_timesteps:
                 logs = {key: value.detach().float().mean().item()
                         for key, value in (metrics.items() if metrics is not None else ())}
+                # Update counts are learner calls, not confirmed FP16 scaler-applied steps.
                 logs.update(vector_steps=global_step + 1, agent_slots=received,
                             valid_transitions=valid_received, replay_draws=sampled,
-                            learned_samples=trained, q_updates=q_updates,
-                            actor_updates=actor_updates, alpha_updates=actor_updates)
+                            learned_samples=trained, actor_samples=actor_samples,
+                            q_updates=q_updates, actor_updates=actor_updates,
+                            alpha_updates=actor_updates,
+                            q_sample_utd=trained / max(1, valid_received),
+                            actor_sample_utd=actor_samples / max(1, valid_received),
+                            proposal_sample_utd=sampled / max(1, received))
                 logger.log(logs, step=received)
                 all_logs.append(logs)
         # Checkpoint/evaluator/logger-artifact lifecycle is a separate 1E task.

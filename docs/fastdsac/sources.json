@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "date": "2026-10-26",
-  "stage": "1C",
+  "stage": "1D",
   "review_mode": "static_only",
   "implementation_started": true,
   "branch": "fastdsac",
@@ -125,5 +125,16 @@
     "pufferlib/ocean/drive/drive.py",
     "pufferlib/ocean/drive/drive.h",
     "pufferlib/ocean/drive/binding.c"
-  ]
+  ],
+  "reviewed_baseline": {
+    "action_type": "continuous",
+    "dynamics_model": "delta_local",
+    "action_dim": 3,
+    "collection": "complete_vector_step",
+    "observation_noise": "zero",
+    "reward_normalization": false,
+    "tests_run": false,
+    "compiler_run": false,
+    "training_run": false
+  }
 }
