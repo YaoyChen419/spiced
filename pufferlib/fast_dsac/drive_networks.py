@@ -1,13 +1,13 @@
 """Drive network variants; native FastDSAC sampling methods are inherited.
 
-The Actor replaces only its observation trunk. Factory/configuration/checkpoint
-selection is connected in stage 2E, after the shared Critic is implemented.
+The Actor replaces only its observation trunk; twin Q networks share one Drive
+encoder. Factory/configuration/checkpoint selection is connected in stage 2E.
 """
 import torch
 from torch import nn
 
 from pufferlib.drive_encoder import DriveEncoder
-from .networks import Actor
+from .networks import Actor, Critic, GaussianQNetwork
 
 
 class DriveActor(Actor):
@@ -59,3 +59,50 @@ class DriveActor(Actor):
         self.register_buffer("mu_max", torch.as_tensor(1, device=device))
         self.n_envs = num_envs
         self.device = device
+
+
+class DriveCritic(Critic):
+    """One observation encoder feeding two independent native Gaussian Q networks."""
+    def __init__(
+        self,
+        n_obs: int,
+        n_act: int,
+        hidden_dim: int,
+        v_min: float,
+        v_max: float,
+        device: torch.device = None,
+        *,
+        encoder_config,
+    ):
+        nn.Module.__init__(self)
+        config = dict(encoder_config)
+        if config["observation_size"] != n_obs:
+            raise ValueError("Drive Critic observation size differs from the environment")
+        layout_size = (config["ego_features"]
+                       + config["max_partner_objects"] * config["partner_features"]
+                       + config["max_road_objects"] * config["road_features"])
+        if layout_size != n_obs:
+            raise ValueError("Drive Critic requires the original observation feature layout")
+        self.encoder_config = config
+        self.encoder = DriveEncoder(**config).to(device)
+        self.qnet1 = GaussianQNetwork(
+            n_obs=config["hidden_size"],
+            n_act=n_act,
+            hidden_dim=hidden_dim,
+            v_min=v_min,
+            v_max=v_max,
+            device=device,
+        )
+        self.qnet2 = GaussianQNetwork(
+            n_obs=config["hidden_size"],
+            n_act=n_act,
+            hidden_dim=hidden_dim,
+            v_min=v_min,
+            v_max=v_max,
+            device=device,
+        )
+        self.device = device
+
+    def forward(self, obs: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+        features = self.encoder(obs)
+        return super().forward(features, actions)

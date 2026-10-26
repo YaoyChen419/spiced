@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "date": "2026-10-26",
-  "stage": "2C",
+  "stage": "2D",
   "review_mode": "static_only",
   "implementation_started": true,
   "branch": "fastdsac",
@@ -117,8 +117,8 @@
     },
     {
       "path": "pufferlib/fast_dsac/drive_networks.py",
-      "upstream": "fast_dsac/fastdsac_net.py::Actor",
-      "transform": "DriveActor replaces observation trunk; native output constructor retained; forward/get_actions inherited"
+      "upstream": "fast_dsac/fastdsac_net.py::Actor,Critic,GaussianQNetwork",
+      "transform": "DriveActor replaces observation trunk; DriveCritic shares one encoder and reuses two independent native GaussianQNetwork instances; native sampling/loss rules retained"
     }
   ],
   "interface_files": [
@@ -161,9 +161,10 @@
     "contract": "phase2-contract.md",
     "component_extraction": "implemented_static_review_only",
     "fastdsac_drive_actor": "component_implemented_static_review_only",
-    "fastdsac_shared_drive_critic": "pending_2D",
+    "fastdsac_shared_drive_critic": "component_implemented_static_review_only",
     "runtime_validation": "not_run",
-    "variant_lifecycle_wiring": "pending_2E"
+    "variant_lifecycle_wiring": "pending_2E",
+    "target_optimizer_wiring": "native_traversal_reviewed_selection_pending_2E"
   },
   "platform_derived_source_files": [
     {
