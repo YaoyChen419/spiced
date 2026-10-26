@@ -74,6 +74,8 @@ def _evaluate(request, output_dir):
         raise ValueError("Native FastDSAC evaluation requires delta_local and lambda_value=0")
     if config["eval"]["backend"] != "PufferEnv":
         raise ValueError("SPiCED per-scene evaluation currently requires the PufferEnv backend")
+    # vector.make(PufferEnv) forwards env_kwargs, but does not forward its seed argument.
+    config["env"]["seed"] = native["seed"]
     config["vec"]["seed"] = native["seed"]
     config["eval"]["render_human_replay_eval"] &= request["render"]
     config["eval"]["render_self_play_eval"] &= request["render"]
@@ -121,7 +123,7 @@ def _evaluate(request, output_dir):
             env.close()
     # Distinguish stochastic samples from mean actions in benchmark exports.
     return {"metrics": metrics, "policy_mode": config.get("fastdsac_eval_mode", "stochastic"),
-            "seed": native["seed"], "checkpoint": config["load_model_path"],
+            "seed": native["seed"], "environment_reset_seed": 0, "checkpoint": config["load_model_path"],
             "videos": [str(path) for path in sorted(output_dir.glob("*/*.mp4"))]}
 
 

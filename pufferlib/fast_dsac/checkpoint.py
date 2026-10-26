@@ -9,6 +9,7 @@ import numpy as np
 import torch
 
 SOURCE = "7c916b430d474ee80df0dc391ddfd1c90c50bbe0"
+PLATFORM_SOURCE = "c8ea358305e76615018d7adf1f82a886450f09c5"
 MODULES = ("actor", "qnet", "qnet_target", "obs_normalizer",
            "critic_obs_normalizer", "reward_normalizer")
 OPTIMIZERS = ("q_optimizer", "actor_optimizer", "alpha_optimizer")
@@ -20,8 +21,9 @@ def read_checkpoint(path):
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
     if not isinstance(checkpoint, dict) or (
         checkpoint.get("algorithm"), checkpoint.get("schema_version"),
-        checkpoint.get("architecture"), checkpoint.get("algorithm_source")
-    ) != ("fastdsac", 1, "native_mlp_v1", SOURCE):
+        checkpoint.get("architecture"), checkpoint.get("algorithm_source"),
+        checkpoint.get("platform_source")
+    ) != ("fastdsac", 1, "native_mlp_v1", SOURCE, PLATFORM_SOURCE):
         raise ValueError("Expected a version-1 native FastDSAC SPiCED checkpoint")
     return checkpoint
 
@@ -52,6 +54,7 @@ def save_checkpoint(path, learner, config, env, next_step, counters):
     state = {
         "algorithm": "fastdsac", "schema_version": 1,
         "architecture": "native_mlp_v1", "algorithm_source": SOURCE,
+        "platform_source": PLATFORM_SOURCE,
         "args": asdict(learner.args), "full_args": copy.deepcopy(config),
         "spaces": {"observation_shape": tuple(obs.shape), "action_shape": tuple(act.shape),
                    "observation_dtype": str(obs.dtype), "action_dtype": str(act.dtype),
