@@ -1792,6 +1792,8 @@ def load_config(env_name, config_dir=None):
         add_help=False,
     )
     parser.add_argument("--agent", choices=["ppo", "fastdsac"], default="ppo")
+    parser.add_argument("--fastdsac-network", choices=["native_mlp", "drive"], default=None,
+                        help="Training defaults to native_mlp; inference defaults to the saved architecture")
     parser.add_argument("--fastdsac-load-mode", choices=["weights", "resume"], default="weights",
                         help="Initialize weights or restore learner state with a fresh replay warmup")
     parser.add_argument("--fastdsac-eval-mode", choices=["stochastic", "mean"], default="stochastic")

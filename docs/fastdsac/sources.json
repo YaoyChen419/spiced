@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "date": "2026-10-26",
-  "stage": "2D",
+  "stage": "2E",
   "review_mode": "static_only",
   "implementation_started": true,
   "branch": "fastdsac",
@@ -112,7 +112,7 @@
     },
     {
       "path": "pufferlib/fast_dsac/learner.py",
-      "transform": "extract native computation closures into explicit construction factory",
+      "transform": "extract native computation closures; optional Drive construction selection only; native losses and update closures retained",
       "upstream": "fast_dsac/fastdsac.py"
     },
     {
@@ -138,7 +138,8 @@
     "scripts/evaluate_drive_policy_dataset.py",
     "pufferlib/drive_encoder.py",
     "pufferlib/ocean/torch.py",
-    "pufferlib/fast_dsac/drive_networks.py"
+    "pufferlib/fast_dsac/drive_networks.py",
+    "pufferlib/fast_dsac/architecture.py"
   ],
   "reviewed_baseline": {
     "action_type": "continuous",
@@ -160,11 +161,11 @@
   "phase2_status": {
     "contract": "phase2-contract.md",
     "component_extraction": "implemented_static_review_only",
-    "fastdsac_drive_actor": "component_implemented_static_review_only",
-    "fastdsac_shared_drive_critic": "component_implemented_static_review_only",
+    "fastdsac_drive_actor": "wired_static_review_only",
+    "fastdsac_shared_drive_critic": "wired_static_review_only",
     "runtime_validation": "not_run",
-    "variant_lifecycle_wiring": "pending_2E",
-    "target_optimizer_wiring": "native_traversal_reviewed_selection_pending_2E"
+    "variant_lifecycle_wiring": "wired_static_review_only",
+    "target_optimizer_wiring": "wired_static_review_only"
   },
   "platform_derived_source_files": [
     {

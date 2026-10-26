@@ -8,6 +8,8 @@ import random
 import numpy as np
 import torch
 
+from .architecture import checkpoint_model_spec
+
 SOURCE = "7c916b430d474ee80df0dc391ddfd1c90c50bbe0"
 PLATFORM_SOURCE = "c8ea358305e76615018d7adf1f82a886450f09c5"
 MODULES = ("actor", "qnet", "qnet_target", "obs_normalizer",
@@ -20,11 +22,10 @@ def read_checkpoint(path):
     # Only load trusted local checkpoints: native optimizer/RNG objects need pickle.
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
     if not isinstance(checkpoint, dict) or (
-        checkpoint.get("algorithm"), checkpoint.get("schema_version"),
-        checkpoint.get("architecture"), checkpoint.get("algorithm_source"),
-        checkpoint.get("platform_source")
-    ) != ("fastdsac", 1, "native_mlp_v1", SOURCE, PLATFORM_SOURCE):
-        raise ValueError("Expected a version-1 native FastDSAC SPiCED checkpoint")
+        checkpoint.get("algorithm"), checkpoint.get("algorithm_source"), checkpoint.get("platform_source")
+    ) != ("fastdsac", SOURCE, PLATFORM_SOURCE):
+        raise ValueError("Expected a source-identified FastDSAC SPiCED checkpoint")
+    checkpoint_model_spec(checkpoint)
     return checkpoint
 
 
@@ -52,8 +53,9 @@ def save_checkpoint(path, learner, config, env, next_step, counters):
     path.parent.mkdir(parents=True, exist_ok=True)
     obs, act = env.single_observation_space, env.single_action_space
     state = {
-        "algorithm": "fastdsac", "schema_version": 1,
-        "architecture": "native_mlp_v1", "algorithm_source": SOURCE,
+        "algorithm": "fastdsac", "schema_version": 2,
+        "architecture": learner.model_spec["architecture"],
+        "model_spec": copy.deepcopy(learner.model_spec), "algorithm_source": SOURCE,
         "platform_source": PLATFORM_SOURCE,
         "args": asdict(learner.args), "full_args": copy.deepcopy(config),
         "spaces": {"observation_shape": tuple(obs.shape), "action_shape": tuple(act.shape),
@@ -98,6 +100,8 @@ def _to_device(value, device):
 
 def restore_checkpoint(checkpoint, learner, config, env, mode):
     validate_spaces(checkpoint, env)
+    if checkpoint_model_spec(checkpoint) != learner.model_spec:
+        raise ValueError("Checkpoint architecture or encoder settings differ from the learner")
     current, saved = asdict(learner.args), checkpoint["args"]
     # Weights initialization may change the run budget, but never the network definition.
     keys = {"actor_hidden_dim", "critic_hidden_dim", "obs_normalization",
@@ -158,8 +162,13 @@ def resolve_path(config):
         raise ValueError("Download the FastDSAC artifact first and supply its local --load-model-path")
     if path == "latest":
         paths = list(Path(config["train"]["data_dir"]).glob("puffer_drive_fastdsac_*/*.pt"))
+        selection = config.get("fastdsac_network")
+        if selection == "drive":
+            paths = [path for path in paths if path.parent.name.startswith("puffer_drive_fastdsac_drive_")]
+        elif selection == "native_mlp":
+            paths = [path for path in paths if not path.parent.name.startswith("puffer_drive_fastdsac_drive_")]
         if not paths:
-            raise ValueError("No local FastDSAC checkpoints found")
+            raise ValueError("No local FastDSAC checkpoints found for the requested network")
         path = max(paths, key=lambda item: item.stat().st_mtime_ns)
     if not path:
         raise ValueError("FastDSAC loading requires an explicit checkpoint path")

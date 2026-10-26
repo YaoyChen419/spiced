@@ -11,6 +11,7 @@ from torch.amp import autocast, GradScaler
 from torch.distributions import Normal
 from tensordict import TensorDict
 
+from .architecture import model_spec
 from .config import BaseArgs
 from .networks import Actor, Critic
 from .utils import EmpiricalNormalization, RewardNormalizer
@@ -22,13 +23,16 @@ class IdentityWithUpdate(nn.Identity):
         return x
 
 
-def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=None):
+def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=None, *, encoder_config=None):
     """Construct native networks and updates without creating an environment/replay.
 
     ``args.num_envs`` and the device flags must describe the caller's vector setup.
     The caller seeds RNGs before construction, collects under no_grad/autocast,
     and supplies native replay fields. No environment or action transform lives here.
     """
+    network = model_spec(args, n_obs, encoder_config)
+    if encoder_config is not None and n_critic_obs is not None:
+        raise ValueError("Drive integration supports symmetric SPiCED observations only")
     device = torch.device(device)
     torch.set_float32_matmul_precision("high")
     envs = SimpleNamespace(asymmetric_obs=n_critic_obs is not None)
@@ -76,6 +80,11 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
     }
     actor_cls = Actor
     critic_cls = Critic
+    if encoder_config is not None:
+        from .drive_networks import DriveActor, DriveCritic
+        actor_cls, critic_cls = DriveActor, DriveCritic
+        actor_kwargs["encoder_config"] = network["actor_encoder"]
+        critic_kwargs["encoder_config"] = network["critic_encoder"]
     actor = actor_cls(**actor_kwargs)
     from tensordict import from_module
 
@@ -433,6 +442,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         alpha_scheduler.step()
 
     return SimpleNamespace(
+        model_spec=network,
         args=args,
         device=device,
         asymmetric_obs=envs.asymmetric_obs,

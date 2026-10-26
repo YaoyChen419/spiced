@@ -17,6 +17,8 @@ import torch
 from torch.amp import autocast
 
 import pufferlib
+from pufferlib.drive_encoder import drive_encoder_config
+from .architecture import ARCHITECTURES, model_spec
 from .checkpoint import read_checkpoint, resolve_path, restore_checkpoint, save_checkpoint
 from .config import BaseArgs
 from .evaluate import run_evaluation
@@ -60,7 +62,13 @@ def _configuration(env_name, full_args):
         raise pufferlib.APIUsageError("Download the artifact first and provide a local checkpoint path")
     if (full_args.get("wandb") or args.use_wandb) and full_args.get("neptune"):
         raise pufferlib.APIUsageError("Select only one external logger")
+    network = full_args.get("fastdsac_network") or "native_mlp"
+    if network not in ARCHITECTURES:
+        raise pufferlib.APIUsageError("FastDSAC network must be native_mlp or drive")
+    if network == "drive" and args.obs_normalization is not False:
+        raise pufferlib.APIUsageError("Drive requires explicit obs_normalization=False in FastDSAC JSON")
     config = copy.deepcopy(full_args)
+    config["fastdsac_network"] = network
     config["fastdsac_requested"] = asdict(args)
     env = config["env"]
     if env["dynamics_model"] != "delta_local":
@@ -107,6 +115,11 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
         transitions = DriveTransitions(vecenv, device)
         args.num_envs = transitions.num_agents
         config["fastdsac_effective"] = asdict(args)
+        encoder_config = None
+        if config["fastdsac_network"] == "drive":
+            encoder_config = drive_encoder_config(vecenv.driver_env,
+                input_size=config["policy"]["input_size"], hidden_size=config["policy"]["hidden_size"])
+        config["fastdsac_model_spec"] = model_spec(args, transitions.n_obs, encoder_config)
         config["fastdsac_interface"] = {
             "logical_step": "one complete vector return",
             "receive_agents": args.num_envs,
@@ -122,8 +135,9 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
             ),
         }
         print(json.dumps({key: config[key] for key in
-                          ("fastdsac_requested", "fastdsac_effective", "fastdsac_interface", "env", "vec")}, indent=2))
-        learner = build_fastdsac(args, transitions.n_obs, transitions.n_act, device)
+                          ("fastdsac_requested", "fastdsac_effective", "fastdsac_model_spec", "fastdsac_interface", "env", "vec")}, indent=2))
+        learner = build_fastdsac(args, transitions.n_obs, transitions.n_act, device,
+                                 encoder_config=encoder_config)
         replay = DriveReplay(args.num_envs, args.buffer_size, transitions.n_obs,
                              transitions.n_act, args.gamma, device)
         observations = transitions.reset(args.seed)
@@ -139,7 +153,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
             logger_type = (WandbLogger if config.get("wandb") or args.use_wandb else
                            NeptuneLogger if config.get("neptune") else NoLogger)
             logger = logger_type(config)
-        directory = Path(config["train"]["data_dir"]) / f"puffer_drive_fastdsac_{logger.run_id}_{uuid4().hex[:8]}"
+        directory = Path(config["train"]["data_dir"]) / f"puffer_drive_fastdsac_{config['fastdsac_network']}_{logger.run_id}_{uuid4().hex[:8]}"
         directory.mkdir(parents=True, exist_ok=False)
         print(f"FastDSAC artifacts: {directory.resolve()}")
         (directory / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
