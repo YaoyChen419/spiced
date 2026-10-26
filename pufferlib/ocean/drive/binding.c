@@ -1,8 +1,47 @@
+#include <Python.h>
 #include "drive.h"
 #define Env Drive
 #define MY_SHARED
 #define MY_PUT
+static PyObject *set_transition_buffers(PyObject *self, PyObject *args);
+#define MY_METHODS {"set_transition_buffers", set_transition_buffers, METH_VARARGS, "Attach optional transition outputs"}
 #include "../env_binding.h"
+
+static PyObject *set_transition_buffers(PyObject *self, PyObject *args) {
+    if (PyTuple_Size(args) != 4) {
+        PyErr_SetString(PyExc_TypeError, "set_transition_buffers expects handle, observations, terminals, valid");
+        return NULL;
+    }
+    Env *env = unpack_env(args);
+    if (!env) return NULL;
+    if (env->obs_partner_noise_pos != 0.0f || env->obs_partner_noise_speed != 0.0f) {
+        PyErr_SetString(PyExc_ValueError, "Final-state capture requires zero observation noise");
+        return NULL;
+    }
+    int ego_dim = env->dynamics_model == JERK ? EGO_FEATURES_JERK : EGO_FEATURES;
+    int n_obs = ego_dim + PARTNER_FEATURES * (MAX_AGENTS - 1) + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS;
+    PyArrayObject *arrays[3];
+    for (int i = 0; i < 3; i++) {
+        PyObject *obj = PyTuple_GetItem(args, i + 1);
+        if (!PyArray_Check(obj)) {
+            PyErr_SetString(PyExc_TypeError, "Transition outputs must be NumPy arrays");
+            return NULL;
+        }
+        arrays[i] = (PyArrayObject *)obj;
+        int ndim = i == 0 ? 2 : 1;
+        int dtype = i == 0 ? NPY_FLOAT32 : NPY_UINT8;
+        if (PyArray_TYPE(arrays[i]) != dtype || PyArray_NDIM(arrays[i]) != ndim ||
+            !PyArray_ISCARRAY(arrays[i]) || PyArray_DIM(arrays[i], 0) != env->active_agent_count ||
+            (i == 0 && PyArray_DIM(arrays[i], 1) != n_obs)) {
+            PyErr_SetString(PyExc_ValueError, "Transition output shape/dtype/contiguity differs from Drive");
+            return NULL;
+        }
+    }
+    env->transition_observations = PyArray_DATA(arrays[0]);
+    env->transition_terminals = PyArray_DATA(arrays[1]);
+    env->transition_final_valid = PyArray_DATA(arrays[2]);
+    Py_RETURN_NONE;
+}
 
 static int my_put(Env *env, PyObject *args, PyObject *kwargs) {
     PyObject *obs = PyDict_GetItemString(kwargs, "observations");

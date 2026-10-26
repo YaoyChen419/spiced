@@ -1,0 +1,52 @@
+{
+  "stage": "1C",
+  "review_mode": "static_only",
+  "baseline": "02f748e3",
+  "parsed_python_files": [
+    "pufferlib/fast_dsac/__init__.py",
+    "pufferlib/fast_dsac/config.py",
+    "pufferlib/fast_dsac/drive_adapter.py",
+    "pufferlib/fast_dsac/learner.py",
+    "pufferlib/fast_dsac/networks.py",
+    "pufferlib/fast_dsac/replay_adapter.py",
+    "pufferlib/fast_dsac/train.py",
+    "pufferlib/fast_dsac/utils.py",
+    "pufferlib/ocean/drive/drive.py",
+    "pufferlib/pufferl.py",
+    "pufferlib/vector.py"
+  ],
+  "checks": {
+    "unchanged_1B:networks.py": true,
+    "unchanged_1B:learner.py": true,
+    "unchanged_1B:config.py": true,
+    "unchanged_1B:utils.py": true,
+    "unchanged_1B:__init__.py": true,
+    "unchanged_1B:LICENSE": true,
+    "platform_drive_ini_unchanged": true,
+    "native_replay_draw_and_gathers_ast_equal": true,
+    "unchanged_C_function:add_log": true,
+    "unchanged_C_function:compute_agent_metrics": true,
+    "unchanged_C_function:move_dynamics": true,
+    "unchanged_C_function:compute_observations": true,
+    "unchanged_C_function:c_reset": true,
+    "unchanged_C_function:gaussian_noise": true,
+    "unchanged_C_function:get_neighbor_cache_entities": true,
+    "init_after_removing_optional_pointer_defaults_equal": true,
+    "c_step_after_removing_optional_output_blocks_equal": true,
+    "unchanged_PPO_train_after_dispatch_guard": true,
+    "unchanged_PPO_load_policy_after_dispatch_guard": true,
+    "Python_header_precedes_PyObject_prototype": true,
+    "transition_method_has_explicit_numpy_dtype_shape_checks": true
+  },
+  "target_modules_imported": false,
+  "tests_run": false,
+  "compiler_run": false,
+  "simulator_or_training_run": false,
+  "limitations": [
+    "Static source inspection does not establish C build/import/runtime correctness.",
+    "Full-vector logical steps only; partial async budget mapping remains for 1D.",
+    "Final observation side channel currently requires zero observation noise.",
+    "Filtering invalid slots changes actual batch size; no refill or priority sampling.",
+    "Evaluation/checkpoint/logger lifecycle remains for 1E."
+  ]
+}

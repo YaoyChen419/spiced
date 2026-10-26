@@ -69,3 +69,12 @@
 
 不继承PPO的GAE、V-trace、clip loss、value loss、Adam配置、更新epoch、BPTT批量；不继承FastTD3的C51、sharedQ、Q256、TD3噪声、PER、回放容量、学习间隔或timeout proxy。
 原生SPiCED输入/执行边界是平台契约，保留它们的依据已在1A-contract.md逐项定位。
+
+## 1C接口状态补充（2026-10-26）
+
+- CLI增加--agent fastdsac与--fastdsac-config；算法参数通过独立JSON提供，不从PPO train参数继承。
+- 资源/实验字段buffer_size、total_timesteps、seed必须显式指定；未替用户选正式首跑值。
+- 1C有效vec.batch_size为vec.num_envs，逻辑step为完整向量返回；原main批次保留在日志元数据，partial async待1D。
+- 构造阶段从实际vector派生算法num_envs；rnn_name/use_rnn关闭，env使用已有continuous delta_local，启用转移旁路，lambda必须为0。
+- 当前必须显式关闭eval/render/save间隔和use_wandb；可选reward normalization、checkpoint/外部日志/DDP/多步等尚未对接的请求明确报错，不静默改变其行为。
+- 核心原生BaseArgs及算法代码不变；这些限制属于1C临时接口能力，不是正式benchmark配置。完整详情见1C-review.md。

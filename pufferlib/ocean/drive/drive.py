@@ -86,7 +86,16 @@ class Drive(pufferlib.PufferEnv):
         obs_partner_noise_speed=0.0,
         obs_partner_noise_pos=0.0,
         async_resets=True,
+        capture_transitions=False,
     ):
+        self.capture_transitions = capture_transitions
+        if capture_transitions:
+            if not hasattr(binding, "set_transition_buffers"):
+                raise pufferlib.APIUsageError("Drive transition interface is missing; rebuild the extension")
+            if obs_partner_noise_pos != 0 or obs_partner_noise_speed != 0:
+                raise pufferlib.APIUsageError("Transition capture currently requires zero observation noise")
+            if not async_resets:
+                raise pufferlib.APIUsageError("Training transition capture requires async_resets=True")
         # env
         self.dt = dt
         self.render_mode = render_mode
@@ -215,7 +224,8 @@ class Drive(pufferlib.PufferEnv):
             else:
                 raise ValueError(f"dynamics_model must be 'classic', 'delta_local' or 'jerk'. Got: {dynamics_model}")
         elif action_type == "continuous":
-            self.single_action_space = gymnasium.spaces.Box(low=-1, high=1, shape=(2,), dtype=np.float32)
+            action_dim = 3 if dynamics_model == "delta_local" else 2
+            self.single_action_space = gymnasium.spaces.Box(low=-1, high=1, shape=(action_dim,), dtype=np.float32)
         else:
             raise ValueError(f"action_space must be 'discrete' or 'continuous'. Got: {action_type}")
 
@@ -257,6 +267,11 @@ class Drive(pufferlib.PufferEnv):
         self.map_ids = map_ids
         self.num_envs = num_envs
         super().__init__(buf=buf)
+        self.transition_observations = (
+            np.empty((self.num_agents, self.num_obs), dtype=np.float32) if capture_transitions else None
+        )
+        self.transition_terminals = np.zeros(self.num_agents, dtype=np.uint8) if capture_transitions else None
+        self.transition_final_valid = np.zeros(self.num_agents, dtype=np.uint8) if capture_transitions else None
         self.env_ids = []
         for i in range(num_envs):
             cur = agent_offsets[i]
@@ -302,6 +317,11 @@ class Drive(pufferlib.PufferEnv):
                 async_resets=self.async_resets,
                 dynamics_model=self._dynamics_model_flag,
             )
+            if self.capture_transitions:
+                binding.set_transition_buffers(
+                    env_id, self.transition_observations[cur:nxt],
+                    self.transition_terminals[cur:nxt], self.transition_final_valid[cur:nxt],
+                )
             self.env_ids.append(env_id)
 
         # Approximation to check if we should ever resample or not
@@ -327,6 +347,9 @@ class Drive(pufferlib.PufferEnv):
         binding.vec_reset(self.c_envs, seed)
         self.tick = 0
         self.truncations[:] = 0
+        if self.capture_transitions:
+            self.transition_terminals.fill(0)
+            self.transition_final_valid.fill(0)
         return self.observations, []
 
     def resample_maps(self):
@@ -398,6 +421,11 @@ class Drive(pufferlib.PufferEnv):
                 obs_partner_noise_speed=self.obs_partner_noise_speed,
                 async_resets=int(self.async_resets),
             )
+            if self.capture_transitions:
+                binding.set_transition_buffers(
+                    env_id, self.transition_observations[cur:nxt],
+                    self.transition_terminals[cur:nxt], self.transition_final_valid[cur:nxt],
+                )
             self.env_ids.append(env_id)
         self.c_envs = binding.vectorize(*self.env_ids)
         self._resample_count += 1
@@ -411,6 +439,10 @@ class Drive(pufferlib.PufferEnv):
         self.truncations[:] = 0
         self.actions[:] = actions
         binding.vec_step(self.c_envs)
+        if self.capture_transitions:
+            true_terminals = self.transition_terminals.copy()
+            final_indices = np.flatnonzero(self.transition_final_valid)
+            final_observations = self.transition_observations[final_indices].copy()
 
         self.tick += 1
         info = []
@@ -427,8 +459,22 @@ class Drive(pufferlib.PufferEnv):
         if self.needs_resampling:
             if self.tick > 0 and self.resample_frequency > 0 and self.tick % self.resample_frequency == 0:
                 # Resample batch of scenes used for training
+                if self.capture_transitions:
+                    # Snapshot old-scene successors before replacing the map buffers.
+                    map_final = self.observations.copy()
+                    map_final[final_indices] = final_observations
+                    final_indices = np.arange(self.num_agents)
+                    final_observations = map_final
                 self.resample_maps()
 
+        if self.capture_transitions:
+            info.append({"_spiced_transition": {
+                "offset": 0, "count": self.num_agents,
+                "terminals": true_terminals,
+                "truncations": self.truncations.copy(),
+                "final_indices": final_indices,
+                "final_observations": final_observations,
+            }})
         return (self.observations, self.rewards, self.terminals, self.truncations, info)
 
     def get_global_agent_state(self):

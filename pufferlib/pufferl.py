@@ -1227,6 +1227,9 @@ class WandbLogger:
 
 def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     args = args or load_config(env_name)
+    if args.get("agent", "ppo") == "fastdsac":
+        from pufferlib.fast_dsac.train import train as train_fastdsac
+        return train_fastdsac(env_name, args, vecenv=vecenv, policy=policy, logger=logger)
 
     # Assume TorchRun DDP is used if LOCAL_RANK is set
     if "LOCAL_RANK" in os.environ:
@@ -1734,6 +1737,8 @@ def _load_state_dict(checkpoint, device):
 
 
 def load_policy(args, vecenv, env_name=""):
+    if args.get("agent", "ppo") == "fastdsac":
+        raise pufferlib.APIUsageError("FastDSAC inference/checkpoint loading is pending 1E")
     package = args["package"]
     module_name = "pufferlib.ocean" if package == "ocean" else f"pufferlib.environments.{package}"
     env_module = importlib.import_module(module_name)
@@ -1782,6 +1787,8 @@ def load_config(env_name, config_dir=None):
         formatter_class=RichHelpFormatter,
         add_help=False,
     )
+    parser.add_argument("--agent", choices=["ppo", "fastdsac"], default="ppo")
+    parser.add_argument("--fastdsac-config", type=str, default=None, help="Explicit native FastDSAC JSON configuration")
     parser.add_argument("--load-model-path", type=str, default=None, help="Path to a pretrained checkpoint")
     parser.add_argument(
         "--load-id", type=str, default=None, help="Kickstart/eval from from a finished Wandb/Neptune run"

@@ -9,6 +9,17 @@ from pufferlib.emulation import GymnasiumPufferEnv, PettingZooPufferEnv
 from pufferlib import PufferEnv, set_buffers
 import pufferlib.spaces
 
+def _extend_infos(destination, infos, agent_offset):
+    """Preserve optional transition locations across vectorization layers."""
+    for info in infos if isinstance(infos, list) else [infos]:
+        if isinstance(info, dict) and "_spiced_transition" in info:
+            info = dict(info)
+            transition = dict(info["_spiced_transition"])
+            transition["offset"] += agent_offset
+            info["_spiced_transition"] = transition
+        destination.append(info)
+
+
 RESET = 0
 STEP = 1
 SEND = 2
@@ -101,6 +112,8 @@ class Serial:
     def _avg_infos(self):
         infos = {}
         for e in self.infos:
+            if isinstance(e, dict) and "_spiced_transition" in e:
+                continue
             for k, v in pufferlib.unroll_nested_dict(e):
                 if k not in infos:
                     infos[k] = []
@@ -149,10 +162,7 @@ class Serial:
                 o, r, d, t, i = env.step(atns)
 
             if i:
-                if isinstance(i, list):
-                    self.infos.extend(i)
-                else:
-                    self.infos.append(i)
+                _extend_infos(self.infos, i, ptr)
 
             ptr = end
 
@@ -486,7 +496,7 @@ class Multiprocessing:
         infos = []
         for i in s_range:
             if self.infos[i]:
-                infos.extend(self.infos[i])
+                _extend_infos(infos, self.infos[i], i * self.agent_ids.shape[1])
                 self.infos[i] = []
 
         agent_ids = self.agent_ids[w_slice].ravel()

@@ -535,6 +535,10 @@ struct Drive {
     float *rewards;
     unsigned char *terminals;
     unsigned char *truncations;
+    // Optional Python-owned transition outputs; normal simulator buffers are untouched.
+    float *transition_observations;
+    unsigned char *transition_terminals;
+    unsigned char *transition_final_valid;
     Log log;
     Log *logs;
     int num_agents;
@@ -1743,6 +1747,9 @@ void remove_bad_trajectories(Drive *env) {
 }
 
 void init(Drive *env) {
+    env->transition_observations = NULL;
+    env->transition_terminals = NULL;
+    env->transition_final_valid = NULL;
     env->human_agent_idx = 0;
     env->timestep = 0;
     env->idm_map = NULL;
@@ -2611,6 +2618,10 @@ static void move_agent_with_controller(Drive *env, int action_idx, int agent_idx
 }
 
 void c_step(Drive *env) {
+    if (env->transition_terminals)
+        memset(env->transition_terminals, 0, env->active_agent_count * sizeof(unsigned char));
+    if (env->transition_final_valid)
+        memset(env->transition_final_valid, 0, env->active_agent_count * sizeof(unsigned char));
     memset(env->rewards, 0, env->active_agent_count * sizeof(float));
     memset(env->terminals, 0, env->active_agent_count * sizeof(unsigned char));
     memset(env->truncations, 0, env->active_agent_count * sizeof(unsigned char));
@@ -2788,6 +2799,14 @@ void c_step(Drive *env) {
         }
     }
 
+    // Preserve the actual event before world resets or Python map replacement.
+    if (env->transition_terminals) {
+        for (int i = 0; i < env->active_agent_count; i++) {
+            env->transition_terminals[i] = env->terminals[i] ||
+                env->entities[env->active_agent_indices[i]].removed;
+        }
+    }
+
     // Truncate episode when all agents are terminated
     int all_terminated = 1;
     if (env->termination_mode == 1) {
@@ -2802,6 +2821,15 @@ void c_step(Drive *env) {
     if (reached_max_episode_len || (all_terminated && env->termination_mode == 1)) {
         for (int i = 0; i < env->active_agent_count; i++) {
             env->truncations[i] = 1;
+        }
+        if (env->transition_observations) {
+            // The binding permits this read-only capture only with zero observation noise.
+            // No simulator observation, event, metric, or random stream is changed.
+            float *regular_observations = env->observations;
+            env->observations = env->transition_observations;
+            compute_observations(env);
+            env->observations = regular_observations;
+            memset(env->transition_final_valid, 1, env->active_agent_count * sizeof(unsigned char));
         }
         add_log(env);
         if (env->async_resets) {
