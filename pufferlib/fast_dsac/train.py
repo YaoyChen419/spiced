@@ -1,9 +1,12 @@
 """Minimal SPiCED training dispatch for the unchanged native FastDSAC learner.
 
-Evaluation/checkpoint loading is a separate lifecycle task. This native baseline
-uses complete vector steps rather than introducing a new async update schedule.
+This native baseline uses complete vector steps. Checkpoints and evaluation are
+platform lifecycle adapters; the learner and network computations stay upstream.
 """
 import copy
+from collections import defaultdict
+from pathlib import Path
+from uuid import uuid4
 from dataclasses import asdict, fields
 import json
 import os
@@ -14,7 +17,9 @@ import torch
 from torch.amp import autocast
 
 import pufferlib
+from .checkpoint import read_checkpoint, resolve_path, restore_checkpoint, save_checkpoint
 from .config import BaseArgs
+from .evaluate import run_evaluation
 from .drive_adapter import DriveTransitions
 from .learner import build_fastdsac
 from .replay_adapter import DriveReplay
@@ -34,10 +39,6 @@ def _configuration(env_name, full_args):
         raise pufferlib.APIUsageError("FastDSAC JSON must contain only native BaseArgs fields")
     if any(key not in overrides for key in ("buffer_size", "total_timesteps", "seed")):
         raise pufferlib.APIUsageError("Explicitly specify replay depth, native vector-iteration budget and seed")
-    if any(overrides.get(key) != 0 for key in ("eval_interval", "render_interval", "save_interval")):
-        raise pufferlib.APIUsageError("This integration requires explicit zero eval/render/save intervals; lifecycle is pending 1E")
-    if overrides.get("use_wandb") is not False:
-        raise pufferlib.APIUsageError("This integration requires use_wandb=False; external logging is pending 1E")
     args = BaseArgs(**overrides)
     if args.use_domain_randomization or args.use_push_randomization or args.use_tuned_reward:
         raise pufferlib.APIUsageError("Humanoid/Playground task overrides do not define SPiCED semantics")
@@ -46,14 +47,19 @@ def _configuration(env_name, full_args):
         raise pufferlib.APIUsageError("Native sizes, update counts and vector-iteration budget must be positive integers")
     if type(args.learning_starts) is not int or args.learning_starts < 0:
         raise pufferlib.APIUsageError("learning_starts must be a nonnegative native vector-iteration count")
+    if any(type(getattr(args, key)) is not int or getattr(args, key) < 0
+           for key in ("eval_interval", "render_interval", "save_interval")):
+        raise pufferlib.APIUsageError("Lifecycle intervals must be nonnegative native vector-iteration counts")
     if args.num_steps != 1:
         raise pufferlib.APIUsageError("This integration supports the native one-step baseline only")
     if args.reward_normalization:
         raise pufferlib.APIUsageError("This baseline supports native reward_normalization=False; masked reward statistics need a separate contract")
-    if args.checkpoint_path or full_args.get("load_model_path") or full_args.get("load_id"):
-        raise pufferlib.APIUsageError("FastDSAC checkpoint loading is pending 1E")
-    if full_args.get("wandb") or full_args.get("neptune") or "LOCAL_RANK" in os.environ:
-        raise pufferlib.APIUsageError("This integration supports local single-device training; external logger lifecycle is pending 1E")
+    if "LOCAL_RANK" in os.environ:
+        raise pufferlib.APIUsageError("FastDSAC currently supports single-device training")
+    if full_args.get("load_id"):
+        raise pufferlib.APIUsageError("Download the artifact first and provide a local checkpoint path")
+    if (full_args.get("wandb") or args.use_wandb) and full_args.get("neptune"):
+        raise pufferlib.APIUsageError("Select only one external logger")
     config = copy.deepcopy(full_args)
     config["fastdsac_requested"] = asdict(args)
     env = config["env"]
@@ -80,7 +86,7 @@ def _configuration(env_name, full_args):
 
 
 def train(env_name, full_args, vecenv=None, policy=None, logger=None):
-    from pufferlib.pufferl import load_env, NoLogger
+    from pufferlib.pufferl import load_env, NoLogger, WandbLogger, NeptuneLogger
 
     if policy is not None:
         raise pufferlib.APIUsageError("The native FastDSAC baseline constructs its own actor and critics")
@@ -91,6 +97,10 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
     torch.backends.cudnn.deterministic = args.torch_deterministic
     if args.cuda and not torch.cuda.is_available():
         raise pufferlib.APIUsageError("CUDA was requested but is unavailable")
+    checkpoint_path = (resolve_path(config) if args.checkpoint_path or config.get("load_model_path") else None)
+    checkpoint = read_checkpoint(checkpoint_path) if checkpoint_path else None
+    owns_logger = logger is None
+    final_path = None
     owns_env = vecenv is None
     vecenv = vecenv or load_env(env_name, config)
     try:
@@ -103,6 +113,9 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
             "batch_size_projection": "vec.batch_size = vec.num_envs",
             "source_vector_batch_size": full_args["vec"].get("batch_size"),
             "effective_vector_batch_size": config["vec"]["batch_size"],
+            "checkpoint_restart": "learner state; simulator reset and replay warmup",
+            "eval_policy_mode": config.get("fastdsac_eval_mode", "stochastic"),
+            "lifecycle_interval_unit": "complete vector iterations; zero disables periodic calls",
             "reward": "SPiCED clip[-1,1] then native normalization",
             "replay_storage_bytes": args.num_envs * args.buffer_size * (
                 4 * (2 * transitions.n_obs + transitions.n_act + 1) + 8 + 8 + 1
@@ -113,11 +126,26 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
         learner = build_fastdsac(args, transitions.n_obs, transitions.n_act, device)
         replay = DriveReplay(args.num_envs, args.buffer_size, transitions.n_obs,
                              transitions.n_act, args.gamma, device)
-        logger = logger or NoLogger(config)
         observations = transitions.reset(args.seed)
-        received = valid_received = sampled = trained = actor_samples = q_updates = actor_updates = 0
+        start_step, counters = 0, {}
+        if checkpoint is not None:
+            start_step, counters = restore_checkpoint(checkpoint, learner, config,
+                                                      vecenv.driver_env, config.get("fastdsac_load_mode", "weights"))
+            print("FastDSAC load: new simulator and empty replay; fresh collection warmup applies")
+        received, valid_received, sampled, trained, actor_samples, q_updates, actor_updates = (
+            counters.get(key, 0) for key in ("received", "valid_received", "sampled", "trained",
+                                            "actor_samples", "q_updates", "actor_updates"))
+        if logger is None:
+            logger_type = (WandbLogger if config.get("wandb") or args.use_wandb else
+                           NeptuneLogger if config.get("neptune") else NoLogger)
+            logger = logger_type(config)
+        directory = Path(config["train"]["data_dir"]) / f"puffer_drive_fastdsac_{logger.run_id}_{uuid4().hex[:8]}"
+        directory.mkdir(parents=True, exist_ok=False)
+        print(f"FastDSAC artifacts: {directory.resolve()}")
+        (directory / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+        environment_stats = defaultdict(list)
         all_logs = []
-        for global_step in range(args.total_timesteps):
+        for collection_step, global_step in enumerate(range(start_step, args.total_timesteps)):
             mark_step()
             active = torch.as_tensor(np.flatnonzero(transitions.active), device=device)
             actions = torch.zeros((args.num_envs, transitions.n_act), device=device)
@@ -132,8 +160,13 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
             observations = transitions.observations
             received += args.num_envs
             valid_received += int(valid.sum().item())
+            for info in transitions.last_environment_infos:
+                for key, value in pufferlib.unroll_nested_dict(info):
+                    if np.isscalar(value) and isinstance(value, (int, float, np.number)):
+                        environment_stats[key].append(float(value))
             metrics = None
-            if global_step > args.learning_starts:
+            # A resumed learner cannot sample a missing historical replay pool.
+            if global_step > args.learning_starts and collection_step > args.learning_starts:
                 for update_index in range(args.num_updates):
                     batch = replay.sample(max(1, args.batch_size // args.num_envs))
                     sampled += replay.last_sampled
@@ -147,7 +180,27 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
                         actor_updates += 1
                         actor_samples += batch.numel()
             learner.step_schedulers()
-            if global_step % 100 == 0 or global_step + 1 == args.total_timesteps:
+            next_step = global_step + 1
+            counters = dict(received=received, valid_received=valid_received, sampled=sampled,
+                            trained=trained, actor_samples=actor_samples, q_updates=q_updates,
+                            actor_updates=actor_updates)
+            done = next_step == args.total_timesteps
+            due = lambda interval: interval > 0 and (next_step % interval == 0 or done)
+            evaluate_due, render_due = due(args.eval_interval), due(args.render_interval)
+            evaluation_logs = {}
+            if due(args.save_interval) or evaluate_due or render_due or done:
+                final_path = save_checkpoint(directory / f"step_{next_step:012d}.pt", learner,
+                                             config, vecenv.driver_env, next_step, counters)
+            if evaluate_due or render_due:
+                result = run_evaluation(final_path, config, directory / f"eval_{next_step:012d}",
+                                        render=render_due)
+                mode = result["policy_mode"]
+                evaluation_logs = {key if mode == "stochastic" else key.replace("eval/", "eval/mean/", 1): value
+                                   for key, value in result["metrics"].items()}
+                if hasattr(logger, "wandb"):
+                    for index, video in enumerate(result["videos"]):
+                        evaluation_logs[f"render/{mode}/{index}"] = logger.wandb.Video(video, format="mp4")
+            if global_step % 100 == 0 or done or evaluate_due or render_due:
                 logs = {key: value.detach().float().mean().item()
                         for key, value in (metrics.items() if metrics is not None else ())}
                 # Update counts are learner calls, not confirmed FP16 scaler-applied steps.
@@ -159,10 +212,25 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
                             q_sample_utd=trained / max(1, valid_received),
                             actor_sample_utd=actor_samples / max(1, valid_received),
                             proposal_sample_utd=sampled / max(1, received))
-                logger.log(logs, step=received)
+                logs.update({"environment/" + key: float(np.mean(values))
+                             for key, values in environment_stats.items()})
+                environment_stats.clear()
+                logs.update({key: value for key, value in evaluation_logs.items()
+                             if isinstance(value, (int, float))})
+                logger.log({**logs, **evaluation_logs}, step=received)
+                with (directory / "metrics.jsonl").open("a", encoding="utf-8") as file:
+                    file.write(json.dumps(logs) + "\n")
                 all_logs.append(logs)
-        # Checkpoint/evaluator/logger-artifact lifecycle is a separate 1E task.
         return all_logs
     finally:
-        if owns_env:
-            vecenv.close()
+        try:
+            if owns_env:
+                vecenv.close()
+        finally:
+            if owns_logger and logger is not None:
+                if final_path is not None:
+                    logger.close(final_path)
+                elif hasattr(logger, "wandb"):
+                    logger.wandb.finish(exit_code=1)
+                elif hasattr(logger, "neptune"):
+                    logger.neptune.stop()

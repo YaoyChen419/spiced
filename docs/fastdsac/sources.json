@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "date": "2026-10-26",
-  "stage": "1D",
+  "stage": "1E",
   "review_mode": "static_only",
   "implementation_started": true,
   "branch": "fastdsac",
@@ -124,7 +124,13 @@
     "pufferlib/vector.py",
     "pufferlib/ocean/drive/drive.py",
     "pufferlib/ocean/drive/drive.h",
-    "pufferlib/ocean/drive/binding.c"
+    "pufferlib/ocean/drive/binding.c",
+    "pufferlib/fast_dsac/checkpoint.py",
+    "pufferlib/fast_dsac/policy.py",
+    "pufferlib/fast_dsac/evaluate.py",
+    "pufferlib/pytorch.py",
+    "pufferlib/ocean/benchmark/evaluator.py",
+    "scripts/evaluate_drive_policy_dataset.py"
   ],
   "reviewed_baseline": {
     "action_type": "continuous",

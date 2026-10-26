@@ -187,6 +187,15 @@ def entropy_probs(logits, probs):
     return -p_log_p.sum(-1)
 
 
+def sample_policy_action(policy, observations, state):
+    """Inference protocol for native actors and existing PPO policies."""
+    if callable(getattr(policy, "act", None)):
+        return policy.act(observations, state), policy.is_continuous
+    logits, _ = policy.forward_eval(observations, state)
+    action, _, _ = sample_logits(logits)
+    return action, isinstance(logits, torch.distributions.Normal)
+
+
 def sample_logits(logits, action=None):
     is_discrete = isinstance(logits, torch.Tensor)
     if isinstance(logits, torch.distributions.Normal):

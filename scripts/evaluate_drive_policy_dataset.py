@@ -119,6 +119,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     add = parser.add_argument
 
+    add("--agent", choices=["ppo", "fastdsac"], default="ppo")
     add("--policy-path", type=Path, required=True, help="Path to the trained policy .pt checkpoint")
     add("--map-dir", type=Path, required=True, help="Directory containing map_XXX.bin files")
     add("--output-dir", type=Path, default=None, help="Directory to save dataframe artifacts and optional videos")
@@ -155,6 +156,14 @@ def load_base_args(cli_args):
     finally:
         sys.argv = argv
 
+    if cli_args.agent == "fastdsac":
+        from pufferlib.fast_dsac.checkpoint import read_checkpoint
+        args = read_checkpoint(cli_args.policy_path)["full_args"]
+        args["agent"] = "fastdsac"
+        args["fastdsac_config"] = None
+        args.pop("fastdsac_effective", None)
+        args["load_id"] = None
+        args["env"]["capture_transitions"] = False
     args["wandb"] = False
     args["neptune"] = False
     args["load_model_path"] = str(cli_args.policy_path)
@@ -372,17 +381,22 @@ def init_rnn_state(base_args: dict, env: Drive, policy):
 def select_action(policy, obs, env: Drive, state: dict, device: str, deterministic: bool):
     with torch.no_grad():
         obs = torch.as_tensor(obs, device=device)
-        logits, _ = policy.forward_eval(obs, state)
-        if deterministic:
-            if isinstance(logits, torch.distributions.Normal):
-                action = logits.mean
-            else:
-                action = torch.stack([head.argmax(dim=-1) for head in logits], dim=-1)
+        if callable(getattr(policy, "act", None)):
+            action = policy.act(obs, state, deterministic=deterministic)
+            continuous = policy.is_continuous
         else:
-            action, _, _ = pufferlib.pytorch.sample_logits(logits)
+            logits, _ = policy.forward_eval(obs, state)
+            continuous = isinstance(logits, torch.distributions.Normal)
+            if deterministic:
+                if continuous:
+                    action = logits.mean
+                else:
+                    action = torch.stack([head.argmax(dim=-1) for head in logits], dim=-1)
+            else:
+                action, _, _ = pufferlib.pytorch.sample_logits(logits)
 
     action = action.detach().cpu().numpy().reshape(env.action_space.shape)
-    if isinstance(logits, torch.distributions.Normal):
+    if continuous:
         action = np.clip(action, env.action_space.low, env.action_space.high)
     return action
 

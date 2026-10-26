@@ -122,16 +122,18 @@ class WOSACEvaluator:
             if len(files_sampled) >= num_target_maps:
                 break
 
-            # Combine batch results into single dataframe
-            df_combined = pd.concat(combined_results)
+        if not combined_results:
+            raise ValueError("WOSAC evaluation produced no scenario records")
+        # Combine batch results into single dataframe
+        df_combined = pd.concat(combined_results)
 
-            # Optionally drop duplicate scenarios (keep first occurrence)
-            if drop_scene_duplicates:
-                initial_count = len(df_combined)
-                df_combined = df_combined[~df_combined.index.duplicated(keep="first")]
-                dropped = initial_count - len(df_combined)
-                if dropped > 0:
-                    print(f"\nDropped {dropped} duplicate scenarios.")
+        # Optionally drop duplicate scenarios (keep first occurrence)
+        if drop_scene_duplicates:
+            initial_count = len(df_combined)
+            df_combined = df_combined[~df_combined.index.duplicated(keep="first")]
+            dropped = initial_count - len(df_combined)
+            if dropped > 0:
+                print(f"\nDropped {dropped} duplicate scenarios.")
 
         print(f"\nCollected {len(df_combined)} agent records from {batch_idx} batches")
 
@@ -236,11 +238,10 @@ class WOSACEvaluator:
                     else:
                         with torch.no_grad():
                             ob_tensor = torch.as_tensor(obs).to(device)
-                            logits, value = policy.forward_eval(ob_tensor, state)
-                            action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
+                            action, continuous = pufferlib.pytorch.sample_policy_action(policy, ob_tensor, state)
                             action_np = action.cpu().numpy().reshape(puffer_env.action_space.shape)
 
-                        if isinstance(logits, torch.distributions.Normal):
+                        if continuous:
                             action_np = np.clip(action_np, puffer_env.action_space.low, puffer_env.action_space.high)
 
                 obs, rewards, terminals, truncations, infos = puffer_env.step(action_np)
@@ -846,6 +847,7 @@ class Evaluator:
         eval_config["env"]["fix_lambdas"] = True
         eval_config["env"]["fix_rewards"] = True  # Fix to the ini file ones for all agents
         eval_config["env"]["async_resets"] = False  # Important
+        eval_config["env"]["capture_transitions"] = False
         eval_config["env"]["lambda_value"] = configs["env"]["lambda_value"]
         eval_config["env"]["obs_partner_noise_speed"] = 0.0
         eval_config["env"]["obs_partner_noise_pos"] = 0.0
@@ -901,7 +903,7 @@ class Evaluator:
         needs_stats_first = render_eval and self.render_select_mode not in (self.RENDER_FIRST, self.RENDER_RANDOM)
 
         if needs_stats_first:
-            env_logs = self._run_rollout(policy, env, per_env_logs=True)
+            env_logs = self._run_rollout(policy, env, mode=mode, per_env_logs=True)
             render_env_idx = self.select_render_env(env_logs)
 
         else:
@@ -948,7 +950,7 @@ class Evaluator:
 
         info_list = []
         for time_idx in range(self.sim_steps):
-            if mode == "human_replay" and not terminals[render_env_idx]:
+            if mode == "human_replay" and render_env_idx is not None and not terminals[render_env_idx]:
                 driver.render(view_mode=view_mode, env_idx=render_env_idx)
             elif mode == "self_play" and render_env_idx is not None:
                 driver.render(view_mode=view_mode, env_idx=render_env_idx)
@@ -956,12 +958,11 @@ class Evaluator:
             # Get action from policy
             with torch.no_grad():
                 ob_tensor = torch.as_tensor(obs).to(device)
-                logits, value = policy.forward_eval(ob_tensor, state)
-                action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
+                action, continuous = pufferlib.pytorch.sample_policy_action(policy, ob_tensor, state)
                 action_np = action.cpu().numpy().reshape(env.action_space.shape)
 
             # Clip continuous actions to valid range
-            if isinstance(logits, torch.distributions.Normal):
+            if continuous:
                 action_np = np.clip(action_np, env.action_space.low, env.action_space.high)
 
             # Step environment

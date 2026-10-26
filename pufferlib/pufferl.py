@@ -1308,6 +1308,9 @@ def eval(env_name, args=None, vecenv=None, policy=None):
     """Evaluate a policy."""
 
     args = args or load_config(env_name)
+    if args.get("agent", "ppo") == "fastdsac":
+        from pufferlib.fast_dsac.evaluate import evaluate
+        return evaluate(env_name, args, vecenv=vecenv, policy=policy)
     args["env"]["termination_mode"] = 0
 
     wosac_enabled = args["eval"]["wosac_realism_eval"]
@@ -1738,7 +1741,8 @@ def _load_state_dict(checkpoint, device):
 
 def load_policy(args, vecenv, env_name=""):
     if args.get("agent", "ppo") == "fastdsac":
-        raise pufferlib.APIUsageError("FastDSAC inference/checkpoint loading is pending 1E")
+        from pufferlib.fast_dsac.policy import load_policy as load_fastdsac_policy
+        return load_fastdsac_policy(args, vecenv)
     package = args["package"]
     module_name = "pufferlib.ocean" if package == "ocean" else f"pufferlib.environments.{package}"
     env_module = importlib.import_module(module_name)
@@ -1788,6 +1792,9 @@ def load_config(env_name, config_dir=None):
         add_help=False,
     )
     parser.add_argument("--agent", choices=["ppo", "fastdsac"], default="ppo")
+    parser.add_argument("--fastdsac-load-mode", choices=["weights", "resume"], default="weights",
+                        help="Initialize weights or restore learner state with a fresh replay warmup")
+    parser.add_argument("--fastdsac-eval-mode", choices=["stochastic", "mean"], default="stochastic")
     parser.add_argument("--fastdsac-config", type=str, default=None, help="Explicit native FastDSAC JSON configuration")
     parser.add_argument("--load-model-path", type=str, default=None, help="Path to a pretrained checkpoint")
     parser.add_argument(

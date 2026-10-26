@@ -1,0 +1,163 @@
+"""Versioned SPiCED checkpoints; simulator/replay state is deliberately not serialized."""
+import copy
+from dataclasses import asdict
+import os
+from pathlib import Path
+import random
+
+import numpy as np
+import torch
+
+SOURCE = "7c916b430d474ee80df0dc391ddfd1c90c50bbe0"
+MODULES = ("actor", "qnet", "qnet_target", "obs_normalizer",
+           "critic_obs_normalizer", "reward_normalizer")
+OPTIMIZERS = ("q_optimizer", "actor_optimizer", "alpha_optimizer")
+SCHEDULERS = ("q_scheduler", "actor_scheduler", "alpha_scheduler")
+
+
+def read_checkpoint(path):
+    # Only load trusted local checkpoints: native optimizer/RNG objects need pickle.
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    if not isinstance(checkpoint, dict) or (
+        checkpoint.get("algorithm"), checkpoint.get("schema_version"),
+        checkpoint.get("architecture"), checkpoint.get("algorithm_source")
+    ) != ("fastdsac", 1, "native_mlp_v1", SOURCE):
+        raise ValueError("Expected a version-1 native FastDSAC SPiCED checkpoint")
+    return checkpoint
+
+
+def validate_spaces(checkpoint, env):
+    spec = checkpoint["spaces"]
+    obs = env.single_observation_space
+    act = env.single_action_space
+    if (tuple(obs.shape) != tuple(spec["observation_shape"])
+            or tuple(act.shape) != tuple(spec["action_shape"])
+            or str(obs.dtype) != spec["observation_dtype"]
+            or str(act.dtype) != spec["action_dtype"]
+            or not np.array_equal(act.low, spec["action_low"])
+            or not np.array_equal(act.high, spec["action_high"])):
+        raise ValueError("Checkpoint observation/action contract differs from the environment")
+    layout = {key: getattr(env, key) for key in checkpoint["spaces"]["observation_layout"]}
+    if layout != checkpoint["spaces"]["observation_layout"]:
+        raise ValueError("Checkpoint observation feature layout differs from the environment")
+    saved_env = checkpoint["full_args"]["env"]
+    if env.dynamics_model != saved_env["dynamics_model"]:
+        raise ValueError("Checkpoint dynamics model differs from the environment")
+
+
+def save_checkpoint(path, learner, config, env, next_step, counters):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    obs, act = env.single_observation_space, env.single_action_space
+    state = {
+        "algorithm": "fastdsac", "schema_version": 1,
+        "architecture": "native_mlp_v1", "algorithm_source": SOURCE,
+        "args": asdict(learner.args), "full_args": copy.deepcopy(config),
+        "spaces": {"observation_shape": tuple(obs.shape), "action_shape": tuple(act.shape),
+                   "observation_dtype": str(obs.dtype), "action_dtype": str(act.dtype),
+                   "action_low": act.low.copy(), "action_high": act.high.copy(),
+                   "observation_layout": {key: getattr(env, key) for key in (
+                       "ego_features", "partner_features", "road_features",
+                       "max_partner_objects", "max_road_objects", "uses_memory", "memory_size")}},
+        "modules": {name: getattr(learner, name).state_dict() for name in MODULES},
+        "optimizers": {name: getattr(learner, name).state_dict() for name in OPTIMIZERS},
+        "schedulers": {name: getattr(learner, name).state_dict() for name in SCHEDULERS},
+        "log_alpha": learner.log_alpha.detach(),
+        "meanstd": {name: learner.meanstd.get(name) for name in ("mean_std1", "mean_std2")},
+        "scaler": learner.scaler.state_dict(),
+        "next_step": next_step, "counters": dict(counters),
+        "rng": {"python": random.getstate(), "numpy": np.random.get_state(),
+                "torch": torch.get_rng_state(),
+                "cuda": torch.cuda.get_rng_state(learner.device) if learner.args.cuda else None},
+        "restart_contract": "learner state only; new simulator and empty replay require fresh warmup",
+    }
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    try:
+        torch.save(state, temporary)
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return str(path)
+
+
+def _to_device(value, device):
+    if isinstance(value, torch.Tensor):
+        return value.to(device)
+    if isinstance(value, dict):
+        return {key: _to_device(item, device) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_to_device(item, device) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_to_device(item, device) for item in value)
+    return value
+
+
+def restore_checkpoint(checkpoint, learner, config, env, mode):
+    validate_spaces(checkpoint, env)
+    current, saved = asdict(learner.args), checkpoint["args"]
+    # Weights initialization may change the run budget, but never the network definition.
+    keys = {"actor_hidden_dim", "critic_hidden_dim", "obs_normalization",
+            "std_min", "std_max", "log_std_init", "v_min", "v_max"}
+    if mode == "resume":
+        keys = set(current) - {"cuda", "device_rank", "checkpoint_path", "use_wandb",
+                               "project", "exp_name", "eval_interval", "render_interval", "save_interval"}
+        if config["env"] != checkpoint["full_args"]["env"]:
+            raise ValueError("Learner resume requires the same SPiCED environment configuration")
+    mismatches = [key for key in sorted(keys) if current[key] != saved[key]]
+    if mismatches:
+        raise ValueError(f"Checkpoint configuration differs: {mismatches}")
+    if mode == "weights":
+        for name in ("actor", "obs_normalizer", "critic_obs_normalizer", "qnet", "qnet_target"):
+            getattr(learner, name).load_state_dict(checkpoint["modules"][name], strict=True)
+        return 0, {}
+    if mode != "resume":
+        raise ValueError("Load mode must be weights or resume")
+    if not 0 <= checkpoint["next_step"] < learner.args.total_timesteps:
+        raise ValueError("Checkpoint has no remaining native vector iterations in this budget")
+    for name in MODULES:
+        getattr(learner, name).load_state_dict(checkpoint["modules"][name], strict=True)
+    with torch.no_grad():
+        learner.log_alpha.copy_(checkpoint["log_alpha"].to(learner.device))
+    for key, value in checkpoint["meanstd"].items():
+        learner.meanstd[key] = _to_device(value, learner.device)
+    for name in OPTIMIZERS:
+        optimizer = getattr(learner, name)
+        state = copy.deepcopy(checkpoint["optimizers"][name])
+        # Native AdamW learning rates are tensors on the learner device.
+        for group in state["param_groups"]:
+            for key in ("lr", "initial_lr"):
+                if isinstance(group.get(key), torch.Tensor):
+                    group[key] = group[key].to(learner.device)
+        optimizer.load_state_dict(state)
+    for name in SCHEDULERS:
+        getattr(learner, name).load_state_dict(_to_device(checkpoint["schedulers"][name], learner.device))
+    learner.scaler.load_state_dict(checkpoint["scaler"])
+    random.setstate(checkpoint["rng"]["python"])
+    np.random.set_state(checkpoint["rng"]["numpy"])
+    torch.set_rng_state(checkpoint["rng"]["torch"])
+    if learner.args.cuda and checkpoint["rng"]["cuda"] is not None:
+        torch.cuda.set_rng_state(checkpoint["rng"]["cuda"], learner.device)
+    return checkpoint["next_step"], dict(checkpoint["counters"])
+
+
+def resolve_path(config):
+    explicit = config.get("load_model_path")
+    native = config.get("fastdsac_effective", {}).get("checkpoint_path")
+    if not native and config.get("fastdsac_config"):
+        import json
+        with open(config["fastdsac_config"], encoding="utf-8") as file:
+            native = json.load(file).get("checkpoint_path")
+    if explicit and native and Path(explicit).resolve() != Path(native).resolve():
+        raise ValueError("Conflicting platform and native checkpoint paths")
+    path = explicit or native
+    if config.get("load_id"):
+        raise ValueError("Download the FastDSAC artifact first and supply its local --load-model-path")
+    if path == "latest":
+        paths = list(Path(config["train"]["data_dir"]).glob("puffer_drive_fastdsac_*/*.pt"))
+        if not paths:
+            raise ValueError("No local FastDSAC checkpoints found")
+        path = max(paths, key=lambda item: item.stat().st_mtime_ns)
+    if not path:
+        raise ValueError("FastDSAC loading requires an explicit checkpoint path")
+    return str(Path(path).resolve())
