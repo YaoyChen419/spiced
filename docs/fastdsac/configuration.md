@@ -1,0 +1,71 @@
+# FastDSAC 1A：参数来源与差异表
+
+本文件是静态配置契约，不是可执行配置。以两个main的锁定SHA为依据。算法特征/参数各自保留，环境与组件最终用于公平对照。
+
+## 1. 平台保留与显式接口差异
+
+| 项目 | SPiCED main | 原生FastDSAC接入契约 |
+|---|---|---|
+| dynamics_model | delta_local | 保持，用户已确定 |
+| action_type | discrete | continuous，原生算法需要；不改变C物理映射 |
+| continuous delta_local维数 | Python声明2，C读取3 | 修复到3维；当前仅登记，尚未改代码 |
+| rnn_name/policy | Recurrent/Drive | 阶段1原生MLP，不构造Drive/LSTM；以后分阶段加入 |
+| reward/goal/碰撞/越界 | +1/-1/-1 | 保持 |
+| goal_radius/episode_length/dt | 2.5/110/.1 | 保持，禁止带入旧版本150/2.0 |
+| lambda_value | 0 | 不增加anchor loss；保留平台功能 |
+| 训练reward预处理 | clip[-1,1] | 平台边界保留，再按原生算法设置normalization |
+| 执行动作 | 原生连续策略在send前clip到空间界 | 保留；replay/概率采用原Gaussian提案 |
+| 评估 | 原生sample_logits随机采样 | 同协议；确定性均值另设显式模式 |
+| 地图/控制器/reset/观测 | drive.ini及原生实现 | 无算法专属改动；数据存在性尚未运行核验 |
+
+其余env/vec/eval字段以锁定main为来源，不在1A逐项重新调参。并行数是任务资源配置，算法网络参数不随PPO设置覆盖。
+
+## 2. 原生BaseArgs与代码生效行为
+
+以下以hyperparams.py的BaseArgs为来源；不自动套用Humanoid或Playground任务覆盖。SPiCED独立配置从这些值显式构造，运行配置仍须后续审核。
+
+| 参数/行为 | 原生值/单位 | 处置 |
+|---|---|---|
+| actor_hidden_dim/critic_hidden_dim | 512/1024 | 保留原生宽度，不用参考分支256 |
+| actor/critic lr与end | 均3e-4 | 保留，不用PPO学习率 |
+| AdamW weight_decay | .1（含alpha optimizer） | 保留 |
+| gamma/tau | .99/.1 | 保留 |
+| policy_noise | .001，目标动作均值中心变换尺度c | 保留，不能解释为TD3采集噪声 |
+| std_min/std_max | .001/.4，代码裁log_std后exp | 保留实际语义 |
+| log_std_init | BaseArgs=0 | 保留该基础值；Humanoid=-2不是SPiCED默认 |
+| alpha初值 | 1e-4，代码常量 | 保留 |
+| target_entropy | BaseArgs声明0；代码实际=-n_act | 实际3维动作时为-3，记录生效值 |
+| Q均值范围 | [-250,250] | 保留基础值；不套C51的±100，也不按reward界忽略熵项 |
+| bias/use_cdq | .1/True | 保留 |
+| Q std EMA | tau_b=.005，代码常量 | 保留 |
+| Q采样与target bound | 采样z限±3；bound为3×EMA std | 保留 |
+| num_steps | 1 | 保留，阶段1不加多步 |
+| num_updates/policy_frequency | 2/2 | 保留原生块内条件，默认一块2Q/1Actor/1alpha |
+| batch_size | 32768，名义值 | 记录实际采样量；原代码floor按agent均分，不悄悄换精确全局抽样 |
+| obs_normalization/reward_normalization | True/False | 保留原实现与默认；不继承Drive分支关闭obs normalization |
+| use_grad_norm_clipping/max_grad_norm | False/0 | 保留，不继承PPO grad clip=1 |
+| disable_bootstrap | False | 保留；平台需提供准确终止/超时和final obs |
+| amp/amp_dtype | True/bf16 | 原生配置，不在1A执行或为了检查改默认 |
+| compile/compile_mode | True/reduce-overhead | 原生配置，不在1A执行编译 |
+
+原生normalizer在采集和回放obs/next_obs调用中会更新统计，评估update=False。不得未经审核改成另一种统计更新频率。原生scheduler按外层global_step调用，不能简单改成每次gradient update调用。
+
+## 3. 参数单位：已识别、尚未冻结的运行映射
+
+| 参数 | 原生基础值与单位 | 后续必须明确 |
+|---|---|---|
+| num_envs | 128，同步向量槽 | 从实际SPiCED vector元数据派生，区分总agent/worker/本次返回 |
+| learning_starts | 10，代码global_step>10 | 不能变成10条transition或>=10；异步等价单位需在1C/1D明确 |
+| buffer_size | 51200，每agent时间深度 | 总容量=num_agents×深度；必须先算显存，未经审核不直接分配 |
+| total_timesteps | 100000，外层向量循环 | SPiCED的20B是agent步，不可同名照搬；正式预算另审 |
+| eval/render/save_interval | 1000/5000/20000，原生循环单位 | 平台功能保留，触发单位明确，不能照搬PPO epoch |
+| seed | FastDSAC=1；SPiCED=42 | 运行种子属实验配置，首跑前明确记录；1A不自行选定 |
+
+原生rb.sample每agent抽max(1,floor(batch_size/num_envs))；实际batch=num_envs×该数量。名义Q sample-based UTD=2×实际batch/一次逻辑采集新增量。对异步返回、无效槽和就绪worker的处理必须独立审查，不能从FastTD3借一个train_interval改变原生预算。
+
+本节未冻结的只是运行/资源映射；算法原生值、单位、禁止隐式覆盖的边界已经列明。不在1A编写可执行启动命令，不承诺已有运行兼容性。
+
+## 4. 当前明确不继承
+
+不继承PPO的GAE、V-trace、clip loss、value loss、Adam配置、更新epoch、BPTT批量；不继承FastTD3的C51、sharedQ、Q256、TD3噪声、PER、回放容量、学习间隔或timeout proxy。
+原生SPiCED输入/执行边界是平台契约，保留它们的依据已在1A-contract.md逐项定位。

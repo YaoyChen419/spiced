@@ -1,0 +1,97 @@
+{
+  "schema_version": 1,
+  "date": "2026-10-26",
+  "stage": "1A",
+  "review_mode": "static_only",
+  "implementation_started": false,
+  "branch": "fastdsac",
+  "platform": {
+    "repository": "https://github.com/YaoyChen419/spiced",
+    "ref": "main",
+    "commit": "c8ea358305e76615018d7adf1f82a886450f09c5",
+    "files": [
+      {
+        "path": "pufferlib/config/default.ini",
+        "sha256": "1871acb5c49bc8148cca224f3bc0c9b261362f714d6aa9dc1811f72bd72a7020"
+      },
+      {
+        "path": "pufferlib/config/ocean/drive.ini",
+        "sha256": "8508043f4e92c9e282cf75e355733fe539b1f95e6dbb00b82e7404b912226918"
+      },
+      {
+        "path": "pufferlib/pufferl.py",
+        "sha256": "2894ec0bb7765bd16a83ba725c7b5e5c0e27c30d5a312f2be4887cd7e1d948c4"
+      },
+      {
+        "path": "pufferlib/models.py",
+        "sha256": "2bb64cacf1262ceb184d8594ffcab0e601a08932c43025f977ff853799f0de82"
+      },
+      {
+        "path": "pufferlib/ocean/drive/drive.py",
+        "sha256": "6ada4f0f0cfed2233cbe12b85d2c06e462e8a3f60b02e1b5c65a13d931fa5349"
+      },
+      {
+        "path": "pufferlib/ocean/drive/drive.h",
+        "sha256": "6cd3a0385f8c7e4603672259c3f4c5a90826b8baec1228e900ba4866a719c2f9"
+      },
+      {
+        "path": "pufferlib/ocean/benchmark/evaluator.py",
+        "sha256": "35c18b752fdfdf0c81b5fa9572dd97ced98947762e9f3b6ed02c0a26f8be20f5"
+      },
+      {
+        "path": "pufferlib/ocean/torch.py",
+        "sha256": "d4f39045d43b6cc4affd3496f9d4dde8bdc3ea042af93e83eccf4b2e0cfe4864"
+      }
+    ]
+  },
+  "algorithm": {
+    "repository": "https://github.com/luge66/FastDSAC",
+    "ref": "main",
+    "commit": "7c916b430d474ee80df0dc391ddfd1c90c50bbe0",
+    "files": [
+      {
+        "path": "fast_dsac/fastdsac.py",
+        "sha256": "54ff8ce7d45dd9f310d260907c70a6ec5336986ae852f948919fde4a31132ecd"
+      },
+      {
+        "path": "fast_dsac/fastdsac_net.py",
+        "sha256": "52dcba6524fb961ccbd2398e4d640cb63bc91ad57d3e12f3db392722ab099fe6"
+      },
+      {
+        "path": "fast_dsac/fast_dsac_utils.py",
+        "sha256": "f57fd9597215d912127adeafd141568b2f0ec0cce23dda42c5cd47401130b56e"
+      },
+      {
+        "path": "fast_dsac/hyperparams.py",
+        "sha256": "992c50c295ee88c4f9a99b9b6f1eb74368e87ee28e53eb4b854d83b2d0610d65"
+      },
+      {
+        "path": "fast_dsac/__init__.py",
+        "sha256": "cd370cb44998a3e5854b57f2ea7cebdb34c230f8cff28db152df7e2b5456f409"
+      },
+      {
+        "path": "setup.py",
+        "sha256": "eaf23601bae26bd13edb3811e7b626b585168ad71eb07f3a73ce10e9f42112ca"
+      },
+      {
+        "path": "LICENSE",
+        "sha256": "9afe0ea26050aab58e360ab9590bfef64f7392b390b42b636d4cc288057797d5"
+      }
+    ]
+  },
+  "authorized_task": {
+    "dynamics_model": "delta_local",
+    "native_algorithm": true,
+    "interface_repairs_allowed": true,
+    "drive_encoder_stage": "later",
+    "lstm_stage": "later",
+    "tests_authorized": false,
+    "training_authorized": false
+  },
+  "reference_only": {
+    "repository": "https://github.com/YaoyChen419/spiced",
+    "ref": "ftlstm-sharedQ",
+    "commit": "0a9ffcefee3ee0f2893967b96ad323356e5ca3ec",
+    "inheritance": "none"
+  }
+}
