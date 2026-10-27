@@ -330,17 +330,19 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
             done = next_step == args.total_timesteps
             due = lambda interval: interval > 0 and (next_step % interval == 0 or done)
             evaluate_due, render_due = due(args.eval_interval), due(args.render_interval)
+            checkpoint_due = due(args.save_interval) or done
+            wosac_due = checkpoint_due and config["eval"]["wosac_realism_eval"]
             evaluation_logs = {}
-            if due(args.save_interval) or evaluate_due or render_due or done:
+            if checkpoint_due or evaluate_due or render_due:
                 final_path = save_checkpoint(directory / f"step_{next_step:012d}.pt", learner,
                                              config, vecenv.driver_env, next_step, counters,
                                              collection_progress=(None if collector is None else {
                                                  key: getattr(collector, key) for key in (
                                                      "window_id", "window_steps", "window_slots",
                                                      "total_steps", "last_window_slots")}))
-            if evaluate_due or render_due:
+            if evaluate_due or render_due or wosac_due:
                 result = run_evaluation(final_path, config, directory / f"eval_{next_step:012d}",
-                                        render=render_due)
+                                        render=render_due, standard=evaluate_due or render_due, wosac=wosac_due)
                 mode = result["policy_mode"]
                 evaluation_logs = {key if mode == "stochastic" else key.replace("eval/", "eval/mean/", 1): value
                                    for key, value in result["metrics"].items()}
@@ -354,7 +356,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
                         key = prefix if index == 0 else f"{prefix}/{index}"
                         evaluation_logs[key] = logger.wandb.Video(
                             video, format="mp4", caption=f"{path.stem}_agent_steps_{agent_steps}_{mode}")
-            if done or agent_steps == 0 or time.time() > last_log_time + 0.25 or evaluate_due or render_due:
+            if done or agent_steps == 0 or time.time() > last_log_time + 0.25 or evaluate_due or render_due or wosac_due:
                 tick = time.time()
                 elapsed = max(tick - last_log_time, 1e-12)
                 # SPiCED names and collection units; algorithm-only fields stay explicit.

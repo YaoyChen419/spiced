@@ -6,6 +6,19 @@ import subprocess
 import json
 
 
+def wosac_log_metrics(wosac_metrics):
+    """SPiCED WOSAC dashboard fields; values are existing scenario aggregates."""
+    return {
+        "eval/wosac_realism_meta_score_mean": wosac_metrics["realism_meta_score"],
+        "eval/wosac_realism_meta_score_std": wosac_metrics["realism_meta_score_std"],
+        "eval/wosac_kinematic_metrics": wosac_metrics["kinematic_metrics"],
+        "eval/wosac_interactive_metrics": wosac_metrics["interactive_metrics"],
+        "eval/wosac_map_based_metrics": wosac_metrics["map_based_metrics"],
+        "eval/wosac_ade": wosac_metrics["ade"],
+        "eval/wosac_min_ade": wosac_metrics["min_ade"],
+    }
+
+
 def run_wosac_eval_in_subprocess(config, logger, global_step):
     """
     Run WOSAC evaluation in a subprocess and log metrics to wandb.
@@ -75,21 +88,7 @@ def run_wosac_eval_in_subprocess(config, logger, global_step):
                 # Log to wandb if available
                 if hasattr(logger, "wandb") and logger.wandb:
                     logger.wandb.log(
-                        {
-                            "eval/wosac_realism_meta_score_mean": wosac_metrics["realism_meta_score"],
-                            "eval/wosac_realism_meta_score_std": wosac_metrics["realism_meta_score_std"],
-                            "eval/wosac_kinematic_metrics": wosac_metrics["kinematic_metrics"],
-                            "eval/wosac_interactive_metrics": wosac_metrics["interactive_metrics"],
-                            "eval/wosac_map_based_metrics": wosac_metrics["map_based_metrics"],
-                            "eval/wosac_ade": wosac_metrics["ade"],
-                            "eval/wosac_min_ade": wosac_metrics["min_ade"],
-                            # "eval/wosac_likelihood_ttc": wosac_metrics["likelihood_time_to_collision"],
-                            # "eval/wosac_likelihood_collision": wosac_metrics["likelihood_collision_indication"],
-                            # "eval/wosac_likelihood_dist_to_no": wosac_metrics["likelihood_distance_to_nearest_object"],
-                            # "eval/num_collisions_sim": wosac_metrics["num_collisions_sim"],
-                            # "eval/num_collisions_ref": wosac_metrics["num_collisions_ref"],
-                            # "eval/wosac_total_num_agents": wosac_metrics["total_num_agents"],
-                        },
+                        wosac_log_metrics(wosac_metrics),
                         step=global_step,
                     )
         else:

@@ -14,10 +14,23 @@ import torch
 from .architecture import ARCHITECTURES, checkpoint_model_spec, checkpoint_collection_spec, validate_selection, validate_timeout_selection
 from .checkpoint import read_checkpoint, resolve_path
 from .policy import load_policy
+from pufferlib.utils import wosac_log_metrics
 
 
-def run_evaluation(checkpoint_path, config, output_dir, render=False):
+def _seed_evaluation(native):
+    """Give each protocol its own reproducible stream inside the child process."""
+    random.seed(native["seed"])
+    np.random.seed(native["seed"])
+    torch.manual_seed(native["seed"])
+    torch.backends.cudnn.deterministic = native["torch_deterministic"]
+    torch.set_float32_matmul_precision("high")
+
+
+def run_evaluation(checkpoint_path, config, output_dir, render=False, *, standard=True, wosac=None):
     """Run existing platform protocols in a child process; propagate failures."""
+    if type(standard) is not bool or (wosac is not None and type(wosac) is not bool):
+        raise ValueError("Evaluation protocol selectors must be boolean")
+    wosac = config["eval"]["wosac_realism_eval"] if wosac is None else wosac
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=False)
     root = Path(__file__).resolve().parents[2]
@@ -34,7 +47,7 @@ def run_evaluation(checkpoint_path, config, output_dir, render=False):
     config["env"].setdefault("ini_file_path", str(root / "pufferlib/config/ocean/drive.ini"))
     request = output_dir / "request.json"
     request.write_text(json.dumps({"config": config, "render": render,
-                                   "root": str(root)}, indent=2), encoding="utf-8")
+                                   "standard": standard, "wosac": wosac, "root": str(root)}, indent=2), encoding="utf-8")
     result = output_dir / "result.json"
     environment = os.environ.copy()
     environment["PYTHONPATH"] = str(root) + os.pathsep + environment.get("PYTHONPATH", "")
@@ -60,16 +73,15 @@ def _evaluate(request, output_dir):
     from pufferlib.ocean.benchmark.evaluator import Evaluator, WOSACEvaluator
 
     config = request["config"]
+    standard = request.get("standard", True)
+    wosac = request.get("wosac", config["eval"]["wosac_realism_eval"])
     checkpoint = read_checkpoint(config["load_model_path"])
     spec = checkpoint_model_spec(checkpoint)
     validate_selection(config.get("fastdsac_network"), spec)
     validate_timeout_selection(config, checkpoint)
     native = checkpoint["args"]
-    random.seed(native["seed"])
-    np.random.seed(native["seed"])
-    torch.manual_seed(native["seed"])
-    torch.backends.cudnn.deterministic = native["torch_deterministic"]
-    torch.set_float32_matmul_precision("high")
+    if standard:
+        _seed_evaluation(native)
     config["rnn_name"] = None
     config["train"]["use_rnn"] = spec["architecture"] == ARCHITECTURES["drive_lstm"]
     config["env"].update(action_type="continuous", uses_memory=False, memory_size=0,
@@ -83,27 +95,31 @@ def _evaluate(request, output_dir):
     config["vec"]["seed"] = native["seed"]
     config["eval"]["render_human_replay_eval"] &= request["render"]
     config["eval"]["render_self_play_eval"] &= request["render"]
-    evaluator = Evaluator(config)
-    for mode, enabled, env_config, attr in (
-        ("human_replay", config["eval"]["human_replay_eval"], evaluator.hr_eval_config, "hr_env"),
-        ("self_play", config["eval"]["self_play_eval"], evaluator.sp_eval_config, "sp_env"),
-    ):
-        if not enabled:
-            continue
-        render = config["eval"]["render_" + mode + "_eval"]
-        _workdir(output_dir / mode, request["root"], render)
-        env_config["vec"]["seed"] = native["seed"]
-        env = load_env("puffer_drive", env_config)
-        try:
-            setattr(evaluator, attr, env)
-            policy = load_policy(config, env)
-            evaluator.rollout(policy, mode=mode)
-            if render:
-                env.driver_env.stop_recorder(0)
-        finally:
-            env.close()
-    metrics = evaluator.collect_stats()
-    if config["eval"]["wosac_realism_eval"]:
+    metrics = {}
+    if standard:
+        evaluator = Evaluator(config)
+        for mode, enabled, env_config, attr in (
+            ("human_replay", config["eval"]["human_replay_eval"], evaluator.hr_eval_config, "hr_env"),
+            ("self_play", config["eval"]["self_play_eval"], evaluator.sp_eval_config, "sp_env"),
+        ):
+            if not enabled:
+                continue
+            render = config["eval"]["render_" + mode + "_eval"]
+            _workdir(output_dir / mode, request["root"], render)
+            env_config["vec"]["seed"] = native["seed"]
+            env = load_env("puffer_drive", env_config)
+            try:
+                setattr(evaluator, attr, env)
+                policy = load_policy(config, env)
+                evaluator.rollout(policy, mode=mode)
+                if render:
+                    env.driver_env.stop_recorder(0)
+            finally:
+                env.close()
+        metrics = evaluator.collect_stats()
+    wosac_metrics = None
+    if wosac:
+        _seed_evaluation(native)
         cfg = copy.deepcopy(config)
         if cfg["eval"]["backend"] != "PufferEnv":
             raise ValueError("SPiCED WOSAC requires the PufferEnv backend")
@@ -122,11 +138,13 @@ def _evaluate(request, output_dir):
             values.update(total_num_agents=frame["num_agents_per_scene"].sum(),
                           total_unique_scenarios=frame.index.unique().shape[0],
                           realism_meta_score_std=frame["realism_meta_score"].std())
-            metrics.update({"eval/wosac/" + key: float(value) for key, value in values.items()})
+            wosac_metrics = {key: float(value) for key, value in values.items()}
+            metrics.update(wosac_log_metrics(wosac_metrics))
         finally:
             env.close()
     # Distinguish stochastic samples from mean actions in benchmark exports.
-    return {"metrics": metrics, "model_spec": spec, "collection_spec": checkpoint_collection_spec(checkpoint), "policy_mode": config.get("fastdsac_eval_mode", "stochastic"),
+    return {"metrics": metrics, "wosac_metrics": wosac_metrics,
+            "protocols": {"standard": standard, "wosac": wosac}, "model_spec": spec, "collection_spec": checkpoint_collection_spec(checkpoint), "policy_mode": config.get("fastdsac_eval_mode", "stochastic"),
             "seed": native["seed"], "environment_reset_seed": 0, "checkpoint": config["load_model_path"],
             "videos": [str(path) for path in sorted(output_dir.glob("*/*.mp4"))]}
 

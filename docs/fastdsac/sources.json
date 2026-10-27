@@ -159,7 +159,8 @@
     "pufferlib/fast_dsac/prioritized_replay.py",
     "pufferlib/fast_dsac/per_computation.py",
     "pufferlib/fast_dsac/replay_config.py",
-    "pufferlib/fast_dsac/platform_config.py"
+    "pufferlib/fast_dsac/platform_config.py",
+    "pufferlib/utils.py"
   ],
   "reviewed_baseline": {
     "action_type": "continuous",
@@ -217,6 +218,12 @@
       "upstream": "pufferlib/fast_td3_utils.py::PrioritizedReplay",
       "commit": "0a9ffcefee3ee0f2893967b96ad323356e5ca3ec",
       "transform": "metadata-only full-vector segment tracking over caller-owned raw storage; preserve proportional sampling/IS/amax feedback; add slot ownership, absolute generations and stale-feedback guards"
+    },
+    {
+      "path": "pufferlib/utils.py",
+      "upstream": "pufferlib/utils.py::run_wosac_eval_in_subprocess W&B dictionary",
+      "commit": "c8ea358305e76615018d7adf1f82a886450f09c5",
+      "transform": "extract unchanged seven-field WOSAC mapping into wosac_log_metrics; original PPO call and FastDSAC use one mapping"
     }
   ],
   "phase3_status": {
@@ -295,21 +302,21 @@
     "runtime_validation": "not_run",
     "online_wandb_validation": "not_run",
     "legacy_resume_axis": "new logger mask counter resets explicitly if missing",
-    "static_review": "36 source/AST comparisons matched; core learner and all sample/update calls unchanged"
+    "static_review": "36 source/AST comparisons matched; core learner and all sample/update calls unchanged",
+    "wosac_fields": "shared native seven-field mapping; eval/wosac_ prefix; raw results retained separately"
   },
   "alignment_repairs": {
-    "step": 2,
-    "scope": "platform LSTM dimensions, selectors and checkpoint construction",
+    "step": 3,
+    "scope": "WOSAC native dashboard keys and checkpoint-triggered evaluation",
     "implementation": "wired_static_review_only",
     "native_defaults": "preserved unless explicitly overridden",
     "runtime_validation": "not_run",
     "remaining": [
-      "WOSAC keys and lifecycle",
       "periodic checkpoint artifacts",
       "suite adapters",
       "runtime acceptance requires separate scope confirmation"
     ],
-    "static_review": "57 source/AST comparisons matched; native learning bodies, heads, optimizer and recurrence retained",
+    "static_review": "32 source/AST comparisons matched; native scoring and scenario aggregates unchanged",
     "checkpoint_schema": 5,
     "legacy_checkpoint_schemas": [
       1,
@@ -317,6 +324,8 @@
       3,
       4
     ],
-    "rnn_contract": "independent input/hidden dimensions; native Actor head width guarded; no projection layer"
+    "rnn_contract": "independent input/hidden dimensions; native Actor head width guarded; no projection layer",
+    "wosac_trigger": "enabled AND periodic/final checkpoint; evaluation-only snapshots excluded",
+    "wosac_dispatch": "one child per event; one WOSAC run; standard protocol independently selected"
   }
 }

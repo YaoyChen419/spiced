@@ -154,3 +154,14 @@ JSON 仍须显式提供 buffer_size；seed 与 total_timesteps 可以分别由�
 - 旧规格只在元数据中补全输入维度，不改旧权重或增加参数；新 schema 对模型规格和保存的实际配置作一致性检查。仅推理时从保存规格重建 Actor，不依赖本机 rnn 默认值。
 
 本步仅静态审查。原生 BaseArgs、Gaussian 网络文件、学习更新表达式、优化器、随机动作、历史递推及 LSTM/Cell 参数别名均未改；没有运行测试、编译、训练或检查点往返实测。
+
+
+## WOSAC 字段和生命周期（修复 3，2026-10-27）
+
+- PPO 原生 `run_wosac_eval_in_subprocess` 的七字段字典提取为 `pufferlib.utils.wosac_log_metrics`，PPO 和 FastDSAC 共同调用。保留 `eval/wosac_realism_meta_score_mean`、`eval/wosac_realism_meta_score_std`、`eval/wosac_kinematic_metrics`、`eval/wosac_interactive_metrics`、`eval/wosac_map_based_metrics`、`eval/wosac_ade`、`eval/wosac_min_ade`；不再输出另一套 eval/wosac/... 面板字段。mean 动作模式继续单列 eval/mean/...，不混入随机策略曲线。
+- 训练中 WOSAC 仅在 wosac_realism_eval=True 且周期或最终检查点保存时触发，与平台的保存事件对齐。标准评估/视频所需的临时快照不额外触发 WOSAC；实际周期仍读取已生效的 save_interval，不更改其向量/平台配置换算。
+- 标准评估和 WOSAC 分别通过 child request 的 standard/wosac 选择。仅保存触发 WOSAC 时不额外跑人类回放、自博弈或视频；保存与标准评估重合时只有一次子进程、一次 WOSAC。WOSAC 关闭时不执行它。结果在当前 agent_steps 强制记录，避免快速评估后未到普通日志间隔而丢失。
+- 每个协议在子进程中分别设置同一保存种子的 Python/NumPy/Torch 随机源；WOSAC 不沿用先前标准评估耗用后的流。仿真构造种子和原生 reset 约定保留，不触及训练进程 RNG。
+- WOSAC 的场景、轨迹、指标计算类、场景均值、标准差和计数表达式保留。result.json 另存完整原始 wosac_metrics 及本次 protocols，不为额外面板重算指标。独立 CLI 评估仍根据配置决定是否包含 WOSAC，原请求缺少选择字段时保留原有默认解释。
+
+仅完成静态接线与 32 项源码/AST 对照；未运行 WOSAC、模拟器、测试、编译、训练或在线 W&B。评估失败仍按现有 FastDSAC 子进程接口显式传播，不新增随机策略回退或伪造分数。周期 checkpoint artifact 上传留待下一项修复。
