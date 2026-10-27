@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "date": "2026-10-27",
-  "stage": "3F",
+  "stage": "3G",
   "review_mode": "static_only",
   "implementation_started": true,
   "branch": "fastdsac",
@@ -83,8 +83,8 @@
     "dynamics_model": "delta_local",
     "native_algorithm": true,
     "interface_repairs_allowed": true,
-    "drive_encoder_stage": "later",
-    "lstm_stage": "later",
+    "drive_encoder_stage": "phase2_complete_static_only",
+    "lstm_stage": "phase3_complete_static_only",
     "tests_authorized": false,
     "training_authorized": false
   },
@@ -205,7 +205,7 @@
   "phase3_status": {
     "contract": "phase3-contract.md",
     "contract_status": "documented",
-    "implementation": "recurrent_training_and_lifecycle_wired",
+    "implementation": "complete_with_documented_limits",
     "bptt_horizon": 32,
     "memory_window_observation_slots": 524288,
     "planned_main_timeout_mode": "ppo_proxy",
@@ -225,7 +225,8 @@
     "checkpoint_and_evaluation_wiring": "wired_static_review_only",
     "checkpoint_schema": 3,
     "collection_spec_source": "platform train.rollout_horizon and train.batch_size; independent of native BaseArgs learning batch",
-    "final_static_review": "pending_3G",
-    "report": "pending_3G"
+    "final_static_review": "complete",
+    "report": "phase3-report.md",
+    "static_review": "complete"
   }
 }
