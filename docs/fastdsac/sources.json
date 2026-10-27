@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "date": "2026-10-27",
-  "stage": "4B",
+  "stage": "4C",
   "review_mode": "static_only",
   "implementation_started": true,
   "branch": "fastdsac",
@@ -149,7 +149,9 @@
     "pufferlib/fast_dsac/recurrent_collector.py",
     "pufferlib/fast_dsac/recurrent_replay.py",
     "pufferlib/fast_dsac/recurrent_networks.py",
-    "pufferlib/fast_dsac/prioritized_segments.py"
+    "pufferlib/fast_dsac/prioritized_segments.py",
+    "pufferlib/observation_history.py",
+    "pufferlib/fast_dsac/prioritized_replay.py"
   ],
   "reviewed_baseline": {
     "action_type": "continuous",
@@ -239,7 +241,7 @@
   "phase4_status": {
     "contract": "phase4-contract.md",
     "contract_status": "documented",
-    "implementation": "segment_metadata_and_priority_sampler_component",
+    "implementation": "priority_replay_and_deduplicated_history_adapters",
     "reference_semantics": "ftlstm-sharedQ@0a9ffcefee3ee0f2893967b96ad323356e5ca3ec",
     "ppo_difference": "advantage-based sampling; computed mb_prio is not consumed by losses",
     "user_confirmed_reference": "FastTD3 PER, same IS weights for alpha loss; retain independent beta switch",
@@ -247,11 +249,13 @@
     "native_algorithm_parameters": "unchanged",
     "review_mode": "static_only",
     "runtime_validation": "not_run",
-    "next_step": "4C",
+    "next_step": "4D",
     "segment_component": "implemented_static_review_only",
-    "raw_data_and_history_wiring": "pending_4C",
+    "raw_data_and_history_wiring": "adapter_implemented_static_review_only",
     "priority_feedback_wiring": "pending_4D",
     "importance_loss_wiring": "pending_4E",
-    "lifecycle_wiring": "pending_4F"
+    "lifecycle_wiring": "pending_4F",
+    "history_layout": "observation_tree_v1; raw tokens and parent-token states deduplicated per forward",
+    "training_dispatch": "pending_4F"
   }
 }

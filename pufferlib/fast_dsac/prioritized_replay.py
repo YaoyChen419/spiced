@@ -1,0 +1,199 @@
+"""PER adapters over one raw replay, with compact losses and shared histories.
+
+Selection/weights remain metadata until stages 4D/4E; training dispatch is 4F.
+History plans contain only raw data and indices; learned features are never stored here.
+"""
+from dataclasses import dataclass
+
+import torch
+from tensordict import TensorDict
+
+import pufferlib
+from pufferlib.observation_history import ObservationHistory, observation_history, history_view
+from .prioritized_segments import PrioritizedSegments, SegmentSample
+from .replay_adapter import DriveReplay
+from .recurrent_replay import RecurrentBatch, RecurrentReplay
+
+
+@dataclass
+class PrioritizedBatch(RecurrentBatch):
+    sample: SegmentSample
+    position_to_segment: torch.Tensor
+    position_in_segment: torch.Tensor
+    learning_inverse: torch.Tensor
+    unique_data: TensorDict
+    unique_current_indices: torch.Tensor | None
+    unique_successor_indices: torch.Tensor | None
+    weights: torch.Tensor | None
+    actor_history: ObservationHistory | None
+    unique_actor_current_indices: torch.Tensor | None
+    unique_actor_successor_indices: torch.Tensor | None
+
+
+class _PrioritizedSampling:
+    def _segments(self, alpha, eps, length, recurrent):
+        self.device = self.observations.device
+        self.segments = PrioritizedSegments(self.n_env, self.buffer_size, self.device,
+                                           alpha=alpha, eps=eps, length=length,
+                                           keep_episode_memory=recurrent)
+        self.last_unique_segments = self.last_unique_positions = 0
+        self.last_valid_draws = self.last_history_rejected = 0
+        self.last_current_tokens = self.last_successor_tokens = 0
+        self.last_current_observations = self.last_successor_observations = 0
+        self.last_actor_tokens = self.last_actor_observations = 0
+
+    def _data(self, agents, slots):
+        # Read each unique learning transition once. Current observations are
+        # attached from the history pool in recurrent mode, avoiding a second read.
+        dones = self.dones[agents, slots]
+        return TensorDict({
+            "actions": self.actions[agents, slots],
+            "next": {"observations": self.next_observations[agents, slots],
+                     "rewards": self.rewards[agents, slots], "dones": dones,
+                     "truncations": self.truncations[agents, slots],
+                     "effective_n_steps": torch.ones_like(dones)},
+        }, batch_size=[agents.numel()], device=self.device)
+
+    @torch.no_grad()
+    def sample(self, learning_positions, beta=None):
+        # The training caller skips when num_ready==0. There is one PER draw,
+        # with no post-draw filtering, refill, or change to its probability.
+        sample = self.segments.sample(learning_positions, beta)
+        ids, draws = torch.unique(sample.segment_ids, sorted=True, return_inverse=True)
+        agents = ids // self.buffer_size
+        starts = self.segments.generations.flatten()[ids]
+        lengths = self.segments.segment_lengths.flatten()[ids]
+        offsets = torch.arange(self.segments.length, device=self.device)[None, :]
+        slots = (starts[:, None] + offsets).remainder(self.buffer_size)
+        mask = (offsets < lengths[:, None]) & self.valid[agents[:, None], slots]
+        if not mask.any(dim=1).all().item():
+            raise pufferlib.APIUsageError("A PER candidate lost its learning positions; collection metadata is inconsistent")
+        rows, times = mask.nonzero(as_tuple=True)
+        unique_data = self._data(agents[rows], slots[rows, times])
+        lookup = torch.full_like(slots, -1)
+        lookup[rows, times] = torch.arange(rows.numel(), device=self.device)
+        draw_rows, draw_times = mask[draws].nonzero(as_tuple=True)
+        learning_inverse = lookup[draws[draw_rows], draw_times]
+        if isinstance(self, RecurrentReplay):
+            (current, current_indices, successor, successor_indices, actor_history,
+             actor_current_indices, actor_successor_indices) = self._histories(
+                unique_data, agents, starts, rows, times, lookup, slots)
+        else:
+            unique_data["observations"] = self.observations[agents[rows], slots[rows, times]]
+            current = successor = current_indices = successor_indices = None
+            actor_history = actor_current_indices = actor_successor_indices = None
+        self.last_sampled = learning_positions
+        self.last_unique_segments, self.last_unique_positions = ids.numel(), rows.numel()
+        data = unique_data[learning_inverse]
+        self.last_valid_draws = data.numel()
+        return PrioritizedBatch(
+            data=data, current_history=current,
+            current_indices=None if current_indices is None else current_indices[learning_inverse],
+            successor_history=successor,
+            successor_indices=None if successor_indices is None else successor_indices[learning_inverse],
+            sample=sample, position_to_segment=draw_rows, position_in_segment=draw_times,
+            learning_inverse=learning_inverse, unique_data=unique_data,
+            unique_current_indices=current_indices, unique_successor_indices=successor_indices,
+            weights=None if sample.weights is None else sample.weights[draw_rows],
+            actor_history=actor_history, unique_actor_current_indices=actor_current_indices,
+            unique_actor_successor_indices=actor_successor_indices)
+
+
+    def _histories(self, data, agents, starts, rows, times, lookup, slots):
+        """Build raw token trees once per unique segment, including target forks.
+
+        PER length equals BPTT, and completed recurrent segments start at a BPTT
+        boundary. Ownership invalidation therefore protects the entire prefix.
+        Ordinary interior successors alias the next actual collection observation;
+        final-observation timeouts have their own token identity and history fork.
+        """
+        length = self.segments.length
+        dones, timeouts = data["next"]["dones"].bool(), data["next"]["truncations"].bool()
+        memory_end = self.memory_ends[slots[rows, times]]
+        terminal = dones & ~timeouts
+        proxy = timeouts if self.timeout_bootstrap == "ppo_proxy" else torch.zeros_like(timeouts)
+        reset = memory_end & ~dones
+        final = timeouts & ~proxy
+        fork = reset | final
+        ordinary = ~dones & ~reset
+        required = torch.where(ordinary, times + 2, times + 1)
+        base_lengths = torch.zeros(agents.numel(), dtype=torch.long, device=self.device)
+        base_lengths.scatter_reduce_(0, rows, required, reduce="amax", include_self=True)
+        offsets = torch.arange(length + 1, device=self.device)[None, :]
+        base_rows, base_times = (offsets < base_lengths[:, None]).nonzero(as_tuple=True)
+        tail = base_times == length
+        values = torch.empty((base_rows.numel(), self.n_obs), dtype=self.observations.dtype, device=self.device)
+        values[~tail] = self.observations[
+            agents[base_rows[~tail]], (starts[base_rows[~tail]] + base_times[~tail]).remainder(self.buffer_size)]
+        # A needed tail always belongs to a valid ordinary last learning position.
+        values[tail] = data["next"]["observations"][lookup[base_rows[tail], length - 1]]
+        base_keys = torch.stack((agents[base_rows], starts[base_rows] + base_times,
+                                torch.zeros_like(base_rows)), dim=1)
+        fork_indices = fork.nonzero().flatten()
+        fork_keys = torch.stack((agents[rows[fork]], starts[rows[fork]] + times[fork] + 1,
+                                final[fork].long()), dim=1)
+        # Logical (agent,time,kind) identities deduplicate both shared-prefix
+        # observations and reset-root aliases; final B never aliases reset C.
+        keys, inverse = torch.unique(torch.cat((base_keys, fork_keys)), dim=0,
+                                     sorted=True, return_inverse=True)
+        first = torch.empty(keys.shape[0], dtype=torch.long, device=self.device)
+        first.scatter_reduce_(0, inverse, torch.arange(inverse.numel(), device=self.device),
+                              reduce="amin", include_self=False)
+        observations = torch.cat((values, data["next"]["observations"][fork]))[first]
+        base_paths = torch.full((agents.numel(), length + 1), -1, dtype=torch.long, device=self.device)
+        base_paths[base_rows, base_times] = inverse[:base_rows.numel()]
+        fork_lengths = torch.where(reset[fork], torch.ones_like(times[fork]), times[fork] + 2)
+        fork_paths = base_paths[rows[fork]].clone()
+        fork_paths[torch.arange(fork_indices.numel(), device=self.device), fork_lengths - 1] = inverse[base_rows.numel():]
+        paths = torch.cat((base_paths, fork_paths))
+        successor_rows = rows.clone()
+        successor_rows[fork] = agents.numel() + torch.arange(fork_indices.numel(), device=self.device)
+        successor_times = torch.where(terminal | proxy, times, times + 1)
+        successor_times[reset] = 0
+        data["observations"] = observations[base_paths[rows, times]]
+        # One tree for the unchanged Actor's current+target features; Q roles
+        # prune views of this topology without redoing prefix deduplication.
+        actor_history, actor_indices = observation_history(
+            observations, paths, torch.cat((rows, successor_rows)), torch.cat((times, successor_times)))
+        actor_current_indices, actor_successor_indices = actor_indices.split(rows.numel())
+        current, current_indices = history_view(actor_history, actor_current_indices)
+        successor, successor_indices = history_view(actor_history, actor_successor_indices)
+        self.last_actor_tokens = actor_history.num_nodes
+        self.last_actor_observations = actor_history.observation_indices.numel()
+        self.last_current_tokens, self.last_successor_tokens = current.num_nodes, successor.num_nodes
+        self.last_current_observations = current.observation_indices.numel()
+        self.last_successor_observations = successor.observation_indices.numel()
+        return (current, current_indices, successor, successor_indices, actor_history,
+                actor_current_indices, actor_successor_indices)
+
+
+class PrioritizedDriveReplay(_PrioritizedSampling, DriveReplay):
+    def __init__(self, num_agents, buffer_size, n_obs, n_act, gamma, device, *, alpha, eps, length=32):
+        if type(length) is not int or length <= 0 or buffer_size < length:
+            raise pufferlib.APIUsageError("PER capacity must fit one positive-length segment")
+        super().__init__(num_agents, buffer_size, n_obs, n_act, gamma, device)
+        self._segments(alpha, eps, length, False)
+
+    @torch.no_grad()
+    def extend(self, data, valid):
+        if (data.batch_size != torch.Size([self.n_env]) or valid.shape != (self.n_env,)
+                or valid.dtype != torch.bool or valid.device != self.device):
+            raise pufferlib.APIUsageError("PER requires a complete stable-ID vector and boolean validity")
+        super().extend(data, valid)
+        self.segments.record(self.ptr - 1, valid, data["next"]["dones"].bool())
+
+
+class PrioritizedRecurrentReplay(_PrioritizedSampling, RecurrentReplay):
+    def __init__(self, num_agents, buffer_size, n_obs, n_act, gamma, device, *, alpha, eps,
+                 length=32, sequence_length=32, timeout_bootstrap="ppo_proxy"):
+        # No extra BPTT prefix outside a PER candidate may be silently required.
+        if type(length) is not int or length <= 0 or length != sequence_length or buffer_size < length:
+            raise pufferlib.APIUsageError("Recurrent PER currently requires PER length == BPTT and capacity >= length")
+        super().__init__(num_agents, buffer_size, n_obs, n_act, gamma, device,
+                         sequence_length=sequence_length, timeout_bootstrap=timeout_bootstrap)
+        self._segments(alpha, eps, length, True)
+
+    @torch.no_grad()
+    def extend(self, data, valid):
+        super().extend(data, valid)
+        self.segments.record(self.ptr - 1, valid, data["next"]["dones"].bool(), memory_end=self._previous[2])

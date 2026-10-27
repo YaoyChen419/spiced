@@ -8,6 +8,7 @@ from torch import nn
 from torch.nn.utils.rnn import PackedSequence
 
 from pufferlib.drive_encoder import DriveEncoder
+from pufferlib.observation_history import ObservationHistory
 
 
 def build_drive_memory(encoder_config, device):
@@ -28,6 +29,7 @@ class ObservationMemory(nn.Module):
 
     step() returns (h,c), both [B,H]. sequence() returns [B,T,H] for dense
     inputs or [tokens,H] in PackedSequence.data order for packed inputs.
+    ObservationHistory returns [unique_nodes,H]; query indices retain loss order.
     The caller packs only real context, including any required successor tail.
     """
     def __init__(self, encoder, device):
@@ -49,6 +51,9 @@ class ObservationMemory(nn.Module):
 
     def sequence(self, observations):
         """Unroll raw observation histories from zero; never encode padded packed rows."""
+        if isinstance(observations, ObservationHistory):
+            embedded = self.encoder(observations.observations[observations.observation_indices])
+            return self.unroll_history(embedded, observations.levels).float()
         if isinstance(observations, PackedSequence):
             return self.unroll(self.encoder(observations.data), observations).float()
         batch, length = observations.shape[:2]
@@ -62,3 +67,14 @@ class ObservationMemory(nn.Module):
         inputs = embedded if packed is None else packed._replace(data=embedded)
         output, _ = self.lstm(inputs)
         return output if packed is None else output.data
+
+    @torch.compiler.disable
+    def unroll_history(self, embedded, levels):
+        """Shared-prefix BPTT using the original LSTM-bound Cell parameters."""
+        outputs = []
+        h = c = None
+        for level in levels:
+            state = None if h is None else (h[level.parents], c[level.parents])
+            h, c = self.cell(embedded[level.tokens], state)
+            outputs.append(h)
+        return torch.cat(outputs, dim=0)

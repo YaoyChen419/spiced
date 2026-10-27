@@ -10,15 +10,16 @@ from torch.nn.utils.rnn import PackedSequence, pack_padded_sequence
 from tensordict import TensorDict
 
 import pufferlib
+from pufferlib.observation_history import ObservationHistory
 from .replay_adapter import DriveReplay
 
 
 @dataclass
 class RecurrentBatch:
     data: TensorDict
-    current_history: PackedSequence | None
+    current_history: PackedSequence | ObservationHistory | None
     current_indices: torch.Tensor
-    successor_history: PackedSequence | None
+    successor_history: PackedSequence | ObservationHistory | None
     successor_indices: torch.Tensor
 
     def numel(self):

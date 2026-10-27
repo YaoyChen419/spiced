@@ -113,3 +113,18 @@ alpha/beta0/eps 的运行值在 4F 显式接线和保存；4A 不代选最优值
 - `update(sample, errors, mask)`：接收 [抽中段数,L] 的误差和有效 mask；padding/无效误差在求和前被排除，重复回写取新 mass 的 amax。覆盖代次失效或跨回放会话的反馈被拒绝。
 - 采样器仅管理段自身时槽。4C 必须在登记候选前核对 PER/BPTT 对齐和额外历史完整性；不允许抽样后再用原概率静默剔除、补抽或拼接已覆盖历史。
 - 4C 再负责关联原始存储、压紧有效学习位置、生成历史及 position_to_segment；4D/4E 再接评分和 loss。本步没有修改原生 replay、learner、网络或训练入口。
+
+## 4C 历史接口与去重约束
+
+用户额外要求不得有冗余、重复计算。当前新增独立 PER 适配器，不提前启用训练入口或修改 loss。
+
+- `PrioritizedDriveReplay` / `PrioritizedRecurrentReplay` 继承既有原始存储，每次完整返回只写入一次。与 `PrioritizedSegments` 的登记同步，候选覆盖失效规则不变。循环接入当前要求 PER length == BPTT；不受支持的组合明确拒绝。
+- 每次抽样仅调用一次优先级采样器。先按段 ID 去重，再读取独立学习位置；`PrioritizedBatch` 保留原始抽样的 sample、position_to_segment、position_in_segment、learning_inverse、IS 权重及 unique_data。重复抽中的段仍贡献每次抽样的 loss 和反馈，不通过去重改变有效预算。
+- 无效/padding 位置在组装学习数据前被压紧。作为历史上下文的无效观测仍保留；没有概率过滤后补抽。候选若与存储不一致则报错，不静默改变采样概率。
+- 一份原始观测池同时供 current / successor 使用。普通 interior successor 复用对应的下一次真实采集观测；段尾未采集的普通 successor 取已存的 next_observation。该别名依据当前完整向量 DriveTransitions 的连续观测契约，不把真实最终观测 B 与 reset 观测 C 混用。
+- `ObservationHistory` 按实际查询剪掉无用尾部，并按原始观测 ID 去重编码输入，按 `(父状态,观测)` 去重递推节点。纯 timeout proxy 查询当前节点；真实 final-observation timeout 为旧前缀上的新分叉；普通 memory_end 后继为零状态根。共享前缀不重新从零展开。
+- 新树接口使用现有、与 nn.LSTM 四个 Parameter 直接绑定的原生 LSTMCell，按层批量递推，保留 autograd；不新增门公式、参数或初始化。原 PackedSequence/nn.LSTM 路径保留不变。树接口在数学上使用相同 LSTM 递推，浮点、梯度与 AMP/compile 行为仍须后续极小验证。
+- 每次前向只对唯一观测调用一次编码器，每个不同历史节点只递推一次。不同网络参数及 Q optimizer 更新前后不能复用特征；当前 Actor 参数未变时，可在同一次学习更新中计算联合表示，对 target 使用 detach、对 Actor loss 保留梯度。不能复用无梯度结果来代替所需的梯度，也不跨参数更新缓存。树布局减少理论重复计算，不等于已测得吞吐提升，逐层 Cell 调度的实际开销尚未测量。
+- Actor 的联合树只生成一次，current/target Q 从该拓扑裁剪各自必要的视图，不重复构建前缀树。去重只作用于确定性数据/表示。后续 4D/4E 必须利用唯一位置映射复用确定性输出头，同时保留每个抽样位置自己的 Gaussian 随机动作与目标 Q 随机数；不得把独立重复抽样的 TD 误差误当作同一个值。优先级复用该次 Q 更新现成的 target/均值，不增加前向。
+
+本步没有改动网络头、Gaussian 计算、学习公式、采样概率或 beta 规则，也没有接入训练/检查点。4D/4E 分别处理评分反馈和 IS loss，4F 再选择并启用这些适配器。
