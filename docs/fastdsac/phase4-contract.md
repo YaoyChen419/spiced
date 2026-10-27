@@ -1,0 +1,104 @@
+# 第四阶段 PER 接入契约：4A
+
+日期：2026-10-27；分支：fastdsac；起点：808f53a6。
+
+状态：4A 完成语义核对与接口约定，尚未修改训练实现。用户已确认先以 FastTD3 的实际 PER 规则为准；保留独立 beta 权重开关，供后续排查。本步不运行测试、编译、模拟器或训练。后续逐步实施，阶段结束统一报告。
+
+## 1. 来源与实际差异
+
+- SPiCED main：c8ea358305e76615018d7adf1f82a886450f09c5。
+- FastDSAC main：7c916b430d474ee80df0dc391ddfd1c90c50bbe0。
+- FastTD3 功能参考：ftlstm-sharedQ@0a9ffcefee3ee0f2893967b96ad323356e5ca3ec，仅参考回放及平台语义。
+
+| 行为 | PPO 当前 / main 固定源码 | FastTD3 参考分支 | FastDSAC 本阶段选择 |
+|---|---|---|---|
+| 候选集合 | 当前采集窗口中的轨迹段 | 有限 replay 中已结束的逐 agent 段 | 沿用 replay 段语义，不照搬 PPO on-policy 窗口 |
+| 段评分 | 段内 absolute advantage 求和 | 有效位置 absolute TD 误差求和 | 使用 FastDSAC 自身 TD 误差，按有效位置求和 |
+| 采样方式 | torch.multinomial 未传 replacement，默认不放回 | 有放回、全候选段质量采样 | 与 FastTD3 相同 |
+| 优先级质量 | nan_to_num(adv_sum**alpha)，随后加 epsilon；不同于先加 epsilon 再求幂 | (sum_valid_error + eps)**alpha | 与 FastTD3 相同 |
+| PER 权重 | mb_prio 被赋值，但整个文件没有读取该变量，未进入 loss | Q、Actor loss 实际使用 IS 权重 | Q、Actor 及 FastDSAC 独有的 alpha loss 使用同一权重 |
+| beta 进度 | beta0+(1-beta0)*alpha*epoch/total_epochs | 按累计采集 agent slots 线性退火到 1 | 与 FastTD3 同一计数含义，不引入其学习间隔 |
+| mask | PPO 现有有效性与 loss 处理 | 段 loss 和优先级排除无效位置 | 保留上下文，学习及优先级只使用有效位置 |
+
+PPO 证据：pufferlib/pufferl.py::PuffeRL.train，422–452 行以及 498–526 行。对当前文件、锁定 main 快照和参考分支分别作 AST 检索，mb_prio 均只有赋值，没有读取。未据此修改 PPO，也不将其 PER 视为与 FastTD3 数值完全一致。
+
+FastTD3 证据：fast_td3_utils.py::PrioritizedReplay，453–577 行；fast_td3_train.py 的 Q/Actor 归约约 670–735 行、beta 与优先级回写约 1074–1158 行。参考快照保存在工作区 fastdsac_plan_20261026/reference_2a/。
+
+## 2. 功能边界
+
+PER 是本 benchmark 的共同回放功能。FastDSAC 使用自己的 Gaussian Q、target、熵项与损失；不继承 C51、TD3 策略头、网络宽度、优化器参数、容量或学习间隔。当前原生均匀路径保留以支持兼容、排查，但不要求额外开展三组采样消融。
+
+本阶段修改范围为段管理、优先级采样、有效性/历史元数据、loss 重要性归约及配置生命周期。保持第三阶段的 delta_local、奖励、记忆窗口、超时模式和全部原生更新条件。
+
+## 3. 段形成、历史和预算
+
+- 默认 PER 段长 32，与参考分支一致；BPTT 和 PER 段长是不同概念，当前循环基线均为 32，配置分别保存。若组合不受实现支持，报错而非静默改值。
+- drive_lstm：所有原始观测槽构成上下文，terminal/timeout 不单独结束记忆段；按长度或采集记忆窗口关闭段，至少有一个有效学习位置才进入候选集。沿用 keep_episode_memory=True 的语义。
+- native_mlp / drive：没有循环上下文要求，段的有效性和 episode 截断按参考分支 keep_episode_memory=False 路径处理。不得强行套入循环清零规则。
+- 数据只存一次原始经验；段元数据指向存储，不再分配第二份完整 replay。覆盖任意所需数据或历史时，及时使对应候选段失效。
+- 段从全体可用候选中按质量有放回采样，与参考 FastTD3 一致；不保留原生均匀路径的逐 agent 等额配额。这是 PER 的显式采样差异。
+- 令 B_native=N*max(1,floor(args.batch_size/N))，保留 FastDSAC 原有名义学习位置预算。PER 抽 B_native/L 段；要求 B_native 能被段长 L 整除，capacity>=L。不以段数乘 32 扩大预算，也不从 PPO train.batch_size 取算法学习 batch。
+- 短段、死亡位置及 padding 不贡献学习量。允许将有效学习位置压紧，并携带 position_to_segment 映射；必要上下文仍保留。不得将 padding 作为真实观测展开。
+- 段有效性、历史完整性必须在候选登记/失效时维护。无候选时跳过学习；不得先任意抽出缺历史段再用旧概率静默重采样。
+- TD 仍为单步。普通后继、ppo_proxy timeout、final_observation timeout 与 memory_end 的历史构造沿用第三阶段；不重新定义 bootstrap。
+
+## 4. FastDSAC 评分与回写
+
+每个有效学习位置使用更新前 Q 均值及本次已有的原生 target：
+
+    y_t = r_t + bootstrap_t * gamma**effective_n_steps * (Q_next_mean_t - alpha_entropy * next_log_prob_t)
+    e_t = (abs(mu1_t - y_t) + abs(mu2_t - y_t)) / 2
+    priority_i = sum_t(mask_it * e_it)
+    mass_i = (priority_i + per_eps)**per_alpha
+
+Q_next_mean 的双 Q 选择保持 use_cdq 当前规则；不增加新的随机目标采样。priority 从 mean TD target 提取，不使用随机 Q 样本、裁界 target_q_bound、Gaussian loss 或 std 加权误差。
+
+误差及权重均 detach。每次 Q 更新返回误差，沿用参考分支在该次更新后回写；Actor 不另行刷新优先级。重复抽中同一个段时用本批新 mass 的 amax 合并，include_self=False，允许旧 mass 下降。
+
+新关闭的有效段使用历史最大 mass 初始化（初始为 1），仅提高被采样机会，不保证下一批一定抽中。非有限 mass 按参考实现回退历史最大 mass 并计数。段 ID 携带覆盖代次，拒绝过期回写。
+
+## 5. 重要性权重、alpha 与统计量
+
+    P(i) = mass_i / sum_j(mass_j)
+    w_i = (N_ready * P(i))**(-beta)
+    weighted_mean(loss_t) = sum_valid(w_segment(t) * loss_t) / N_valid
+
+N_ready 是可采样段数，不是 transition 数。alpha=0 时在同一段候选中均匀有放回采样；它不等价于关闭 PER 返回原生逐位置路径。
+
+不额外做 max-weight、sum-weight 或 batch-mean 归一化，不改变参考实现的 loss 尺度。Q 两项原生逐位置 loss 使用同一权重；均值/标准差的原生 TD、bound、detach 和 EMA 系数保留。Actor 的 -Q+alpha_entropy*log_prob 与 alpha loss 的原生逐位置表达式保留，只替换最终归约。
+
+FastDSAC 的 alpha optimizer 在 PPO/FastTD3 中没有对应模块。用户已确认将其每个学习位置的 alpha loss 也使用同一 IS 权重，避免只修正 Actor 而让熵系数目标继续按另一种采样分布归约。
+
+Q std EMA 继续对有效学习位置按原生规则求 mean 并更新，不额外作 IS 修正；IS 只作用于 loss 归约，因此不宣称全部统计量或学习过程严格无偏。无效/padding 行应在进入学习计算前排除，不能依赖 0*NaN 来实现屏蔽。
+
+## 6. beta 与配置
+
+沿用字段语义：prioritized_replay、per_sequence_length、per_alpha、per_beta0、per_beta_enabled、per_eps。FastDSAC 使用独立的回放配置，不写入原生 BaseArgs，也不把 PPO prio_alpha/prio_beta0 当作同义值自动套用。
+
+- per_beta_enabled=True：beta=beta0+(1-beta0)*min(1,received_agent_slots/(num_agents*total_timesteps))。received 包括无效观测槽，计数按采集量而非有效 loss、optimizer 次数或 token 数。
+- per_beta_enabled=False：不应用 IS，等价于每个有效位置权重为 1；优先级采样仍生效。
+- per_beta0=0 且开关开启：仅从 0 开始退火，随后 beta 增大，不能当作全程关闭 IS。
+- prioritized_replay=False：直接选择现有原生回放及归约路径，不计算无意义的 PER 权重或误差。
+
+alpha/beta0/eps 的运行值在 4F 显式接线和保存；4A 不代选最优值，不照搬历史调参结果。原生 batch_size、buffer_size、学习率、学习预算和更新频率不改变。PER 容量仍为原生每 agent 时间深度，不重新解释为总 transition 容量。
+
+## 7. 配置、恢复和未来公共接口
+
+返回样本需附带段 ID、覆盖代次、采样时概率、IS 权重、有效位置到段的映射及实际样本计数。模型只读取原始数据及历史，优先级采样不侵入 Drive/LSTM 内部；后续可抽成公共 replay 组件，不要求本阶段重构所有算法。
+
+检查点扩展记录 PER 配置、采样模式及 beta 进度来源。旧 schema 1/2/3 未启用本 PER，保持可识别；同模式 resume 检查冲突。若用户显式从旧无 PER 权重初始化 PER 实验，应作为新实验，不能标为同语义 resume。
+
+恢复仍新建环境、空 replay 和零采集记忆；旧段优先级不在缺失 replay 时恢复。累计采集计数与 beta 进度的恢复和 weights 初始化分别处理，不声称精确环境续跑。
+
+日志至少包含 ready 段数、优先级/概率/权重摘要、beta、重复抽样、覆盖失效、非有限回退、有效学习位置及实际 Q/Actor 样本 UTD。不同算法评分定义各自保留，功能对齐不意味着采样分布或学习收益相同。
+
+## 8. 后续步骤与验收
+
+- 4B：段元数据、覆盖生命周期及优先级采样组件。
+- 4C：循环历史、段到有效学习位置映射、目标边界接线。
+- 4D：FastDSAC mean TD 评分与回写。
+- 4E：Q/Actor/alpha 逐位置 IS 归约及 beta 关闭路径。
+- 4F：配置、检查点、恢复、统计和旧路径兼容。
+- 4G：最终静态审查；运行测试范围再确认，仅允许极小合成检查，不自动开展正式训练；统一阶段报告。
+
+关闭 PER 的原路径回归、概率与权重手算、mask、覆盖代次、重复回写、短段、LSTM 边界及一次学习更新属于后续验收点。本步仅交付契约，没有 PER 运行结果；上一次已完成的两样本 CPU 检查未包含 PER，不能用来证明本阶段正确。

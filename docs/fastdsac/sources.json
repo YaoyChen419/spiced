@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "date": "2026-10-27",
-  "stage": "3G",
+  "stage": "4A",
   "review_mode": "static_only",
   "implementation_started": true,
   "branch": "fastdsac",
@@ -228,5 +228,18 @@
     "final_static_review": "complete",
     "report": "phase3-report.md",
     "static_review": "complete"
+  },
+  "phase4_status": {
+    "contract": "phase4-contract.md",
+    "contract_status": "documented",
+    "implementation": "not_started",
+    "reference_semantics": "ftlstm-sharedQ@0a9ffcefee3ee0f2893967b96ad323356e5ca3ec",
+    "ppo_difference": "advantage-based sampling; computed mb_prio is not consumed by losses",
+    "user_confirmed_reference": "FastTD3 PER, same IS weights for alpha loss; retain independent beta switch",
+    "planned_segment_length": 32,
+    "native_algorithm_parameters": "unchanged",
+    "review_mode": "static_only",
+    "runtime_validation": "not_run",
+    "next_step": "4B"
   }
 }
