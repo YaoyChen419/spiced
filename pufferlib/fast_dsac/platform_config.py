@@ -27,7 +27,9 @@ def explicit_keys(config):
     if (not isinstance(keys, (list, tuple)) or not isinstance(selected, (list, tuple))
             or any(not isinstance(key, str) for key in (*keys, *selected))):
         raise ValueError("Explicit configuration keys must be lists of dotted field names")
-    supported = set(ALIASES) | DEFERRED | {"train.precision", "train.batch_size", "train.rollout_horizon"}
+    supported = set(ALIASES) | DEFERRED | {"train.precision", "train.batch_size", "train.rollout_horizon",
+                                                      "rnn_name", "rnn.input_size", "rnn.hidden_size",
+                                                      "policy.input_size", "policy.hidden_size"}
     if set(selected) - supported:
         raise ValueError(f"Unsupported explicit platform projection: {sorted(set(selected) - supported)}")
     result = set(keys) | set(selected)

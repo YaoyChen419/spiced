@@ -140,3 +140,17 @@ JSON 仍须显式提供 buffer_size；seed 与 total_timesteps 可以分别由�
 显式设置 PPO-only 的 optimizer、GAE、update_epochs、clip/value/V-trace、Adam 配置、entropy/anneal 开关、PPO prio 参数、CPU offload、compile_fullgraph 等会报错，防止把无效参数实验当作生效。请使用对应原生/PER JSON；原生参数没有同义项时不伪造映射。新接口没有改变算法公式、默认学习率、网络宽度或初始化。
 
 当前仅完成统一配置基础和静态审查；LSTM 的 rnn.* 参数、WOSAC 日志/触发、周期 artifact 和通用套件仍按审查清单后续处理，不能据此宣称全部缺口已修复。
+
+
+## LSTM 平台配置接线（修复 2，2026-10-27）
+
+- `drive_lstm` 新实验实际读取平台 `rnn.input_size` 和 `rnn.hidden_size`，分别构造 LSTM/Cell 输入和隐藏维度，不再把两者绑定为编码输出宽度。默认 256→256 结构及原生 Actor/Q 头不变；没有额外线性投影层。
+- Drive 编码输出必须与 `rnn.input_size` 一致，即平台 `policy.hidden_size == rnn.input_size`。该约束与原 LSTMWrapper 的编码输出/输入接口一致；编码器对象分支宽度仍由 policy.input_size 控制。
+- Actor 的 LSTM hidden_size 必须等于原生 actor_hidden_dim//2，才能接原生 fc_mu/fc_log；不匹配在构造 learner 前报错，不自动改原生参数、压缩输出头或插入投影。Q 的原生 Gaussian 网络读取实际 LSTM hidden_size，原生 critic_hidden_dim 和两套独立 Q 网络保留。输入宽度可以与隐藏宽度不同，但须满足上述接口约束。
+- 显式 `--rnn-name Recurrent` 可选择 drive_lstm；与显式 FastDSAC network 冲突时报错。未显式指定时继续保持原有新实验默认 native_mlp / 加载继承保存架构规则，不能因为 PPO INI 默认含 Recurrent 而自动换算法基线。显式设置 rnn.* 却选择非循环网络时明确报错。
+- `--fastdsac-platform-keys` 支持选择 rnn_name、rnn.input_size、rnn.hidden_size 及 policy 的两个宽度，用于 INI/程序化调用。原 BPTT、记忆窗口、终止和超时、PER 段约束不变。训练配置中的 rnn_name/use_rnn 与实际选择一致。
+- 完整配置记录 `fastdsac_rnn_spec` 中 Actor/Q 的实际 input_size/hidden_size，以及来源 `fastdsac_rnn_source`。训练工厂、Actor、在线 Q、目标 Q 和推理包装均由同一份规格构造，采集 h/c 按真实 Actor hidden_size 分配。
+- 新检查点 schema 5 显式记录两类尺寸；1/2/3/4 继续可识别。旧循环检查点按照当时编码输出推导输入宽度，并保留其 Actor/Q 各自的隐藏宽度，而不是用当前 INI 默认值猜测。未显式覆盖的编码器、LSTM 宽度加载时继承检查点；显式冲突仍由严格模型/权重校验拒绝。
+- 旧规格只在元数据中补全输入维度，不改旧权重或增加参数；新 schema 对模型规格和保存的实际配置作一致性检查。仅推理时从保存规格重建 Actor，不依赖本机 rnn 默认值。
+
+本步仅静态审查。原生 BaseArgs、Gaussian 网络文件、学习更新表达式、优化器、随机动作、历史递推及 LSTM/Cell 参数别名均未改；没有运行测试、编译、训练或检查点往返实测。

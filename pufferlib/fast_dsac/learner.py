@@ -11,7 +11,7 @@ from torch.amp import autocast, GradScaler
 from torch.distributions import Normal
 from tensordict import TensorDict
 
-from .architecture import model_spec
+from .architecture import model_spec, memory_from_spec
 from .config import BaseArgs
 from .networks import Actor, Critic
 from .per_computation import (per_inputs, prepare_actor, sample_actor, current_q,
@@ -25,7 +25,7 @@ class IdentityWithUpdate(nn.Identity):
         return x
 
 
-def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=None, *, encoder_config=None, recurrent=False):
+def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=None, *, encoder_config=None, recurrent=False, memory_config=None):
     """Construct native networks and updates without creating an environment/replay.
 
     ``args.num_envs`` and the device flags must describe the caller's vector setup.
@@ -34,7 +34,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
     """
     if recurrent and (encoder_config is None or args.num_steps != 1 or args.reward_normalization):
         raise ValueError("Recurrent FastDSAC requires Drive, one-step replay and reward_normalization=False")
-    network = model_spec(args, n_obs, encoder_config, recurrent=recurrent)
+    network = model_spec(args, n_obs, encoder_config, recurrent=recurrent, memory_config=memory_config)
     if encoder_config is not None and n_critic_obs is not None:
         raise ValueError("Drive integration supports symmetric SPiCED observations only")
     device = torch.device(device)
@@ -92,6 +92,9 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
     if recurrent:
         from .recurrent_networks import RecurrentActor, RecurrentCritic
         actor_cls, critic_cls = RecurrentActor, RecurrentCritic
+        memory = memory_from_spec(network)
+        actor_kwargs["memory_config"] = memory["actor"]
+        critic_kwargs["memory_config"] = memory["critic"]
     actor = actor_cls(**actor_kwargs)
     from tensordict import from_module
 

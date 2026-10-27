@@ -56,7 +56,7 @@ def save_checkpoint(path, learner, config, env, next_step, counters, *, collecti
     path.parent.mkdir(parents=True, exist_ok=True)
     obs, act = env.single_observation_space, env.single_action_space
     state = {
-        "algorithm": "fastdsac", "schema_version": 4,
+        "algorithm": "fastdsac", "schema_version": 5,
         "replay_spec": copy.deepcopy(config["fastdsac_replay_spec"]),
         "collection_spec": copy.deepcopy(config["fastdsac_collection_spec"]),
         "collection_progress": copy.deepcopy(collection_progress),

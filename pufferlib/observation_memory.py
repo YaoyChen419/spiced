@@ -11,7 +11,7 @@ from pufferlib.drive_encoder import DriveEncoder
 from pufferlib.observation_history import ObservationHistory
 
 
-def build_drive_memory(encoder_config, device):
+def build_drive_memory(encoder_config, device, *, hidden_size=None):
     """Build only Drive + memory, preserving the native LSTM encoder initialization."""
     encoder = DriveEncoder(**encoder_config)
     # LSTMWrapper reinitializes the observation representation with gain 1.
@@ -21,7 +21,7 @@ def build_drive_memory(encoder_config, device):
             nn.init.constant_(parameter, 0)
         elif "weight" in name and parameter.ndim >= 2:
             nn.init.orthogonal_(parameter, 1.0)
-    return ObservationMemory(encoder.to(device), device)
+    return ObservationMemory(encoder.to(device), device, hidden_size=hidden_size)
 
 
 class ObservationMemory(nn.Module):
@@ -32,11 +32,13 @@ class ObservationMemory(nn.Module):
     ObservationHistory returns [unique_nodes,H]; query indices retain loss order.
     The caller packs only real context, including any required successor tail.
     """
-    def __init__(self, encoder, device):
+    def __init__(self, encoder, device, *, hidden_size=None):
         super().__init__()
         self.encoder = encoder
         self.input_size = encoder.hidden_size
-        self.hidden_size = encoder.hidden_size
+        self.hidden_size = self.input_size if hidden_size is None else hidden_size
+        if type(self.hidden_size) is not int or self.hidden_size <= 0:
+            raise ValueError("Memory hidden_size must be a positive integer")
         self.lstm = nn.LSTM(self.input_size, self.hidden_size, batch_first=True, device=device)
         # Allocate no unused Cell weights: all four parameters alias the LSTM.
         self.cell = nn.LSTMCell(self.input_size, self.hidden_size, device="meta")

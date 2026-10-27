@@ -19,7 +19,7 @@ from torch.amp import autocast
 
 import pufferlib
 from pufferlib.drive_encoder import drive_encoder_config
-from .architecture import ARCHITECTURES, model_spec, collection_spec, checkpoint_collection_spec, validate_selection, validate_timeout_selection
+from .architecture import ARCHITECTURES, model_spec, collection_spec, checkpoint_collection_spec, validate_selection, validate_timeout_selection, select_network, recurrent_config
 from .checkpoint import read_checkpoint, resolve_path, restore_checkpoint, save_checkpoint
 from .config import BaseArgs
 from .evaluate import run_evaluation
@@ -77,15 +77,16 @@ def _configuration(env_name, full_args):
             counts = checkpoint["counters"]
             if counts.get("agent_steps") != counts.get("received"):
                 raise ValueError("Platform agent-unit resume requires recorded mask steps equal to received slots; use native units or start a weights experiment")
-        validate_selection(full_args.get("fastdsac_network"), {"architecture": checkpoint["architecture"]})
         validate_timeout_selection(full_args, checkpoint)
     saved_network = (next(key for key, value in ARCHITECTURES.items()
                           if value == checkpoint["architecture"]) if checkpoint is not None else "native_mlp")
-    network = full_args.get("fastdsac_network") or saved_network
+    network = select_network(full_args, saved_network)
     if network not in ARCHITECTURES:
         raise pufferlib.APIUsageError("FastDSAC network must be native_mlp, drive or drive_lstm")
     if network != "native_mlp" and args.obs_normalization is not False:
         raise pufferlib.APIUsageError("Drive requires explicit obs_normalization=False in FastDSAC JSON")
+    if checkpoint is not None:
+        validate_selection(network, {"architecture": checkpoint["architecture"]})
     config = copy.deepcopy(full_args)
     config["fastdsac_network"] = network
     config["fastdsac_replay_spec"] = replay_configuration(config, checkpoint)
@@ -107,7 +108,7 @@ def _configuration(env_name, full_args):
     if config["vec"].get("backend", "Multiprocessing") not in ("Multiprocessing", "Serial"):
         raise pufferlib.APIUsageError("This integration supports Multiprocessing or Serial vectorization")
     # Explicit interface projection, independent of PPO's train hyperparameters.
-    config["rnn_name"] = None
+    config["rnn_name"] = "Recurrent" if network == "drive_lstm" else None
     config["train"]["use_rnn"] = network == "drive_lstm"
     env.update(action_type="continuous", uses_memory=False, memory_size=0,
                capture_transitions=True, reg_mode="None")
@@ -154,7 +155,9 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
                 input_size=config["policy"]["input_size"], hidden_size=config["policy"]["hidden_size"])
         if recurrent and memory_config["memory_window_agent_steps"] < args.num_envs * memory_config["sequence_length"]:
             raise ValueError("The full-vector memory window must fit one complete BPTT row per agent")
-        config["fastdsac_model_spec"] = model_spec(args, transitions.n_obs, encoder_config, recurrent=recurrent)
+        rnn_config = recurrent_config(config, encoder_config, checkpoint) if recurrent else None
+        config["fastdsac_model_spec"] = model_spec(args, transitions.n_obs, encoder_config,
+                                                  recurrent=recurrent, memory_config=rnn_config)
         config["fastdsac_interface"] = {
             "logical_step": "one complete vector return",
             "receive_agents": args.num_envs,
@@ -181,7 +184,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
         print(json.dumps({key: config[key] for key in
                           ("fastdsac_requested", "fastdsac_effective", "fastdsac_model_spec", "fastdsac_replay_spec", "fastdsac_platform_projection", "fastdsac_interface", "env", "vec")}, indent=2))
         learner = build_fastdsac(args, transitions.n_obs, transitions.n_act, device,
-                                 encoder_config=encoder_config, recurrent=recurrent)
+                                 encoder_config=encoder_config, recurrent=recurrent, memory_config=rnn_config)
         collector = None
         per_kwargs = ({"alpha": replay_config["per_alpha"], "eps": replay_config["per_eps"],
                        "length": replay_config["per_sequence_length"]} if use_per else {})

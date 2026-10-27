@@ -22,6 +22,7 @@ class RecurrentActor(Actor):
         device: torch.device = None,
         *,
         encoder_config,
+        memory_config=None,
     ):
         nn.Module.__init__(self)
         self.n_act = n_act
@@ -34,9 +35,15 @@ class RecurrentActor(Actor):
         if layout_size != n_obs:
             raise ValueError("Drive Actor requires the original observation feature layout")
         # Match the existing native output branches, without changing hidden_dim.
-        config["hidden_size"] = hidden_dim // 2
+        if memory_config is None:
+            config["hidden_size"] = hidden_dim // 2
+        elif memory_config["hidden_size"] != hidden_dim // 2:
+            raise ValueError("Actor LSTM hidden_size must match its original Gaussian head")
+        if memory_config is not None and memory_config["input_size"] != config["hidden_size"]:
+            raise ValueError("LSTM input_size differs from Drive encoder output")
         self.encoder_config = config
-        self.memory = build_drive_memory(config, device)
+        self.memory = build_drive_memory(config, device,
+                                         hidden_size=None if memory_config is None else memory_config["hidden_size"])
         self.hidden_size = self.memory.hidden_size
         # Original Actor methods decode precomputed features through this identity.
         self.net = nn.Identity()
@@ -90,6 +97,7 @@ class RecurrentCritic(Critic):
         device: torch.device = None,
         *,
         encoder_config,
+        memory_config=None,
     ):
         nn.Module.__init__(self)
         config = dict(encoder_config)
@@ -100,10 +108,13 @@ class RecurrentCritic(Critic):
                        + config["max_road_objects"] * config["road_features"])
         if layout_size != n_obs:
             raise ValueError("Drive Critic requires the original observation feature layout")
+        if memory_config is not None and memory_config["input_size"] != config["hidden_size"]:
+            raise ValueError("LSTM input_size differs from Drive encoder output")
         self.encoder_config = config
-        self.memory = build_drive_memory(config, device)
+        self.memory = build_drive_memory(config, device,
+                                         hidden_size=None if memory_config is None else memory_config["hidden_size"])
         self.qnet1 = GaussianQNetwork(
-            n_obs=config["hidden_size"],
+            n_obs=self.memory.hidden_size,
             n_act=n_act,
             hidden_dim=hidden_dim,
             v_min=v_min,
@@ -111,7 +122,7 @@ class RecurrentCritic(Critic):
             device=device,
         )
         self.qnet2 = GaussianQNetwork(
-            n_obs=config["hidden_size"],
+            n_obs=self.memory.hidden_size,
             n_act=n_act,
             hidden_dim=hidden_dim,
             v_min=v_min,

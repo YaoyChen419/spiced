@@ -3,7 +3,7 @@ import torch
 from torch import nn
 from torch.amp import autocast
 
-from .architecture import ARCHITECTURES, checkpoint_model_spec, validate_selection, validate_timeout_selection
+from .architecture import ARCHITECTURES, checkpoint_model_spec, validate_selection, validate_timeout_selection, memory_from_spec
 from .checkpoint import read_checkpoint, resolve_path, validate_spaces
 from .config import BaseArgs
 from .networks import Actor
@@ -35,6 +35,7 @@ class FastDSACPolicy(nn.Module):
             if self.is_recurrent:
                 from .recurrent_networks import RecurrentActor
                 actor_cls = RecurrentActor
+                encoder_kwargs["memory_config"] = memory_from_spec(spec)["actor"]
             encoder_kwargs["encoder_config"] = spec["actor_encoder"]
         self.actor = actor_cls(n_obs=n_obs, n_act=n_act, num_envs=args.num_envs,
                            hidden_dim=args.actor_hidden_dim, std_min=args.std_min,

@@ -202,7 +202,7 @@
       "path": "pufferlib/observation_memory.py",
       "upstream": "pufferlib/models.py::LSTMWrapper",
       "commit": "c8ea358305e76615018d7adf1f82a886450f09c5",
-      "transform": "head-free LSTM/Cell parameter sharing and zero-state sequence interface; Drive-only gain-1 initialization; packed batch layout follows reference branch",
+      "transform": "head-free LSTM/Cell parameter sharing and zero-state sequence interface; Drive-only gain-1 initialization; packed batch layout follows reference branch; independently configured LSTM input/hidden dimensions, same original Cell aliases and recurrence",
       "reference_commit": "0a9ffcefee3ee0f2893967b96ad323356e5ca3ec"
     },
     {
@@ -298,18 +298,25 @@
     "static_review": "36 source/AST comparisons matched; core learner and all sample/update calls unchanged"
   },
   "alignment_repairs": {
-    "step": 1,
-    "scope": "explicit platform configuration projection",
+    "step": 2,
+    "scope": "platform LSTM dimensions, selectors and checkpoint construction",
     "implementation": "wired_static_review_only",
     "native_defaults": "preserved unless explicitly overridden",
     "runtime_validation": "not_run",
     "remaining": [
-      "rnn component configuration",
       "WOSAC keys and lifecycle",
       "periodic checkpoint artifacts",
       "suite adapters",
       "runtime acceptance requires separate scope confirmation"
     ],
-    "static_review": "39 source/AST comparisons matched; learner/BaseArgs/checkpoint implementation unchanged"
+    "static_review": "57 source/AST comparisons matched; native learning bodies, heads, optimizer and recurrence retained",
+    "checkpoint_schema": 5,
+    "legacy_checkpoint_schemas": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "rnn_contract": "independent input/hidden dimensions; native Actor head width guarded; no projection layer"
   }
 }

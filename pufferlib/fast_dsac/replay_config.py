@@ -37,7 +37,7 @@ def replay_spec(settings):
 def checkpoint_replay_spec(checkpoint):
     if checkpoint["schema_version"] in (1, 2, 3):
         return {"prioritized_replay": False}
-    if checkpoint["schema_version"] != 4:
+    if checkpoint["schema_version"] not in (4, 5):
         raise ValueError("Unsupported FastDSAC replay schema")
     saved = checkpoint.get("replay_spec")
     if not isinstance(saved, dict):
