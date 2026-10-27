@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "date": "2026-10-26",
-  "stage": "3D",
+  "stage": "3E",
   "review_mode": "static_only",
   "implementation_started": true,
   "branch": "fastdsac",
@@ -112,13 +112,18 @@
     },
     {
       "path": "pufferlib/fast_dsac/learner.py",
-      "transform": "extract native computation closures; optional Drive construction selection only; native losses and update closures retained",
+      "transform": "extract native computation closures; optional Drive/recurrent construction and explicit history interfaces; native mathematical bodies, optimizers, alpha, EMA and update schedule retained; recurrent collection reuses online Actor under no_grad to preserve LSTM/Cell Parameter aliases",
       "upstream": "fast_dsac/fastdsac.py"
     },
     {
       "path": "pufferlib/fast_dsac/drive_networks.py",
       "upstream": "fast_dsac/fastdsac_net.py::Actor,Critic,GaussianQNetwork",
       "transform": "DriveActor replaces observation trunk; DriveCritic shares one encoder and reuses two independent native GaussianQNetwork instances; native sampling/loss rules retained"
+    },
+    {
+      "path": "pufferlib/fast_dsac/recurrent_networks.py",
+      "upstream": "fast_dsac/fastdsac_net.py::Actor,Critic,GaussianQNetwork",
+      "transform": "separate Actor/Q Drive-memory representations; original Actor forward/get_actions decode selected features; one shared Q memory feeds two original GaussianQNetwork heads; no cached trainable features"
     }
   ],
   "interface_files": [
@@ -142,7 +147,8 @@
     "pufferlib/fast_dsac/architecture.py",
     "pufferlib/observation_memory.py",
     "pufferlib/fast_dsac/recurrent_collector.py",
-    "pufferlib/fast_dsac/recurrent_replay.py"
+    "pufferlib/fast_dsac/recurrent_replay.py",
+    "pufferlib/fast_dsac/recurrent_networks.py"
   ],
   "reviewed_baseline": {
     "action_type": "continuous",
@@ -199,7 +205,7 @@
   "phase3_status": {
     "contract": "phase3-contract.md",
     "contract_status": "documented",
-    "implementation": "memory_collection_and_history_replay_components",
+    "implementation": "memory_collection_history_replay_and_recurrent_learning_components",
     "bptt_horizon": 32,
     "memory_window_observation_slots": 524288,
     "planned_main_timeout_mode": "ppo_proxy",
@@ -207,12 +213,15 @@
     "runtime_validation": "not_run",
     "memory_component": "implemented_static_review_only",
     "collection_wiring": "collector_component_implemented_static_review_only",
-    "learning_wiring": "pending_3E",
-    "training_entry_wiring": "pending_3E_3F",
+    "learning_wiring": "wired_static_review_only",
+    "training_entry_wiring": "pending_3F",
     "history_replay": "implemented_static_review_only",
     "collector_timeout_modes": [
       "ppo_proxy",
       "final_observation"
-    ]
+    ],
+    "recurrent_networks": "implemented_static_review_only",
+    "recurrent_actor_collection": "online_actor_no_grad_preserves_lstm_cell_parameter_aliases",
+    "checkpoint_and_evaluation_wiring": "pending_3F"
   }
 }

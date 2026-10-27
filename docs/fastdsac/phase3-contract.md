@@ -35,7 +35,7 @@ Target Critic：独立目标编码器 + 目标 LSTM + 两个目标 Gaussian Q
 | Actor / Q 记忆 | 两套独立权重；不互相复用隐藏状态 |
 | Q1 / Q2 | 共享编码器和 LSTM，后续 Gaussian Q 网络独立 |
 | 目标 Q 记忆 | 参数独立；沿用在线参数初始化复制及原生 Polyak 更新，不直接复用在线 h/c |
-| actor_detach | 保持与在线 Actor 的原生参数数据共享方式，包含新增编码器/LSTM；不是目标 Actor |
+| actor_detach | 循环分支参考 FastTD3 复用在线 Actor，在 no_grad 下采集，保留 LSTM/Cell 的 Parameter 绑定；非循环分支保持原生 from_module 参数数据共享；不是目标 Actor |
 
 采集只需维护 Actor 的逐 agent h/c；训练中的 Actor/Q/target Q 各自根据同一份原始历史、各自当前参数重新展开，不把采集 Actor 状态当成 Q 状态，也不回放旧参数产生的训练 h/c。
 

@@ -23,13 +23,15 @@ class IdentityWithUpdate(nn.Identity):
         return x
 
 
-def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=None, *, encoder_config=None):
+def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=None, *, encoder_config=None, recurrent=False):
     """Construct native networks and updates without creating an environment/replay.
 
     ``args.num_envs`` and the device flags must describe the caller's vector setup.
     The caller seeds RNGs before construction, collects under no_grad/autocast,
     and supplies native replay fields. No environment or action transform lives here.
     """
+    if recurrent and (encoder_config is None or args.num_steps != 1 or args.reward_normalization):
+        raise ValueError("Recurrent FastDSAC requires Drive, one-step replay and reward_normalization=False")
     network = model_spec(args, n_obs, encoder_config)
     if encoder_config is not None and n_critic_obs is not None:
         raise ValueError("Drive integration supports symmetric SPiCED observations only")
@@ -85,12 +87,28 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         actor_cls, critic_cls = DriveActor, DriveCritic
         actor_kwargs["encoder_config"] = network["actor_encoder"]
         critic_kwargs["encoder_config"] = network["critic_encoder"]
+    if recurrent:
+        from .recurrent_networks import RecurrentActor, RecurrentCritic, RECURRENT_ARCHITECTURE
+        actor_cls, critic_cls = RecurrentActor, RecurrentCritic
+        network["architecture"] = RECURRENT_ARCHITECTURE
+        network["memory"] = {
+            "actor_hidden_size": network["actor_encoder"]["hidden_size"],
+            "critic_hidden_size": network["critic_encoder"]["hidden_size"],
+            "cell_parameter_sharing": True,
+            "encoder_initialization": "ppo_lstm_gain1",
+        }
     actor = actor_cls(**actor_kwargs)
     from tensordict import from_module
 
-    actor_detach = actor_cls(**actor_kwargs)
-    from_module(actor).data.to_module(actor_detach)
-    policy = actor_detach.get_actions
+    if recurrent:
+        # Like the reference recurrent branch: one Actor, collection under no_grad.
+        # Preserve LSTM/Cell Parameter aliases instead of injecting another module's tensors.
+        actor_detach = actor
+        policy = actor.collect_actions
+    else:
+        actor_detach = actor_cls(**actor_kwargs)
+        from_module(actor).data.to_module(actor_detach)
+        policy = actor_detach.get_actions
     qnet = critic_cls(**critic_kwargs)
     qnet_target = critic_cls(**critic_kwargs)
     qnet_target.load_state_dict(qnet.state_dict())
@@ -170,7 +188,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         return prev.mul_(1 - tau).add_(tau * cur)
 
 
-    def update_main(data, meanstd, logs_dict):
+    def update_main(data, meanstd, logs_dict, history=None):
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
         ):
@@ -192,14 +210,21 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 bootstrap = (truncations | ~dones).float()
             discount = args.gamma ** data["next"]["effective_n_steps"]
             with torch.no_grad():
-                next_state_actions, next_log_prob = actor(
-                    next_observations, clip=policy_noise
-                )
+                if history is None:
+                    next_state_actions, next_log_prob = actor(
+                        next_observations, clip=policy_noise
+                    )
+                else:
+                    next_state_actions, next_log_prob = actor.sequence_actions(
+                        history.successor_history, history.successor_indices, clip=policy_noise
+                    )
             with torch.no_grad():
                 (qf1_target_next_value, qf1_target_next_std), (
                     qf2_target_next_value,
                     qf2_target_next_std,
-                ) = qnet_target(next_critic_observations, next_state_actions)
+                ) = (qnet_target(next_critic_observations, next_state_actions) if history is None
+                     else qnet_target.sequence_values(history.successor_history,
+                                                      history.successor_indices, next_state_actions))
                 (
                     qf1_target_next_value,
                     qf1_target_next_std,
@@ -226,7 +251,9 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                     qf_target_next_value_sample = 0.5 * (
                         qf1_target_next_value_sample + qf2_target_next_value_sample
                     )
-            (qf1, qf1_std), (qf2, qf2_std) = qnet(critic_observations, actions)
+            (qf1, qf1_std), (qf2, qf2_std) = (
+                qnet(critic_observations, actions) if history is None else
+                qnet.sequence_values(history.current_history, history.current_indices, actions))
             with torch.no_grad():
                 tau_b = 0.005
                 oldmean_std1 = meanstd["mean_std1"]
@@ -327,7 +354,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         return logs_dict
 
 
-    def update_pol(data, logs_dict):
+    def update_pol(data, logs_dict, history=None):
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
         ):
@@ -336,10 +363,15 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 if envs.asymmetric_obs
                 else data["observations"]
             )
-            new_actions, new_log_prob = actor(data["observations"])
-            (qf1_value, qf1_std), (qf2_value, qf2_std) = qnet(
-                critic_observations, new_actions
-            )
+            if history is None:
+                new_actions, new_log_prob = actor(data["observations"])
+            else:
+                new_actions, new_log_prob = actor.sequence_actions(
+                    history.current_history, history.current_indices)
+            # Recompute Q history after the preceding Q optimizer step.
+            (qf1_value, qf1_std), (qf2_value, qf2_std) = (
+                qnet(critic_observations, new_actions) if history is None else
+                qnet.sequence_values(history.current_history, history.current_indices, new_actions))
             if args.use_cdq:
                 qf_value = torch.minimum(qf1_value, qf2_value)
             else:
@@ -411,6 +443,14 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         This mutates the sampled batch's normalized fields, as upstream does.
         Pass only valid learning transitions; collection performs platform filtering.
         """
+        history = None
+        if recurrent:
+            from .recurrent_replay import RecurrentBatch
+            if not isinstance(data, RecurrentBatch) or data.numel() == 0:
+                raise ValueError("Recurrent learning requires a nonempty RecurrentBatch")
+            history, data = data, data.data
+            if history.current_history is None or history.successor_history is None:
+                raise ValueError("Recurrent learning batch is missing raw observation histories")
         if logs_dict is None:
             logs_dict = TensorDict()
         data["observations"] = normalize_obs(data["observations"])
@@ -426,12 +466,12 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             )
         raw_rewards = data["next"]["rewards"]
         data["next"]["rewards"] = normalize_reward(raw_rewards)
-        logs_dict = update_main(data, meanstd, logs_dict)
+        logs_dict = update_main(data, meanstd, logs_dict, history)
         if args.num_updates > 1:
             if update_index % args.policy_frequency == 1:
-                logs_dict = update_pol(data, logs_dict)
+                logs_dict = update_pol(data, logs_dict, history)
         elif global_step % args.policy_frequency == 0:
-            logs_dict = update_pol(data, logs_dict)
+            logs_dict = update_pol(data, logs_dict, history)
         soft_update(qnet, qnet_target, args.tau)
         return logs_dict
 
@@ -443,6 +483,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
 
     return SimpleNamespace(
         model_spec=network,
+        recurrent=recurrent,
         args=args,
         device=device,
         asymmetric_obs=envs.asymmetric_obs,
