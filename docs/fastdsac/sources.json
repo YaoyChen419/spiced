@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "date": "2026-10-26",
-  "stage": "3A",
+  "stage": "3B",
   "review_mode": "static_only",
   "implementation_started": true,
   "branch": "fastdsac",
@@ -139,7 +139,8 @@
     "pufferlib/drive_encoder.py",
     "pufferlib/ocean/torch.py",
     "pufferlib/fast_dsac/drive_networks.py",
-    "pufferlib/fast_dsac/architecture.py"
+    "pufferlib/fast_dsac/architecture.py",
+    "pufferlib/observation_memory.py"
   ],
   "reviewed_baseline": {
     "action_type": "continuous",
@@ -177,16 +178,26 @@
       "upstream": "pufferlib/ocean/torch.py::Drive",
       "commit": "c8ea358305e76615018d7adf1f82a886450f09c5",
       "transform": "extract encoder construction and encode_observations; PPO inherits flat module names"
+    },
+    {
+      "path": "pufferlib/observation_memory.py",
+      "upstream": "pufferlib/models.py::LSTMWrapper",
+      "commit": "c8ea358305e76615018d7adf1f82a886450f09c5",
+      "transform": "head-free LSTM/Cell parameter sharing and zero-state sequence interface; Drive-only gain-1 initialization; packed batch layout follows reference branch",
+      "reference_commit": "0a9ffcefee3ee0f2893967b96ad323356e5ca3ec"
     }
   ],
   "phase3_status": {
     "contract": "phase3-contract.md",
     "contract_status": "documented",
-    "implementation": "not_started",
+    "implementation": "memory_component_only",
     "bptt_horizon": 32,
     "memory_window_observation_slots": 524288,
     "planned_main_timeout_mode": "ppo_proxy",
     "legacy_checkpoint_timeout_mode": "final_observation",
-    "runtime_validation": "not_run"
+    "runtime_validation": "not_run",
+    "memory_component": "implemented_static_review_only",
+    "collection_wiring": "pending_3C",
+    "learning_wiring": "pending_3E"
   }
 }
