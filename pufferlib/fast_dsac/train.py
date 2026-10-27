@@ -11,6 +11,7 @@ from dataclasses import asdict, fields
 import json
 import os
 import random
+import time
 
 import numpy as np
 import torch
@@ -110,7 +111,7 @@ def _configuration(env_name, full_args):
 
 
 def train(env_name, full_args, vecenv=None, policy=None, logger=None):
-    from pufferlib.pufferl import load_env, NoLogger, WandbLogger, NeptuneLogger
+    from pufferlib.pufferl import load_env, NoLogger, WandbLogger, NeptuneLogger, Profile
 
     if policy is not None:
         raise pufferlib.APIUsageError("The native FastDSAC baseline constructs its own actor and critics")
@@ -196,6 +197,23 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
         received, valid_received, sampled, trained, actor_samples, q_updates, actor_updates = (
             counters.get(key, 0) for key in ("received", "valid_received", "sampled", "trained",
                                             "actor_samples", "q_updates", "actor_updates"))
+        agent_steps = counters.get("agent_steps", 0)
+        legacy_axis_reset = checkpoint is not None and start_step > 0 and "agent_steps" not in counters
+        config["fastdsac_logging"] = {
+            "contract": "spiced_metrics_v1",
+            "agent_steps": "sum of received environment masks; separate from received slots and replay eligibility",
+            "agent_steps_scope": counters.get("agent_steps_scope", "since_legacy_resume" if legacy_axis_reset else "learner_lifetime"),
+            "uptime": "seconds in current process since training-loop initialization",
+            "SPS": "received mask-count increment / seconds since last log",
+            "environment/perc_transitions_used": "eligible collection positions / received slots in current log window; not replay UTD",
+            "learning_rate": "current Actor optimizer LR; critic/alpha rates under fastdsac/",
+            "ent_coef": "current learned FastDSAC alpha",
+            "losses": "last learner block in this vector iteration; not PPO epoch averages",
+            "performance": "native Profile cumulative sampled elapsed seconds; eval=collection, train=replay and learning",
+            "omitted_ppo_only": ["epoch", "data/anchor_entropy", "losses/value_loss", "losses/approx_kl", "losses/clipfrac"],
+        }
+        if legacy_axis_reset:
+            print("Logging: legacy checkpoint has no received-mask counter; agent_steps restarts at zero in this new logger run")
         if logger is None:
             logger_type = (WandbLogger if config.get("wandb") or args.use_wandb else
                            NeptuneLogger if config.get("neptune") else NoLogger)
@@ -209,8 +227,13 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
         environment_stats = defaultdict(list)
         all_logs = []
         total_agent_slots = args.total_timesteps * args.num_envs
+        profile = Profile()
+        start_time = last_log_time = time.time()
+        last_log_step = agent_steps
+        last_log_received, last_log_valid = received, valid_received
         for collection_step, global_step in enumerate(range(start_step, args.total_timesteps)):
             mark_step()
+            profile("eval", global_step)
             if recurrent:
                 with autocast(device_type=learner.amp_device_type,
                               dtype=learner.amp_dtype, enabled=learner.amp_enabled):
@@ -231,12 +254,18 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
                         timeout[:, None], data["observations"], data["next"]["observations"])
             replay.extend(data, valid)
             observations = transitions.observations
+            agent_steps += int(transitions.masks.sum())
             received += args.num_envs
             valid_received += int(valid.sum().item())
             for info in transitions.last_environment_infos:
                 for key, value in pufferlib.unroll_nested_dict(info):
-                    if np.isscalar(value) and isinstance(value, (int, float, np.number)):
+                    if isinstance(value, (list, tuple, np.ndarray)):
+                        values = np.asarray(value)
+                        if np.issubdtype(values.dtype, np.number) or values.dtype == np.bool_:
+                            environment_stats[key].extend(values.reshape(-1).tolist())
+                    elif isinstance(value, (int, float, np.number)):
                         environment_stats[key].append(float(value))
+            profile("train", global_step)
             metrics = None
             last_per_sample = None
             beta = beta_value(replay_config, received, total_agent_slots)
@@ -270,8 +299,12 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
                         actor_updates += 1
                         actor_samples += batch.numel()
             learner.step_schedulers()
+            if global_step % profile.frequency == 0:
+                profile.end()
             next_step = global_step + 1
-            counters = dict(received=received, valid_received=valid_received, sampled=sampled,
+            counters = dict(agent_steps=agent_steps,
+                            agent_steps_scope=config["fastdsac_logging"]["agent_steps_scope"],
+                            received=received, valid_received=valid_received, sampled=sampled,
                             trained=trained, actor_samples=actor_samples, q_updates=q_updates,
                             actor_updates=actor_updates, history_rejected=history_rejected,
                             current_tokens=current_tokens, successor_tokens=successor_tokens,
@@ -294,21 +327,44 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
                 evaluation_logs = {key if mode == "stochastic" else key.replace("eval/", "eval/mean/", 1): value
                                    for key, value in result["metrics"].items()}
                 if hasattr(logger, "wandb"):
-                    for index, video in enumerate(result["videos"]):
-                        evaluation_logs[f"render/{mode}/{index}"] = logger.wandb.Video(video, format="mp4")
-            if global_step % 100 == 0 or done or evaluate_due or render_due:
-                logs = {key: value.detach().float().mean().item()
+                    video_counts = defaultdict(int)
+                    for video in result["videos"]:
+                        path = Path(video)
+                        prefix = "render/" + ("mean/" if mode == "mean" else "") + path.parent.name
+                        index = video_counts[prefix]
+                        video_counts[prefix] += 1
+                        key = prefix if index == 0 else f"{prefix}/{index}"
+                        evaluation_logs[key] = logger.wandb.Video(
+                            video, format="mp4", caption=f"{path.stem}_agent_steps_{agent_steps}_{mode}")
+            if done or agent_steps == 0 or time.time() > last_log_time + 0.25 or evaluate_due or render_due:
+                tick = time.time()
+                elapsed = max(tick - last_log_time, 1e-12)
+                # SPiCED names and collection units; algorithm-only fields stay explicit.
+                names = {"qf": "fastdsac/target_q1_mean", "qf_min": "fastdsac/target_q1_min",
+                         "qf_max": "fastdsac/target_q1_max",
+                         "mean_std1": "fastdsac/mean_std1", "mean_std2": "fastdsac/mean_std2"}
+                logs = {names.get(key, "losses/" + key): value.detach().float().mean().item()
                         for key, value in (metrics.items() if metrics is not None else ())}
+                logs.update(agent_steps=agent_steps,
+                            SPS=(agent_steps - last_log_step) / elapsed,
+                            uptime=tick - start_time,
+                            learning_rate=learner.actor_optimizer.param_groups[0]["lr"].item(),
+                            ent_coef=learner.log_alpha.detach().exp().item())
+                logs["environment/perc_transitions_used"] = (
+                    (valid_received - last_log_valid) / max(1, received - last_log_received))
+                logs.update({"performance/" + key: value["elapsed"] for key, value in profile})
+                logs.update({"fastdsac/critic_learning_rate": learner.q_optimizer.param_groups[0]["lr"].item(),
+                             "fastdsac/alpha_learning_rate": learner.alpha_optimizer.param_groups[0]["lr"].item()})
                 # Update counts are learner calls, not confirmed FP16 scaler-applied steps.
-                logs.update(vector_steps=global_step + 1, agent_slots=received,
-                            valid_transitions=valid_received, replay_draws=sampled,
-                            learned_samples=trained, actor_samples=actor_samples,
-                            q_updates=q_updates, actor_updates=actor_updates,
-                            alpha_updates=actor_updates,
-                            q_sample_utd=trained / max(1, valid_received),
-                            actor_sample_utd=actor_samples / max(1, valid_received),
-                            proposal_sample_utd=sampled / max(1, received))
-                logs.update(empty_batches=empty_batches)
+                logs.update({"fastdsac/vector_steps": global_step + 1, "fastdsac/agent_slots": received,
+                             "fastdsac/valid_transitions": valid_received, "replay/draws": sampled,
+                             "fastdsac/learned_samples": trained, "fastdsac/actor_samples": actor_samples,
+                             "fastdsac/q_updates": q_updates, "fastdsac/actor_updates": actor_updates,
+                             "fastdsac/alpha_updates": actor_updates,
+                             "fastdsac/q_sample_utd": trained / max(1, valid_received),
+                             "fastdsac/actor_sample_utd": actor_samples / max(1, valid_received),
+                             "replay/proposal_sample_utd": sampled / max(1, received),
+                             "replay/empty_batches": empty_batches})
                 if use_per:
                     segments = replay.segments
                     logs.update({"replay/ready_segments": segments.num_ready,
@@ -334,19 +390,24 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
                                          f"replay/{name}_mean": values.mean().item(),
                                          f"replay/{name}_max": values.max().item()})
                 if recurrent:
-                    logs.update(history_rejected=history_rejected, current_history_tokens=current_tokens,
-                                successor_history_tokens=successor_tokens,
-                                memory_windows=collector.window_id,
-                                completed_window_slots=collector.last_window_slots)
+                    logs.update({"replay/history_rejected": history_rejected,
+                                 "replay/current_history_tokens": current_tokens,
+                                 "replay/successor_history_tokens": successor_tokens,
+                                 "fastdsac/memory_windows": collector.window_id,
+                                 "fastdsac/completed_window_slots": collector.last_window_slots})
                 logs.update({"environment/" + key: float(np.mean(values))
                              for key, values in environment_stats.items()})
                 environment_stats.clear()
                 logs.update({key: value for key, value in evaluation_logs.items()
                              if isinstance(value, (int, float))})
-                logger.log({**logs, **evaluation_logs}, step=received)
+                logger.log({**logs, **evaluation_logs}, step=agent_steps)
                 with (directory / "metrics.jsonl").open("a", encoding="utf-8") as file:
                     file.write(json.dumps(logs) + "\n")
                 all_logs.append(logs)
+                last_log_time = time.time()
+                last_log_step = agent_steps
+                last_log_received, last_log_valid = received, valid_received
+                profile.clear()
         return all_logs
     finally:
         try:

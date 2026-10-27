@@ -284,5 +284,16 @@
     },
     "native_network_exact_upstream": true,
     "native_baseargs_ast_exact_upstream": true
+  },
+  "logging_status": {
+    "contract": "logging-contract.md",
+    "reference": "SPiCED pinned main PuffeRL.mean_and_log/evaluate, Profile, WandbLogger and Evaluator.collect_stats",
+    "implementation": "platform_fields_and_mask_axis_adapted_static_only",
+    "algorithm_changes": "none",
+    "kl_regularization": "not_added",
+    "runtime_validation": "not_run",
+    "online_wandb_validation": "not_run",
+    "legacy_resume_axis": "new logger mask counter resets explicitly if missing",
+    "static_review": "36 source/AST comparisons matched; core learner and all sample/update calls unchanged"
   }
 }

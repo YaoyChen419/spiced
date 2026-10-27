@@ -105,3 +105,10 @@
 - 启动接口元数据另记录 PER 名义学习位置/段数和固定元数据张量字节数；原有 replay_storage_bytes 为原始回放及循环元数据，不含 PER 元数据、临时采样树、模型或优化器内存。
 
 目前仅源码接线和静态审查；尚未运行 PER 测试、编译、模拟器、评估或训练。该接口不代表实验参数已冻结或运行验收已完成。
+
+
+## 平台日志适配补充（2026-10-27）
+
+日志字段及横轴以 SPiCED 原生指标契约为准，详见 [logging-contract.md](logging-contract.md)。W&B step/agent_steps 改为返回环境 mask 累计；received 全槽计数继续只承担原生预算/PER 进度等职责，不改变学习。公共 SPS、uptime、learning_rate、ent_coef 和环境/评估命名继承平台；多优化器与 PER 等算法字段单列。原无前缀 FastDSAC 字段归入 losses/、fastdsac/ 或 replay/；日志消费者应使用这些新键。
+
+没有 KL/anchor 正则，不输出虚构的 PPO 专属指标。新检查点保存真实 mask 计数；旧检查点缺少该计数时，新的 logger run 明确从零起轴并记录范围，不能用 received 近似。仅静态核查，未创建或上传 W&B run。
