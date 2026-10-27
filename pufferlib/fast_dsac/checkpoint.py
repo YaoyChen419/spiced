@@ -11,6 +11,8 @@ import torch
 from .architecture import ARCHITECTURES, checkpoint_model_spec, checkpoint_collection_spec
 from .replay_config import checkpoint_replay_spec
 
+SCHEMA_VERSION = 5
+
 SOURCE = "7c916b430d474ee80df0dc391ddfd1c90c50bbe0"
 PLATFORM_SOURCE = "c8ea358305e76615018d7adf1f82a886450f09c5"
 MODULES = ("actor", "qnet", "qnet_target", "obs_normalizer",
@@ -56,7 +58,7 @@ def save_checkpoint(path, learner, config, env, next_step, counters, *, collecti
     path.parent.mkdir(parents=True, exist_ok=True)
     obs, act = env.single_observation_space, env.single_action_space
     state = {
-        "algorithm": "fastdsac", "schema_version": 5,
+        "algorithm": "fastdsac", "schema_version": SCHEMA_VERSION,
         "replay_spec": copy.deepcopy(config["fastdsac_replay_spec"]),
         "collection_spec": copy.deepcopy(config["fastdsac_collection_spec"]),
         "collection_progress": copy.deepcopy(collection_progress),
@@ -182,3 +184,29 @@ def resolve_path(config):
     if not path:
         raise ValueError("FastDSAC loading requires an explicit checkpoint path")
     return str(Path(path).resolve())
+
+
+def log_checkpoint_artifact(logger, path, model_spec, next_step, counters, *, kind="periodic"):
+    """Publish an already saved unified checkpoint using native SPiCED artifact types."""
+    wandb = getattr(logger, "wandb", None)
+    if wandb is None:
+        return
+    if kind not in ("periodic", "final", "interrupted"):
+        raise ValueError("Unknown checkpoint artifact kind")
+    periodic = kind == "periodic"
+    # Use vector steps for unique snapshot names; do not call them PPO epochs.
+    name = f"checkpoint-{logger.run_id}-step{next_step:012d}" if periodic else logger.run_id
+    artifact = wandb.Artifact(name, type="checkpoint" if periodic else "model", metadata={
+        "algorithm": "fastdsac", "schema_version": SCHEMA_VERSION,
+        "global_step": counters["agent_steps"],
+        "agent_steps_scope": counters["agent_steps_scope"],
+        "vector_steps": next_step, "agent_slots": counters["received"],
+        "q_updates": counters["q_updates"], "actor_updates": counters["actor_updates"],
+        "snapshot_kind": kind, "architecture": model_spec["architecture"],
+        "model_spec": model_spec, "checkpoint_file": Path(path).name,
+        "restart_contract": "learner state only; reset simulator, replay and collection memory",
+    })
+    # The atomic .pt already contains weights, all optimizers, schedulers and RNG.
+    # Do not reload/reserialize it or create a second trainer-state payload.
+    artifact.add_file(str(path))
+    wandb.run.log_artifact(artifact)

@@ -52,3 +52,10 @@
 原初版接线仍有 eval/wosac/... 与平台 eval/wosac_... 的字段差异。本轮消除该差异：七个原生 W&B 键及取值来源共用 utils.wosac_log_metrics，PPO 原调用体除字典提取外保持一致。场景计算和汇总公式不动；更多原始 WOSAC 指标保存在评估 result.json，不额外写一套面板别名。
 
 WOSAC 随周期/最终保存触发；标准评估临时快照不触发。重合事件共用子进程，协议独立选取，WOSAC 仅执行一次。只触发 WOSAC 时也在 mask agent_steps 横轴写出结果；mean 策略继续明确分开。该修正只做源码/AST 核查，未在线验证。
+
+
+## Artifact 生命周期修正（修复 4）
+
+周期保存不再只留本地文件：原子保存后提交原生 checkpoint 类型的 artifact，metadata 使用保存时的 mask global_step 和向量步骤。最终保留 run_id:model 入口；统一检查点已包含完整训练状态，单份文件提交，不重复生成 trainer_state 或在 close 时重复上报。
+
+上传路径在 SDK 调用前登记，失败不在 finally 自动重试；未提交的中断快照仅使用其保存时计数提交一次，失败运行明确标记退出码。PPO 的 WandbLogger、保存和下载实现未改；FastDSAC 新接线未在线执行或验收。

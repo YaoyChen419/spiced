@@ -165,3 +165,15 @@ JSON 仍须显式提供 buffer_size；seed 与 total_timesteps 可以分别由�
 - WOSAC 的场景、轨迹、指标计算类、场景均值、标准差和计数表达式保留。result.json 另存完整原始 wosac_metrics 及本次 protocols，不为额外面板重算指标。独立 CLI 评估仍根据配置决定是否包含 WOSAC，原请求缺少选择字段时保留原有默认解释。
 
 仅完成静态接线与 32 项源码/AST 对照；未运行 WOSAC、模拟器、测试、编译、训练或在线 W&B。评估失败仍按现有 FastDSAC 子进程接口显式传播，不新增随机策略回退或伪造分数。周期 checkpoint artifact 上传留待下一项修复。
+
+
+## 周期 checkpoint artifact（修复 4，2026-10-27）
+
+- 周期/最终检查点完成原子本地保存后，才通过现有 SPiCED W&B logger 的 SDK 提交 artifact；评估用临时快照正常情况下不上传。保存与评估重合仍只保存、提交一次，不改变上一步 WOSAC 调度。
+- 周期 artifact 使用原生 `checkpoint` 类型和 `checkpoint-<run_id>-step<向量步>` 命名。向量步骤不是 PPO epoch，不伪造 epoch。最终只提交一次 `<run_id>`、`model` 类型的完整检查点，保留原 WandbLogger.download 使用的 `<run_id>:latest` 入口；不再为同一个最终文件另发一份重复 checkpoint/model 载荷。
+- metadata 记录保存时的 mask `global_step`、计数范围、独立 vector_steps/agent_slots、Q/Actor 更新计数、schema、模型规格、文件名和“只恢复 learner，环境/replay/采集记忆重建”的契约。不用退出时已前进的循环计数标注旧快照。
+- FastDSAC 的一个 .pt 已含权重、全部优化器、scheduler、alpha/EMA/scaler、配置和 RNG；不另复制 trainer_state.pt，不为上传 torch.load 或重新 torch.save。每次提交只附加已有的这一份文件。
+- 成功提交过或已经尝试提交的同一路径，finally 不再提交；上传调用失败直接传播，不自动重复尝试。异常时如果最后留下的是尚未提交的评估快照，可用它保存时的 metadata 一次性登记为 interrupted model。已登记的周期检查点不会在异常退出时再复制成 model；因此失败运行不保证存在 run_id:model 别名，仍可取已登记的 checkpoint。
+- 正常完成和异常退出分别设置 W&B finish 的退出码；拥有的环境关闭失败或收尾上传失败也标记非零。调用者提供 logger 时，训练不会替调用者 finish/close。NoLogger/Neptune 路径保留原行为，不初始化新 W&B 客户端。
+
+本步只做 37 项源码/AST 对照，未导入项目/SDK、创建 run、提交 artifact、运行测试、编译或训练。在线上传完成、下载往返和恢复仍未验收。CLI load_id 直接下载仍属于后续套件适配，不能把保留原下载命名入口视为该 CLI 已完成。

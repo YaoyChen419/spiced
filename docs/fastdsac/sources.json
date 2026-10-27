@@ -303,20 +303,20 @@
     "online_wandb_validation": "not_run",
     "legacy_resume_axis": "new logger mask counter resets explicitly if missing",
     "static_review": "36 source/AST comparisons matched; core learner and all sample/update calls unchanged",
-    "wosac_fields": "shared native seven-field mapping; eval/wosac_ prefix; raw results retained separately"
+    "wosac_fields": "shared native seven-field mapping; eval/wosac_ prefix; raw results retained separately",
+    "checkpoint_artifacts": "periodic checkpoint type; final run_id model; snapshot-time mask metadata; static only"
   },
   "alignment_repairs": {
-    "step": 3,
-    "scope": "WOSAC native dashboard keys and checkpoint-triggered evaluation",
+    "step": 4,
+    "scope": "periodic checkpoint artifacts, exact snapshot metadata and final model compatibility",
     "implementation": "wired_static_review_only",
     "native_defaults": "preserved unless explicitly overridden",
     "runtime_validation": "not_run",
     "remaining": [
-      "periodic checkpoint artifacts",
-      "suite adapters",
+      "suite adapters including remote load_id",
       "runtime acceptance requires separate scope confirmation"
     ],
-    "static_review": "32 source/AST comparisons matched; native scoring and scenario aggregates unchanged",
+    "static_review": "37 source/AST comparisons matched; serialization, learner, WOSAC and native logger implementation retained",
     "checkpoint_schema": 5,
     "legacy_checkpoint_schemas": [
       1,
@@ -326,6 +326,9 @@
     ],
     "rnn_contract": "independent input/hidden dimensions; native Actor head width guarded; no projection layer",
     "wosac_trigger": "enabled AND periodic/final checkpoint; evaluation-only snapshots excluded",
-    "wosac_dispatch": "one child per event; one WOSAC run; standard protocol independently selected"
+    "wosac_dispatch": "one child per event; one WOSAC run; standard protocol independently selected",
+    "artifact_payload": "single existing atomic unified checkpoint; no reload/reserialization or duplicate trainer state",
+    "artifact_final": "run_id model collection retained; final checkpoint not submitted twice",
+    "artifact_runtime_validation": "not_run; no SDK imports or upload"
   }
 }

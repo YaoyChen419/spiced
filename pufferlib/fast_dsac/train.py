@@ -20,7 +20,7 @@ from torch.amp import autocast
 import pufferlib
 from pufferlib.drive_encoder import drive_encoder_config
 from .architecture import ARCHITECTURES, model_spec, collection_spec, checkpoint_collection_spec, validate_selection, validate_timeout_selection, select_network, recurrent_config
-from .checkpoint import read_checkpoint, resolve_path, restore_checkpoint, save_checkpoint
+from .checkpoint import read_checkpoint, resolve_path, restore_checkpoint, save_checkpoint, log_checkpoint_artifact
 from .config import BaseArgs
 from .evaluate import run_evaluation
 from .drive_adapter import DriveTransitions
@@ -137,6 +137,9 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
         raise pufferlib.APIUsageError("CUDA was requested but is unavailable")
     owns_logger = logger is None
     final_path = None
+    artifact_attempted_path = None
+    snapshot_metadata = None
+    completed = False
     owns_env = vecenv is None
     vecenv = vecenv or load_env(env_name, config)
     try:
@@ -340,6 +343,13 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
                                                  key: getattr(collector, key) for key in (
                                                      "window_id", "window_steps", "window_slots",
                                                      "total_steps", "last_window_slots")}))
+                snapshot_metadata = (next_step, counters)
+                if checkpoint_due:
+                    # Mark before the SDK call: propagate failures without retrying
+                    # the same uncertain upload during finalization.
+                    artifact_attempted_path = final_path
+                    log_checkpoint_artifact(logger, final_path, learner.model_spec, next_step, counters,
+                                            kind="final" if done else "periodic")
             if evaluate_due or render_due or wosac_due:
                 result = run_evaluation(final_path, config, directory / f"eval_{next_step:012d}",
                                         render=render_due, standard=evaluate_due or render_due, wosac=wosac_due)
@@ -428,16 +438,32 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
                 last_log_step = agent_steps
                 last_log_received, last_log_valid = received, valid_received
                 profile.clear()
+        completed = True
         return all_logs
     finally:
+        environment_closed = not owns_env
         try:
             if owns_env:
                 vecenv.close()
+                environment_closed = True
         finally:
             if owns_logger and logger is not None:
-                if final_path is not None:
+                if getattr(logger, "wandb", None) is not None:
+                    finish_code = 0 if completed and environment_closed else 1
+                    try:
+                        # A failed evaluation may leave a local-only temporary
+                        # snapshot. Preserve it once as an interrupted model.
+                        if final_path is not None and artifact_attempted_path != final_path:
+                            artifact_attempted_path = final_path
+                            saved_step, saved_counters = snapshot_metadata
+                            log_checkpoint_artifact(logger, final_path, learner.model_spec,
+                                                    saved_step, saved_counters, kind="interrupted")
+                    except BaseException:
+                        finish_code = 1
+                        raise
+                    finally:
+                        logger.wandb.finish(exit_code=finish_code)
+                elif final_path is not None:
                     logger.close(final_path)
-                elif hasattr(logger, "wandb"):
-                    logger.wandb.finish(exit_code=1)
                 elif hasattr(logger, "neptune"):
                     logger.neptune.stop()
