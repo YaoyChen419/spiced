@@ -102,3 +102,14 @@ alpha/beta0/eps 的运行值在 4F 显式接线和保存；4A 不代选最优值
 - 4G：最终静态审查；运行测试范围再确认，仅允许极小合成检查，不自动开展正式训练；统一阶段报告。
 
 关闭 PER 的原路径回归、概率与权重手算、mask、覆盖代次、重复回写、短段、LSTM 边界及一次学习更新属于后续验收点。本步仅交付契约，没有 PER 运行结果；上一次已完成的两样本 CPU 检查未包含 PER，不能用来证明本阶段正确。
+
+## 4B 组件接口补充
+
+`prioritized_segments.py` 的 `PrioritizedSegments` 只保存段元数据；不持有原始观测、动作、奖励或模型，不在本步接入训练。
+
+- 构造参数为 num_agents、capacity、device、alpha、eps、length 和 keep_episode_memory；capacity 沿用每 agent 时间深度。
+- `record(step, valid, ends, memory_end=False)`：由调用者写入同一步原始经验后立即登记，要求完整稳定 ID 向量、从零连续的逻辑步。覆盖任意段内时槽即使候选失效。
+- `sample(learning_positions, beta=None)`：按名义学习位置预算抽段，返回 SegmentSample，包含段 ID、绝对 start/generation、agent、实际长度、采样时概率及可选 IS 权重。beta=None 只关闭 IS，不关闭优先采样；没有候选时调用者应跳过学习。
+- `update(sample, errors, mask)`：接收 [抽中段数,L] 的误差和有效 mask；padding/无效误差在求和前被排除，重复回写取新 mass 的 amax。覆盖代次失效或跨回放会话的反馈被拒绝。
+- 采样器仅管理段自身时槽。4C 必须在登记候选前核对 PER/BPTT 对齐和额外历史完整性；不允许抽样后再用原概率静默剔除、补抽或拼接已覆盖历史。
+- 4C 再负责关联原始存储、压紧有效学习位置、生成历史及 position_to_segment；4D/4E 再接评分和 loss。本步没有修改原生 replay、learner、网络或训练入口。

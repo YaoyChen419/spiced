@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "date": "2026-10-27",
-  "stage": "4A",
+  "stage": "4B",
   "review_mode": "static_only",
   "implementation_started": true,
   "branch": "fastdsac",
@@ -148,7 +148,8 @@
     "pufferlib/observation_memory.py",
     "pufferlib/fast_dsac/recurrent_collector.py",
     "pufferlib/fast_dsac/recurrent_replay.py",
-    "pufferlib/fast_dsac/recurrent_networks.py"
+    "pufferlib/fast_dsac/recurrent_networks.py",
+    "pufferlib/fast_dsac/prioritized_segments.py"
   ],
   "reviewed_baseline": {
     "action_type": "continuous",
@@ -200,6 +201,12 @@
       "commit": "c8ea358305e76615018d7adf1f82a886450f09c5",
       "reference_commit": "0a9ffcefee3ee0f2893967b96ad323356e5ca3ec",
       "transform": "full-vector ID-keyed h/c collection; completed BPTT-row window accounting; independent memory boundary and timeout mode adapters"
+    },
+    {
+      "path": "pufferlib/fast_dsac/prioritized_segments.py",
+      "upstream": "pufferlib/fast_td3_utils.py::PrioritizedReplay",
+      "commit": "0a9ffcefee3ee0f2893967b96ad323356e5ca3ec",
+      "transform": "metadata-only full-vector segment tracking over caller-owned raw storage; preserve proportional sampling/IS/amax feedback; add slot ownership, absolute generations and stale-feedback guards"
     }
   ],
   "phase3_status": {
@@ -232,7 +239,7 @@
   "phase4_status": {
     "contract": "phase4-contract.md",
     "contract_status": "documented",
-    "implementation": "not_started",
+    "implementation": "segment_metadata_and_priority_sampler_component",
     "reference_semantics": "ftlstm-sharedQ@0a9ffcefee3ee0f2893967b96ad323356e5ca3ec",
     "ppo_difference": "advantage-based sampling; computed mb_prio is not consumed by losses",
     "user_confirmed_reference": "FastTD3 PER, same IS weights for alpha loss; retain independent beta switch",
@@ -240,6 +247,11 @@
     "native_algorithm_parameters": "unchanged",
     "review_mode": "static_only",
     "runtime_validation": "not_run",
-    "next_step": "4B"
+    "next_step": "4C",
+    "segment_component": "implemented_static_review_only",
+    "raw_data_and_history_wiring": "pending_4C",
+    "priority_feedback_wiring": "pending_4D",
+    "importance_loss_wiring": "pending_4E",
+    "lifecycle_wiring": "pending_4F"
   }
 }
