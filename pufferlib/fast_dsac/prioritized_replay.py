@@ -1,6 +1,6 @@
 """PER adapters over one raw replay, with compact losses and shared histories.
 
-Selection/weights remain metadata until stages 4D/4E; training dispatch is 4F.
+TD feedback is wired in 4D; IS loss weighting is 4E, training dispatch is 4F.
 History plans contain only raw data and indices; learned features are never stored here.
 """
 from dataclasses import dataclass
@@ -98,6 +98,22 @@ class _PrioritizedSampling:
             actor_history=actor_history, unique_actor_current_indices=actor_current_indices,
             unique_actor_successor_indices=actor_successor_indices)
 
+
+    @torch.no_grad()
+    def update_priorities(self, batch, errors):
+        """Map existing per-loss TD errors to draw rows; never evaluate a model."""
+        if (not isinstance(batch, PrioritizedBatch) or errors.shape != (batch.numel(),)
+                or not errors.is_floating_point() or errors.device != self.device):
+            raise pufferlib.APIUsageError("PER feedback requires one floating TD error per valid learning position")
+        shape = (batch.sample.segment_ids.numel(), self.segments.length)
+        scores = torch.zeros(shape, dtype=torch.float32, device=self.device)
+        mask = torch.zeros(shape, dtype=torch.bool, device=self.device)
+        positions = (batch.position_to_segment, batch.position_in_segment)
+        scores[positions] = errors.detach().float()
+        mask[positions] = True
+        # Duplicate segment draws remain separate until the sampler's new-mass
+        # amax reduction. Its session/generation guards run once in update().
+        self.segments.update(batch.sample, scores, mask)
 
     def _histories(self, data, agents, starts, rows, times, lookup, slots):
         """Build raw token trees once per unique segment, including target forks.

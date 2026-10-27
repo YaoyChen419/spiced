@@ -181,7 +181,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         return prev.mul_(1 - tau).add_(tau * cur)
 
 
-    def update_main(data, meanstd, logs_dict, history=None):
+    def update_main(data, meanstd, logs_dict, history=None, return_td_errors=False):
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
         ):
@@ -308,6 +308,13 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 qf1_std_detach = torch.clamp(qf1_std, min=0.0).detach()
                 qf2_std_detach = torch.clamp(qf2_std, min=0.0).detach()
                 bias = args.bias
+                if return_td_errors:
+                    # Reuse this update's pre-optimizer means and unbounded mean
+                    # targets, including entropy. No extra network/target forward.
+                    logs_dict["_per_td_errors"] = (
+                        (qf1.detach() - target_q1).abs()
+                        + (qf2.detach() - target_q2).abs()
+                    ) / 2
             qf1_loss = (torch.pow(mean_std1, 2) + bias) * torch.mean(
                 -(target_q1 - qf1).detach()
                 / (torch.pow(qf1_std_detach, 2) + bias)
@@ -429,13 +436,24 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
 
     meanstd = TensorDict({"mean_std1": None, "mean_std2": None})
 
-    def update(data, global_step, update_index, logs_dict=None):
+    def update(data, global_step, update_index, logs_dict=None, *, priority_feedback=None):
         """One native replay update; the caller owns warmup and the outer loop.
 
         ``update_index`` is zero-based within the current num_updates block.
         This mutates the sampled batch's normalized fields, as upstream does.
         Pass only valid learning transitions; collection performs platform filtering.
+        PER additionally supplies replay.update_priorities as priority_feedback;
+        the training entry does not enable PER until its lifecycle wiring is ready.
         """
+        from .prioritized_replay import PrioritizedBatch
+        prioritized = data if isinstance(data, PrioritizedBatch) else None
+        if prioritized is not None:
+            if not callable(priority_feedback) or prioritized.numel() == 0:
+                raise ValueError("PER learning requires a nonempty batch and priority feedback callback")
+            if recurrent != (prioritized.current_history is not None) or envs.asymmetric_obs:
+                raise ValueError("PER batch history must match the symmetric learner architecture")
+        elif priority_feedback is not None:
+            raise ValueError("Priority feedback requires a PrioritizedBatch")
         history = None
         if recurrent:
             from .recurrent_replay import RecurrentBatch
@@ -444,6 +462,8 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             history, data = data, data.data
             if history.current_history is None or history.successor_history is None:
                 raise ValueError("Recurrent learning batch is missing raw observation histories")
+        elif prioritized is not None:
+            data = prioritized.data
         if logs_dict is None:
             logs_dict = TensorDict()
         data["observations"] = normalize_obs(data["observations"])
@@ -459,7 +479,11 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             )
         raw_rewards = data["next"]["rewards"]
         data["next"]["rewards"] = normalize_reward(raw_rewards)
-        logs_dict = update_main(data, meanstd, logs_dict, history)
+        logs_dict = update_main(data, meanstd, logs_dict, history, prioritized is not None)
+        if prioritized is not None:
+            # Consume graph-owned errors before another compiled update can reuse
+            # their buffers. The callback owns only metadata and detached scores.
+            priority_feedback(prioritized, logs_dict.pop("_per_td_errors"))
         if args.num_updates > 1:
             if update_index % args.policy_frequency == 1:
                 logs_dict = update_pol(data, logs_dict, history)

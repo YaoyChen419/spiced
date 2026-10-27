@@ -128,3 +128,13 @@ alpha/beta0/eps 的运行值在 4F 显式接线和保存；4A 不代选最优值
 - Actor 的联合树只生成一次，current/target Q 从该拓扑裁剪各自必要的视图，不重复构建前缀树。去重只作用于确定性数据/表示。后续 4D/4E 必须利用唯一位置映射复用确定性输出头，同时保留每个抽样位置自己的 Gaussian 随机动作与目标 Q 随机数；不得把独立重复抽样的 TD 误差误当作同一个值。优先级复用该次 Q 更新现成的 target/均值，不增加前向。
 
 本步没有改动网络头、Gaussian 计算、学习公式、采样概率或 beta 规则，也没有接入训练/检查点。4D/4E 分别处理评分反馈和 IS loss，4F 再选择并启用这些适配器。
+
+## 4D 优先级反馈接口补充
+
+- learner.update 新增可选 `priority_feedback` 参数。PER 批次必须提供该回调；非 PER 批次保持原调用方式，不能误传优先级反馈。非循环和循环的 PER 批次均检查与学习器结构匹配，当前只支持对称观测。
+- update_main 仅在 PER 批次中，从本次原生计算已存在的 qf1/qf2 与 target_q1/target_q2 生成 detached 平均 absolute TD 误差。使用更新前均值和包含原生熵项、bootstrap 开关的未裁界均值 target；不重新调用网络、采样随机数、重算 TD target 或使用 target_q_bound。
+- 误差经私有临时字段返回，在 Q 更新结束后、Actor 更新和 Polyak 之前立即 pop 并传给回调；不混入标量日志，不跨下次更新缓存。关闭 PER 不生成该误差。
+- 回放提供 `update_priorities(batch, errors)`，利用已有 position_to_segment / position_in_segment 将有效学习误差放回 [抽中段数,L]；padding 保持零且 mask=False。采样器接着执行既定的有效位置求和、epsilon/alpha、非有限回退和重复段新 mass amax，覆盖代次与来源检查只在该次 sampler.update 中执行。
+- 本步未更改原生损失、Q std EMA、optimizer、Actor 延迟条件、Polyak、scheduler 或任何参数；也未启用训练入口。IS loss 加权及确定性头/Actor 联合表示复用由 4E 接续实现，4F 再接配置与训练派发。
+
+本步只做源码/AST 对照，没有测试、编译或运行结果。
