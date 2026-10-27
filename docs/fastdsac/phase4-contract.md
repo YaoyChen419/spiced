@@ -138,3 +138,17 @@ alpha/beta0/eps 的运行值在 4F 显式接线和保存；4A 不代选最优值
 - 本步未更改原生损失、Q std EMA、optimizer、Actor 延迟条件、Polyak、scheduler 或任何参数；也未启用训练入口。IS loss 加权及确定性头/Actor 联合表示复用由 4E 接续实现，4F 再接配置与训练派发。
 
 本步只做源码/AST 对照，没有测试、编译或运行结果。
+
+## 4E 加权与确定性计算复用
+
+- Q 两项逐位置原生表达式、Actor 表达式及 alpha 表达式使用同一 `replay_mean`：有权重时 sum(w*loss)/有效位置数，无权重时直接 mean。权重 detach，不除以权重和，不作 max/batch 归一化或自动裁剪。beta 关闭后权重为 None，优先级采样仍生效。
+- 编码器、LSTM、Gaussian 输出头及初始化保持原参数；`per_computation.py` 仅在 PER 路径调用这些原有子模块和 GaussDistribution 的原生采样方法。networks.py 未改动。
+- 回放增加唯一学习位置的首个抽样位置映射及 timeout 模式元数据。归一化仍按原生顺序在完整有效 batch 调用，重复抽样的统计计数保留；计算适配器从已归一化的数据取快照，不再次更新统计。当前/后继使用不同统计快照时不做跨角色别名复用。
+- 每次学习更新只准备一次 Actor 确定性均值/std。需要 Actor 更新时，循环路径使用联合历史；否则仅展开目标所需历史。确定性输出头按唯一状态执行，再恢复到每个抽样位置。目标参数 detach，当前位置保留所需梯度；中间结果只由当前 learner.update 的局部变量持有，Actor 更新后释放，不保存在 replay/模型或跨 Actor 参数版本复用。Actor 图在 Q 更新期间保留，其实际峰值内存仍待运行验证。
+- 随机顺序保持目标 Actor 动作、Q1/Q2 目标随机样本、当前位置 Actor 动作。参数准备不采样；重复抽样在恢复维度后各自调用原生 Gaussian 抽样，不能共享随机动作或 TD 误差。
+- 当前 Q 对相同存储状态/动作只计算一次，再恢复重复 loss 计数及 Q std EMA 的原统计权重。目标 Q 的编码按唯一后继状态处理，动作相关头保留每次随机动作的独立计算。Q1/Q2 输入拼接共用，两个原生网络仍独立。
+- Q optimizer 更新后，为 Actor 重新计算 Q 表示；只计算 Actor 所需的均值分支，不执行无用的 Q std 头。PER Actor 步骤临时将 Q 参数 requires_grad 关闭，保留 dQ/da 和重参数化动作梯度，并在 finally 中恢复全部原标志；不计算不会被 optimizer 使用的 Q 参数梯度。不在无 PER 分支引入该优化。
+- 两个 Q 的共同未裁界均值/随机 target 在 PER 分支只计算一次，各自 3*EMA std bound 独立应用；数学表达式与原生 compute_target_q 相同。优先级继续复用本次目标和更新前 Q，不另外前向。Q std EMA 不加 IS 权重，系数及原生 optimizer/scheduler/Polyak 不变。
+- Actor 延迟条件仅提取成一次布尔判断，保持原 num_updates/policy_frequency/global_step 条件。原生参数不自动调整；本步没有接入训练入口或检查点，4F 继续完成。
+
+本步只完成静态源码核对。去重后的浮点、梯度、AMP/compile 及实际吞吐尚未运行验证；不将减少理论重复计算表述为实测加速。

@@ -14,6 +14,8 @@ from tensordict import TensorDict
 from .architecture import model_spec
 from .config import BaseArgs
 from .networks import Actor, Critic
+from .per_computation import (per_inputs, prepare_actor, sample_actor, current_q,
+                              successor_q, policy_q, replay_mean, target_bounds)
 from .utils import EmpiricalNormalization, RewardNormalizer
 
 
@@ -181,7 +183,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         return prev.mul_(1 - tau).add_(tau * cur)
 
 
-    def update_main(data, meanstd, logs_dict, history=None, return_td_errors=False):
+    def update_main(data, meanstd, logs_dict, history=None, return_td_errors=False, inputs=None, prepared=None):
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
         ):
@@ -202,8 +204,12 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             else:
                 bootstrap = (truncations | ~dones).float()
             discount = args.gamma ** data["next"]["effective_n_steps"]
+            per_weights = None if inputs is None else inputs.weights
             with torch.no_grad():
-                if history is None:
+                if inputs is not None:
+                    next_state_actions, next_log_prob = sample_actor(
+                        actor, prepared.successor, inputs.successor_inverse, clip=policy_noise)
+                elif history is None:
                     next_state_actions, next_log_prob = actor(
                         next_observations, clip=policy_noise
                     )
@@ -215,9 +221,10 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 (qf1_target_next_value, qf1_target_next_std), (
                     qf2_target_next_value,
                     qf2_target_next_std,
-                ) = (qnet_target(next_critic_observations, next_state_actions) if history is None
-                     else qnet_target.sequence_values(history.successor_history,
-                                                      history.successor_indices, next_state_actions))
+                ) = (successor_q(qnet_target, inputs, next_state_actions) if inputs is not None else
+                     (qnet_target(next_critic_observations, next_state_actions) if history is None
+                      else qnet_target.sequence_values(history.successor_history,
+                                                       history.successor_indices, next_state_actions)))
                 (
                     qf1_target_next_value,
                     qf1_target_next_std,
@@ -245,8 +252,9 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                         qf1_target_next_value_sample + qf2_target_next_value_sample
                     )
             (qf1, qf1_std), (qf2, qf2_std) = (
-                qnet(critic_observations, actions) if history is None else
-                qnet.sequence_values(history.current_history, history.current_indices, actions))
+                current_q(qnet, inputs) if inputs is not None else
+                (qnet(critic_observations, actions) if history is None else
+                 qnet.sequence_values(history.current_history, history.current_indices, actions)))
             with torch.no_grad():
                 tau_b = 0.005
                 oldmean_std1 = meanstd["mean_std1"]
@@ -259,7 +267,14 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 )
                 meanstd["mean_std1"] = mean_std1.detach()
                 meanstd["mean_std2"] = mean_std2.detach()
-                if args.use_cdq:
+                if inputs is not None:
+                    target_q1, target_q1_bound, target_q2_bound = target_bounds(
+                        rewards, bootstrap, discount, qf1.detach(), qf2.detach(),
+                        mean_std1.detach(), mean_std2.detach(),
+                        qf_target_next_value.detach(), qf_target_next_value_sample.detach(),
+                        next_log_prob.detach(), log_alpha)
+                    target_q2 = target_q1
+                elif args.use_cdq:
                     target_q1, target_q1_bound = compute_target_q(
                         rewards,
                         dones,
@@ -315,21 +330,21 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                         (qf1.detach() - target_q1).abs()
                         + (qf2.detach() - target_q2).abs()
                     ) / 2
-            qf1_loss = (torch.pow(mean_std1, 2) + bias) * torch.mean(
+            qf1_loss = (torch.pow(mean_std1, 2) + bias) * replay_mean(
                 -(target_q1 - qf1).detach()
                 / (torch.pow(qf1_std_detach, 2) + bias)
                 * qf1
                 - (torch.pow(qf1.detach() - target_q1_bound, 2) - qf1_std_detach.pow(2))
                 / (torch.pow(qf1_std_detach, 3) + bias)
-                * qf1_std
+                * qf1_std, per_weights
             )
-            qf2_loss = (torch.pow(mean_std2, 2) + bias) * torch.mean(
+            qf2_loss = (torch.pow(mean_std2, 2) + bias) * replay_mean(
                 -(target_q2 - qf2).detach()
                 / (torch.pow(qf2_std_detach, 2) + bias)
                 * qf2
                 - (torch.pow(qf2.detach() - target_q2_bound, 2) - qf2_std_detach.pow(2))
                 / (torch.pow(qf2_std_detach, 3) + bias)
-                * qf2_std
+                * qf2_std, per_weights
             )
             qf_loss = qf1_loss + qf2_loss
         q_optimizer.zero_grad(set_to_none=True)
@@ -354,7 +369,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         return logs_dict
 
 
-    def update_pol(data, logs_dict, history=None):
+    def update_pol(data, logs_dict, history=None, inputs=None, prepared=None):
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
         ):
@@ -363,21 +378,28 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 if envs.asymmetric_obs
                 else data["observations"]
             )
-            if history is None:
+            per_weights = None if inputs is None else inputs.weights
+            if inputs is not None:
+                new_actions, new_log_prob = sample_actor(
+                    actor, prepared.current, inputs.batch.learning_inverse)
+            elif history is None:
                 new_actions, new_log_prob = actor(data["observations"])
             else:
                 new_actions, new_log_prob = actor.sequence_actions(
                     history.current_history, history.current_indices)
             # Recompute Q history after the preceding Q optimizer step.
-            (qf1_value, qf1_std), (qf2_value, qf2_std) = (
-                qnet(critic_observations, new_actions) if history is None else
-                qnet.sequence_values(history.current_history, history.current_indices, new_actions))
+            if inputs is not None:
+                qf1_value, qf2_value = policy_q(qnet, inputs, new_actions)
+            else:
+                (qf1_value, qf1_std), (qf2_value, qf2_std) = (
+                    qnet(critic_observations, new_actions) if history is None else
+                    qnet.sequence_values(history.current_history, history.current_indices, new_actions))
             if args.use_cdq:
                 qf_value = torch.minimum(qf1_value, qf2_value)
             else:
                 qf_value = (qf1_value + qf2_value) / 2.0
-            actor_loss = (-qf_value + log_alpha.exp().detach() * new_log_prob).mean()
-            alpha_loss = -log_alpha * (new_log_prob.detach() + target_entropy).mean()
+            actor_loss = replay_mean(-qf_value + log_alpha.exp().detach() * new_log_prob, per_weights)
+            alpha_loss = -log_alpha * replay_mean(new_log_prob.detach() + target_entropy, per_weights)
             total_loss = actor_loss + alpha_loss
             entropy = -new_log_prob.mean()
         actor_optimizer.zero_grad(set_to_none=True)
@@ -479,16 +501,36 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             )
         raw_rewards = data["next"]["rewards"]
         data["next"]["rewards"] = normalize_reward(raw_rewards)
-        logs_dict = update_main(data, meanstd, logs_dict, history, prioritized is not None)
+        update_actor = (update_index % args.policy_frequency == 1 if args.num_updates > 1
+                        else global_step % args.policy_frequency == 0)
+        inputs = prepared = None
+        if prioritized is not None:
+            inputs = per_inputs(prioritized, data, update_actor, args.obs_normalization)
+            with torch.set_grad_enabled(update_actor), autocast(
+                device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
+            ):
+                prepared = prepare_actor(actor, inputs, update_actor, args.obs_normalization)
+        logs_dict = update_main(data, meanstd, logs_dict, history, prioritized is not None, inputs, prepared)
         if prioritized is not None:
             # Consume graph-owned errors before another compiled update can reuse
             # their buffers. The callback owns only metadata and detached scores.
             priority_feedback(prioritized, logs_dict.pop("_per_td_errors"))
-        if args.num_updates > 1:
-            if update_index % args.policy_frequency == 1:
+        if update_actor:
+            if prioritized is None:
                 logs_dict = update_pol(data, logs_dict, history)
-        elif global_step % args.policy_frequency == 0:
-            logs_dict = update_pol(data, logs_dict, history)
+            else:
+                # Only dQ/da is needed by the Actor; Q weights were already stepped.
+                # Keep action gradients, avoid unused Q-parameter backward work,
+                # and restore every original flag even when the update raises.
+                parameters = list(qnet.parameters())
+                requires_grad = [parameter.requires_grad for parameter in parameters]
+                try:
+                    for parameter in parameters:
+                        parameter.requires_grad_(False)
+                    logs_dict = update_pol(data, logs_dict, history, inputs, prepared)
+                finally:
+                    for parameter, enabled in zip(parameters, requires_grad):
+                        parameter.requires_grad_(enabled)
         soft_update(qnet, qnet_target, args.tau)
         return logs_dict
 

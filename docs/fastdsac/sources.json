@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "date": "2026-10-27",
-  "stage": "4D",
+  "stage": "4E",
   "review_mode": "static_only",
   "implementation_started": true,
   "branch": "fastdsac",
@@ -124,6 +124,11 @@
       "path": "pufferlib/fast_dsac/recurrent_networks.py",
       "upstream": "fast_dsac/fastdsac_net.py::Actor,Critic,GaussianQNetwork",
       "transform": "separate Actor/Q Drive-memory representations; original Actor forward/get_actions decode selected features; one shared Q memory feeds two original GaussianQNetwork heads; no cached trainable features"
+    },
+    {
+      "path": "pufferlib/fast_dsac/per_computation.py",
+      "upstream": "fast_dsac/fastdsac_net.py::Actor,GaussianQNetwork; fast_dsac/fastdsac.py::compute_target_q",
+      "transform": "PER-only factoring of unchanged Gaussian heads and common targets; independent native random draws per loss occurrence; raw-IS reduction"
     }
   ],
   "interface_files": [
@@ -151,7 +156,8 @@
     "pufferlib/fast_dsac/recurrent_networks.py",
     "pufferlib/fast_dsac/prioritized_segments.py",
     "pufferlib/observation_history.py",
-    "pufferlib/fast_dsac/prioritized_replay.py"
+    "pufferlib/fast_dsac/prioritized_replay.py",
+    "pufferlib/fast_dsac/per_computation.py"
   ],
   "reviewed_baseline": {
     "action_type": "continuous",
@@ -241,7 +247,7 @@
   "phase4_status": {
     "contract": "phase4-contract.md",
     "contract_status": "documented",
-    "implementation": "priority_replay_and_td_feedback_components",
+    "implementation": "per_weighted_learning_and_deterministic_reuse_components",
     "reference_semantics": "ftlstm-sharedQ@0a9ffcefee3ee0f2893967b96ad323356e5ca3ec",
     "ppo_difference": "advantage-based sampling; computed mb_prio is not consumed by losses",
     "user_confirmed_reference": "FastTD3 PER, same IS weights for alpha loss; retain independent beta switch",
@@ -249,13 +255,15 @@
     "native_algorithm_parameters": "unchanged",
     "review_mode": "static_only",
     "runtime_validation": "not_run",
-    "next_step": "4E",
+    "next_step": "4F",
     "segment_component": "implemented_static_review_only",
     "raw_data_and_history_wiring": "adapter_implemented_static_review_only",
     "priority_feedback_wiring": "wired_static_review_only",
-    "importance_loss_wiring": "pending_4E",
+    "importance_loss_wiring": "wired_static_review_only",
     "lifecycle_wiring": "pending_4F",
     "history_layout": "observation_tree_v1; raw tokens and parent-token states deduplicated per forward",
-    "training_dispatch": "pending_4F"
+    "training_dispatch": "pending_4F",
+    "beta_disabled_loss": "weights=None preserves mean; prioritized sampling stays enabled",
+    "deterministic_reuse": "per-update Actor joint parameters, unique-state encoders/heads, pre-step Q reuse; policy Q recomputed after optimizer"
   }
 }

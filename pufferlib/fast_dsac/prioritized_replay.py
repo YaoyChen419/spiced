@@ -21,6 +21,8 @@ class PrioritizedBatch(RecurrentBatch):
     position_to_segment: torch.Tensor
     position_in_segment: torch.Tensor
     learning_inverse: torch.Tensor
+    unique_positions: torch.Tensor
+    timeout_bootstrap: str
     unique_data: TensorDict
     unique_current_indices: torch.Tensor | None
     unique_successor_indices: torch.Tensor | None
@@ -74,6 +76,10 @@ class _PrioritizedSampling:
         lookup[rows, times] = torch.arange(rows.numel(), device=self.device)
         draw_rows, draw_times = mask[draws].nonzero(as_tuple=True)
         learning_inverse = lookup[draws[draw_rows], draw_times]
+        unique_positions = torch.empty(rows.numel(), dtype=torch.long, device=self.device)
+        unique_positions.scatter_reduce_(0, learning_inverse,
+                                         torch.arange(learning_inverse.numel(), device=self.device),
+                                         reduce="amin", include_self=False)
         if isinstance(self, RecurrentReplay):
             (current, current_indices, successor, successor_indices, actor_history,
              actor_current_indices, actor_successor_indices) = self._histories(
@@ -92,7 +98,8 @@ class _PrioritizedSampling:
             successor_history=successor,
             successor_indices=None if successor_indices is None else successor_indices[learning_inverse],
             sample=sample, position_to_segment=draw_rows, position_in_segment=draw_times,
-            learning_inverse=learning_inverse, unique_data=unique_data,
+            learning_inverse=learning_inverse, unique_positions=unique_positions,
+            timeout_bootstrap=self.timeout_bootstrap, unique_data=unique_data,
             unique_current_indices=current_indices, unique_successor_indices=successor_indices,
             weights=None if sample.weights is None else sample.weights[draw_rows],
             actor_history=actor_history, unique_actor_current_indices=actor_current_indices,
@@ -184,10 +191,14 @@ class _PrioritizedSampling:
 
 
 class PrioritizedDriveReplay(_PrioritizedSampling, DriveReplay):
-    def __init__(self, num_agents, buffer_size, n_obs, n_act, gamma, device, *, alpha, eps, length=32):
+    def __init__(self, num_agents, buffer_size, n_obs, n_act, gamma, device, *, alpha, eps, length=32,
+                 timeout_bootstrap="ppo_proxy"):
         if type(length) is not int or length <= 0 or buffer_size < length:
             raise pufferlib.APIUsageError("PER capacity must fit one positive-length segment")
+        if timeout_bootstrap not in ("ppo_proxy", "final_observation"):
+            raise pufferlib.APIUsageError("Unknown PER timeout bootstrap mode")
         super().__init__(num_agents, buffer_size, n_obs, n_act, gamma, device)
+        self.timeout_bootstrap = timeout_bootstrap
         self._segments(alpha, eps, length, False)
 
     @torch.no_grad()
