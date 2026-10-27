@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "date": "2026-10-27",
-  "stage": "4F",
+  "stage": "4G",
   "review_mode": "static_only",
   "implementation_started": true,
   "branch": "fastdsac",
@@ -248,7 +248,7 @@
   "phase4_status": {
     "contract": "phase4-contract.md",
     "contract_status": "documented",
-    "implementation": "per_training_and_lifecycle_wired_static_only",
+    "implementation": "complete_with_documented_limits",
     "reference_semantics": "ftlstm-sharedQ@0a9ffcefee3ee0f2893967b96ad323356e5ca3ec",
     "ppo_difference": "advantage-based sampling; computed mb_prio is not consumed by losses",
     "user_confirmed_reference": "FastTD3 PER, same IS weights for alpha loss; retain independent beta switch",
@@ -256,7 +256,7 @@
     "native_algorithm_parameters": "unchanged",
     "review_mode": "static_only",
     "runtime_validation": "not_run",
-    "next_step": "4G",
+    "next_step": null,
     "segment_component": "implemented_static_review_only",
     "raw_data_and_history_wiring": "adapter_implemented_static_review_only",
     "priority_feedback_wiring": "wired_static_review_only",
@@ -269,6 +269,20 @@
     "checkpoint_schema": 4,
     "per_config": "separate_explicit_json; no native parameter defaults changed",
     "beta_resume": "received counters restored only for resume; weights starts new progress; replay always empty",
-    "lifecycle_static_review": "32 source/AST comparisons matched; no project module execution"
+    "lifecycle_static_review": "32 source/AST comparisons matched; no project module execution",
+    "static_review": "complete",
+    "final_static_review": "complete",
+    "report": "phase4-report.md",
+    "runtime_next": "scope_requires_explicit_confirmation; no automatic training",
+    "final_review_implementation_commit": "028fffd3",
+    "final_source_comparisons": {
+      "4B": 23,
+      "4C": 35,
+      "4E": 29,
+      "4F": 32,
+      "4G": 32
+    },
+    "native_network_exact_upstream": true,
+    "native_baseargs_ast_exact_upstream": true
   }
 }
