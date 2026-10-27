@@ -84,7 +84,9 @@ PPO 的实际实现以此前保存的 V 值修补 reward，并带 l>0 的保护�
 ## 6. 回放、BPTT 和学习样本量
 
 - Replay 继续存原始观测与动作/奖励/真实事件，增加时间序号、窗口/32步片段边界及必要上下文元数据；不缓存可训练编码特征或旧网络 h/c。
-- 采集返回的稳定 ID 行附带 `_collection_step`、`_memory_window`、`_memory_position` 和 `_memory_end`；分别记录本次回放会话的逻辑时间、旧动作窗口、窗口内零基位置和窗口结束标记，独立于 TD 标志。
+- 采集返回的稳定 ID 行附带 `_collection_step`、`_memory_window`、`_memory_position` 和 `_memory_end`；分别记录本次回放会话的逻辑时间、旧动作窗口、窗口内零基位置和窗口结束标记，独立于 TD 标志。额外的 `_timeout_bootstrap` 为 0=ppo_proxy、1=final_observation；采集与回放必须一致。
+- 每次完整采集返回都写入回放，包括没有有效 loss 的上下文包，不能跳过中间包而破坏时间连续性。
+- 3D 的采样接口返回 `RecurrentBatch`：`data` 是学习位置，`current_history/successor_history` 是原始观测 PackedSequence，`current_indices/successor_indices` 将学习位置映射到相应打包 token；空 batch 的历史为 None，调用模型前必须跳过。
 - 保留 FastDSAC 每 agent 均匀时间提案抽样和现有名义学习位置数 N×max(1,floor(batch_size/N))。32 是历史展开上限，不把 batch_size 当序列数再乘 32；不搬入参考分支的 PER 或分段采样概率。
 - 每个抽中位置从其所属 32 步训练片段起点以零 h/c 展开至该位置；多个位置可以共享原始前缀布局，但不能跨 optimizer 步缓存可训练特征。
 - 上下文位置不自动增加 loss；重复抽中的学习位置按原生有放回抽样保留计数。实际有效学习样本、历史 token 数、空 batch 跳过分别统计。

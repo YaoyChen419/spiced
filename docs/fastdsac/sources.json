@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "date": "2026-10-26",
-  "stage": "3C",
+  "stage": "3D",
   "review_mode": "static_only",
   "implementation_started": true,
   "branch": "fastdsac",
@@ -141,7 +141,8 @@
     "pufferlib/fast_dsac/drive_networks.py",
     "pufferlib/fast_dsac/architecture.py",
     "pufferlib/observation_memory.py",
-    "pufferlib/fast_dsac/recurrent_collector.py"
+    "pufferlib/fast_dsac/recurrent_collector.py",
+    "pufferlib/fast_dsac/recurrent_replay.py"
   ],
   "reviewed_baseline": {
     "action_type": "continuous",
@@ -198,7 +199,7 @@
   "phase3_status": {
     "contract": "phase3-contract.md",
     "contract_status": "documented",
-    "implementation": "memory_and_collection_components_only",
+    "implementation": "memory_collection_and_history_replay_components",
     "bptt_horizon": 32,
     "memory_window_observation_slots": 524288,
     "planned_main_timeout_mode": "ppo_proxy",
@@ -208,7 +209,7 @@
     "collection_wiring": "collector_component_implemented_static_review_only",
     "learning_wiring": "pending_3E",
     "training_entry_wiring": "pending_3E_3F",
-    "history_replay": "pending_3D",
+    "history_replay": "implemented_static_review_only",
     "collector_timeout_modes": [
       "ppo_proxy",
       "final_observation"

@@ -78,7 +78,8 @@ class RecurrentCollector:
         closes_window = self.window_slots >= self.memory_window_agent_steps
         # DriveTransitions returns stable-ID rows. Metadata describes the old action window.
         for name, value in (("_collection_step", collection_step), ("_memory_window", window_id),
-                            ("_memory_position", position)):
+                            ("_memory_position", position),
+                            ("_timeout_bootstrap", int(self.timeout_bootstrap == "final_observation"))):
             data[name] = torch.full((self.num_agents,), value, dtype=torch.long, device=self.device)
         data["_memory_end"] = torch.full((self.num_agents,), closes_window,
                                          dtype=torch.bool, device=self.device)

@@ -24,7 +24,7 @@ class DriveReplay(SimpleReplayBuffer):
         self.valid[:, slot] = valid
 
     @torch.no_grad()
-    def sample(self, batch_size):
+    def sample(self, batch_size, *, return_locations=False):
         indices = torch.randint(
             0, min(self.buffer_size, self.ptr), (self.n_env, batch_size), device=self.device,
         )
@@ -48,4 +48,9 @@ class DriveReplay(SimpleReplayBuffer):
         self.last_sampled = data.numel()
         valid = torch.gather(self.valid, 1, indices).reshape(self.n_env * batch_size)
         # No rejection-resampling, priorities, padding loss, or fixed-size refill.
-        return data[valid]
+        data = data[valid]
+        if return_locations:
+            agents = torch.arange(self.n_env, device=self.device)[:, None].expand_as(indices)
+            locations = torch.stack((agents.reshape(-1)[valid], indices.reshape(-1)[valid]), dim=1)
+            return data, locations
+        return data
