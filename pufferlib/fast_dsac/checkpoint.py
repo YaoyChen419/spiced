@@ -9,6 +9,7 @@ import numpy as np
 import torch
 
 from .architecture import ARCHITECTURES, checkpoint_model_spec, checkpoint_collection_spec
+from .replay_config import checkpoint_replay_spec
 
 SOURCE = "7c916b430d474ee80df0dc391ddfd1c90c50bbe0"
 PLATFORM_SOURCE = "c8ea358305e76615018d7adf1f82a886450f09c5"
@@ -27,6 +28,7 @@ def read_checkpoint(path):
         raise ValueError("Expected a source-identified FastDSAC SPiCED checkpoint")
     checkpoint_model_spec(checkpoint)
     checkpoint_collection_spec(checkpoint)
+    checkpoint_replay_spec(checkpoint)
     return checkpoint
 
 
@@ -54,7 +56,8 @@ def save_checkpoint(path, learner, config, env, next_step, counters, *, collecti
     path.parent.mkdir(parents=True, exist_ok=True)
     obs, act = env.single_observation_space, env.single_action_space
     state = {
-        "algorithm": "fastdsac", "schema_version": 3,
+        "algorithm": "fastdsac", "schema_version": 4,
+        "replay_spec": copy.deepcopy(config["fastdsac_replay_spec"]),
         "collection_spec": copy.deepcopy(config["fastdsac_collection_spec"]),
         "collection_progress": copy.deepcopy(collection_progress),
         "architecture": learner.model_spec["architecture"],
@@ -112,6 +115,8 @@ def restore_checkpoint(checkpoint, learner, config, env, mode):
     keys = {"actor_hidden_dim", "critic_hidden_dim", "obs_normalization",
             "std_min", "std_max", "log_std_init", "v_min", "v_max"}
     if mode == "resume":
+        if checkpoint_replay_spec(checkpoint) != config["fastdsac_replay_spec"]:
+            raise ValueError("Learner resume requires identical PER semantics and settings")
         keys = set(current) - {"cuda", "device_rank", "checkpoint_path", "use_wandb",
                                "project", "exp_name", "eval_interval", "render_interval", "save_interval"}
         if config["env"] != checkpoint["full_args"]["env"]:

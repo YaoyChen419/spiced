@@ -45,11 +45,11 @@ def checkpoint_model_spec(checkpoint):
     schema, architecture = checkpoint["schema_version"], checkpoint["architecture"]
     if schema == 1 and architecture == ARCHITECTURES["native_mlp"]:
         return model_spec(args, n_obs)
-    if schema not in (2, 3) or architecture not in ARCHITECTURES.values():
+    if schema not in (2, 3, 4) or architecture not in ARCHITECTURES.values():
         raise ValueError("Unsupported FastDSAC checkpoint schema or network architecture")
     recurrent = architecture == ARCHITECTURES["drive_lstm"]
-    if recurrent and schema != 3:
-        raise ValueError("Recurrent FastDSAC requires checkpoint schema 3")
+    if recurrent and schema not in (3, 4):
+        raise ValueError("Recurrent FastDSAC requires checkpoint schema 3 or 4")
     saved = checkpoint.get("model_spec")
     if not isinstance(saved, dict):
         raise ValueError("Checkpoint is missing model construction metadata")
@@ -92,7 +92,7 @@ def collection_spec(config, *, recurrent=False, timeout_bootstrap=None):
 def checkpoint_collection_spec(checkpoint):
     if checkpoint["schema_version"] in (1, 2):
         return {"timeout_bootstrap": "final_observation"}
-    if checkpoint["schema_version"] != 3:
+    if checkpoint["schema_version"] not in (3, 4):
         raise ValueError("Unsupported FastDSAC collection schema")
     saved = checkpoint.get("collection_spec")
     if not isinstance(saved, dict) or saved.get("timeout_bootstrap") not in ("ppo_proxy", "final_observation"):

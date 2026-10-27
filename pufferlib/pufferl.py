@@ -1800,6 +1800,8 @@ def load_config(env_name, config_dir=None):
                         help="Initialize weights or restore learner state with a fresh replay warmup")
     parser.add_argument("--fastdsac-eval-mode", choices=["stochastic", "mean"], default="stochastic")
     parser.add_argument("--fastdsac-config", type=str, default=None, help="Explicit native FastDSAC JSON configuration")
+    parser.add_argument("--fastdsac-per-config", type=str, default=None,
+                        help="Separate explicit PER JSON; new runs default off, loading inherits saved replay settings")
     parser.add_argument("--load-model-path", type=str, default=None, help="Path to a pretrained checkpoint")
     parser.add_argument(
         "--load-id", type=str, default=None, help="Kickstart/eval from from a finished Wandb/Neptune run"

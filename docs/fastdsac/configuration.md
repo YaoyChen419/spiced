@@ -90,3 +90,18 @@
 - resume 保留原有学习状态、RNG 和累计计数；环境、回放、h/c 及记忆窗口进度从新窗口重建并重新预热。collection_progress 仅作保存时的描述，不能据此宣称环境逐步精确续跑。
 - 标准评估、人类回放、自博弈、WOSAC 和逐地图脚本通过同一 act(observations, state) 接口逐步维护记忆，每次 rollout 新建 state；不按训练窗口、BPTT 或 episode 事件自动清零。stochastic/mean 继续显式区分。
 - 当前仅完成源码接线及静态审查；未运行测试、编译、模拟器、评估或训练，不构成运行验收。
+
+
+## 第四阶段训练接口补充（4F，2026-10-27）
+
+- `--fastdsac-config` 仍只接受原生 BaseArgs。新增独立 `--fastdsac-per-config <JSON路径>`，不读取 PPO 的 prio 参数，不改原生算法参数。新运行不提供 PER 文件时保留旧无 PER 路径；加载时不提供则继承检查点的回放设置。
+- 开启 PER 的 JSON 必须显式包含且只包含：`prioritized_replay=true`、`per_alpha`（0..1）、`per_beta0`（0..1）、`per_beta_enabled`（布尔）、`per_eps`（正 normal FP32 数）、`per_sequence_length`（正整数）。不替用户选择 alpha/beta0/eps 的实验值。关闭文件只写 `{"prioritized_replay": false}`，避免遗留未生效参数。
+- 本阶段循环路径要求 `per_sequence_length == train.rollout_horizon`（当前原项目为 32）；原生每 agent 时间容量必须至少容纳一段，原生实际学习预算 `N*max(1,floor(batch_size/N))` 必须被段长整除。不自动修改 batch_size、容量或段长来通过校验；这些检查在网络/replay 分配前完成。
+- 开启后选择对应 flat/recurrent 优先回放；每次收到完整向量只存一次经验。warmup 条件不变，尚无 ready 段时跳过学习；每次学习只抽一次，更新反馈复用该次学习 TD 误差。关闭时沿用原均匀回放 sample 与 learner.update，不创建 PER 回放或回调。
+- beta 在每个完整向量返回后计算一次，分母为 `total_timesteps*num_agents`，分子为累计 `received` agent slots，含无效槽；各次梯度更新使用该值。`per_beta_enabled=false` 传入 None，跳过权重；`per_beta0=0` 仍会退火。
+- 新保存 schema 4：记录 `replay_spec` 中的参数、采样/评分/归约版本及 beta 计数来源，累计计数继续存于 counters。schema 1/2/3 解释为无 PER；schema 4 的模型和 collection_spec 沿用原规则，评估无需创建回放。
+- resume 要求回放设置完全相同且进度计数一致；weights 允许显式改 PER 设置并从新实验计数开始。两者仍重建环境、空 replay、零采集记忆，并重新预热。旧段/优先级不恢复，覆盖/非有限反馈等 replay 会话计数从零开始；不声称精确续跑。
+- `replay/*` 日志增加 ready 段数、beta/计数、历史最大 mass、覆盖失效/过期反馈/非有限回退；有当前学习批次时记录最后一次抽样的段数、重复数、唯一/有效学习位置、抽样时概率及原始 IS 权重 min/mean/max。摘要只在日志输出时归约已存在的小型抽样元数据，不扫描全部候选或增加网络前向。beta 关闭时记录 beta=0 及 enabled=false，不记录虚构权重；无当前批次不沿用旧概率摘要。
+- 启动接口元数据另记录 PER 名义学习位置/段数和固定元数据张量字节数；原有 replay_storage_bytes 为原始回放及循环元数据，不含 PER 元数据、临时采样树、模型或优化器内存。
+
+目前仅源码接线和静态审查；尚未运行 PER 测试、编译、模拟器、评估或训练。该接口不代表实验参数已冻结或运行验收已完成。

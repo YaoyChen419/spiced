@@ -25,6 +25,7 @@ from .evaluate import run_evaluation
 from .drive_adapter import DriveTransitions
 from .learner import build_fastdsac
 from .replay_adapter import DriveReplay
+from .replay_config import configuration as replay_configuration, learning_budget, beta_value
 from .utils import mark_step
 
 
@@ -76,6 +77,7 @@ def _configuration(env_name, full_args):
         raise pufferlib.APIUsageError("Drive requires explicit obs_normalization=False in FastDSAC JSON")
     config = copy.deepcopy(full_args)
     config["fastdsac_network"] = network
+    config["fastdsac_replay_spec"] = replay_configuration(config, checkpoint)
     timeout = (checkpoint_collection_spec(checkpoint)["timeout_bootstrap"] if checkpoint is not None
                and full_args.get("fastdsac_timeout_bootstrap") is None else None)
     config["fastdsac_collection_spec"] = collection_spec(
@@ -130,6 +132,9 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
         encoder_config = None
         recurrent = config["fastdsac_network"] == "drive_lstm"
         memory_config = config["fastdsac_collection_spec"]
+        replay_config = config["fastdsac_replay_spec"]
+        use_per = replay_config["prioritized_replay"]
+        global_learning_positions = learning_budget(replay_config, args, memory_config)
         if config["fastdsac_network"] != "native_mlp":
             encoder_config = drive_encoder_config(vecenv.driver_env,
                 input_size=config["policy"]["input_size"], hidden_size=config["policy"]["hidden_size"])
@@ -153,22 +158,35 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
         }
         if recurrent:
             config["fastdsac_interface"]["replay_storage_bytes"] += args.buffer_size * 25
+        if use_per:
+            config["fastdsac_interface"].update(
+                per_nominal_learning_positions=global_learning_positions,
+                per_nominal_segment_draws=global_learning_positions // replay_config["per_sequence_length"],
+                per_metadata_tensor_bytes=args.num_envs * args.buffer_size * (
+                    29 + (8 if replay_config["per_alpha"] > 0 else 0)) + args.num_envs * 32 + 4)
         print(json.dumps({key: config[key] for key in
-                          ("fastdsac_requested", "fastdsac_effective", "fastdsac_model_spec", "fastdsac_interface", "env", "vec")}, indent=2))
+                          ("fastdsac_requested", "fastdsac_effective", "fastdsac_model_spec", "fastdsac_replay_spec", "fastdsac_interface", "env", "vec")}, indent=2))
         learner = build_fastdsac(args, transitions.n_obs, transitions.n_act, device,
                                  encoder_config=encoder_config, recurrent=recurrent)
         collector = None
+        per_kwargs = ({"alpha": replay_config["per_alpha"], "eps": replay_config["per_eps"],
+                       "length": replay_config["per_sequence_length"]} if use_per else {})
+        if use_per:
+            from .prioritized_replay import PrioritizedDriveReplay, PrioritizedRecurrentReplay
         if recurrent:
             from .recurrent_collector import RecurrentCollector
             from .recurrent_replay import RecurrentReplay
-            replay = RecurrentReplay(args.num_envs, args.buffer_size, transitions.n_obs,
-                                     transitions.n_act, args.gamma, device,
-                                     sequence_length=memory_config["sequence_length"],
-                                     timeout_bootstrap=memory_config["timeout_bootstrap"])
+            replay_type = PrioritizedRecurrentReplay if use_per else RecurrentReplay
+            replay = replay_type(args.num_envs, args.buffer_size, transitions.n_obs,
+                                 transitions.n_act, args.gamma, device,
+                                 sequence_length=memory_config["sequence_length"],
+                                 timeout_bootstrap=memory_config["timeout_bootstrap"], **per_kwargs)
             collector = RecurrentCollector(transitions, learner.actor.hidden_size, **memory_config)
         else:
-            replay = DriveReplay(args.num_envs, args.buffer_size, transitions.n_obs,
-                                 transitions.n_act, args.gamma, device)
+            replay_type = PrioritizedDriveReplay if use_per else DriveReplay
+            replay = replay_type(args.num_envs, args.buffer_size, transitions.n_obs,
+                                 transitions.n_act, args.gamma, device,
+                                 **({**per_kwargs, "timeout_bootstrap": memory_config["timeout_bootstrap"]} if use_per else {}))
         observations = (collector.reset(args.seed) if recurrent else transitions.reset(args.seed))
         start_step, counters = 0, {}
         if checkpoint is not None:
@@ -190,6 +208,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
             counters.get(key, 0) for key in ("history_rejected", "current_tokens", "successor_tokens", "empty_batches"))
         environment_stats = defaultdict(list)
         all_logs = []
+        total_agent_slots = args.total_timesteps * args.num_envs
         for collection_step, global_step in enumerate(range(start_step, args.total_timesteps)):
             mark_step()
             if recurrent:
@@ -219,10 +238,18 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
                     if np.isscalar(value) and isinstance(value, (int, float, np.number)):
                         environment_stats[key].append(float(value))
             metrics = None
+            last_per_sample = None
+            beta = beta_value(replay_config, received, total_agent_slots)
             # A resumed learner cannot sample a missing historical replay pool.
             if global_step > args.learning_starts and collection_step > args.learning_starts:
                 for update_index in range(args.num_updates):
-                    batch = replay.sample(max(1, args.batch_size // args.num_envs))
+                    if use_per:
+                        if replay.segments.num_ready == 0:
+                            break
+                        batch = replay.sample(global_learning_positions, beta)
+                        last_per_sample = batch.sample
+                    else:
+                        batch = replay.sample(max(1, args.batch_size // args.num_envs))
                     sampled += replay.last_sampled
                     if recurrent:
                         history_rejected += replay.last_history_rejected
@@ -231,7 +258,11 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
                     if batch.numel() == 0:
                         empty_batches += 1
                         continue
-                    metrics = learner.update(batch, global_step, update_index, metrics)
+                    if use_per:
+                        metrics = learner.update(batch, global_step, update_index, metrics,
+                                                 priority_feedback=replay.update_priorities)
+                    else:
+                        metrics = learner.update(batch, global_step, update_index, metrics)
                     trained += batch.numel()
                     q_updates += 1
                     if (update_index % args.policy_frequency == 1 if args.num_updates > 1
@@ -278,6 +309,30 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
                             actor_sample_utd=actor_samples / max(1, valid_received),
                             proposal_sample_utd=sampled / max(1, received))
                 logs.update(empty_batches=empty_batches)
+                if use_per:
+                    segments = replay.segments
+                    logs.update({"replay/ready_segments": segments.num_ready,
+                                 "replay/beta_enabled": replay_config["per_beta_enabled"],
+                                 "replay/beta": beta if beta is not None else 0.0,
+                                 "replay/beta_received_slots": received,
+                                 "replay/expired_segments": segments.expired_segments,
+                                 "replay/stale_feedback": segments.stale_feedback,
+                                 "replay/nonfinite_updates": segments.nonfinite_updates,
+                                 "replay/historical_max_mass": segments.max_mass.item()})
+                    if last_per_sample is not None:
+                        draws = last_per_sample.segment_ids.numel()
+                        logs.update({"replay/drawn_segments": draws,
+                                     "replay/unique_segments": replay.last_unique_segments,
+                                     "replay/duplicate_draws": draws - replay.last_unique_segments,
+                                     "replay/unique_learning_positions": replay.last_unique_positions,
+                                     "replay/valid_learning_positions": replay.last_valid_draws})
+                        summaries = {"probability": last_per_sample.probabilities}
+                        if last_per_sample.weights is not None:
+                            summaries["is_weight"] = last_per_sample.weights
+                        for name, values in summaries.items():
+                            logs.update({f"replay/{name}_min": values.min().item(),
+                                         f"replay/{name}_mean": values.mean().item(),
+                                         f"replay/{name}_max": values.max().item()})
                 if recurrent:
                     logs.update(history_rejected=history_rejected, current_history_tokens=current_tokens,
                                 successor_history_tokens=successor_tokens,
