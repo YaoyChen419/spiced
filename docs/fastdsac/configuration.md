@@ -112,3 +112,31 @@
 日志字段及横轴以 SPiCED 原生指标契约为准，详见 [logging-contract.md](logging-contract.md)。W&B step/agent_steps 改为返回环境 mask 累计；received 全槽计数继续只承担原生预算/PER 进度等职责，不改变学习。公共 SPS、uptime、learning_rate、ent_coef 和环境/评估命名继承平台；多优化器与 PER 等算法字段单列。原无前缀 FastDSAC 字段归入 losses/、fastdsac/ 或 replay/；日志消费者应使用这些新键。
 
 没有 KL/anchor 正则，不输出虚构的 PPO 专属指标。新检查点保存真实 mask 计数；旧检查点缺少该计数时，新的 logger run 明确从零起轴并记录范围，不能用 received 近似。仅静态核查，未创建或上传 W&B run。
+
+
+## 统一平台配置入口（修复 1，2026-10-27）
+
+只有显式选择的字段才投影到 FastDSAC，优先级为：显式平台值 > 原生 JSON > 原生默认值。PPO INI 默认值不会自动覆盖原生算法参数。CLI 的显式字段自动记录于 `_explicit_config_keys`；使用已有 INI 值时，可通过 `--fastdsac-platform-keys train.seed train.learning_rate ...` 逐项选择。程序化调用可设置该列表，或 `_explicit_config_keys`；套件在后续修复中负责登记其动态修改。
+
+| 平台字段 | 原生/接口投影 |
+|---|---|
+| train.seed / torch_deterministic | seed / torch_deterministic |
+| train.learning_rate | Actor 和 critic 初始学习率；alpha 沿用原生 critic LR 关系；两个原生 end 学习率保留，不自动替换 |
+| train.gamma | 原生 gamma |
+| train.minibatch_size | 原生 batch_size；必须精确等于实际 N*K 学习预算，不允许悄悄向下取整 |
+| train.compile / compile_mode | 原生 compile / compile_mode |
+| train.precision | float32→amp=False；bfloat16→amp=True,bf16；float16→amp=True,fp16 |
+| train.max_grad_norm | 正阈值，并显式开启原生可选梯度裁剪；不读取默认 PPO 阈值 |
+| train.total_timesteps | 平台 agent 步预算除以实际稳定 ID 数 N，得到原生向量迭代预算 |
+| train.checkpoint_interval | 平台轮次 × train.batch_size / N，得到原生 save_interval |
+| eval.eval_interval | 同样换算，设置 eval_interval 和 render_interval；是否实际渲染仍由平台 render 开关控制 |
+
+train.batch_size 继续表示平台采集窗口，train.rollout_horizon 继续表示 BPTT，不拿这两个参数改原生学习 batch/UTD。train.device、train.data_dir、env/vec 和 Drive policy 参数继续由原有平台接口读取。
+
+预算/周期必须精确整除 N，在构造 learner、scheduler 和 replay 前解析，不使用名义 env.num_agents 猜测实际 agent 数。启用平台预算或周期投影时，要求每次返回的环境 mask 全部有效，保证 agent 步/平台采集行与完整向量时钟精确对应；不支持的 mask/单位组合明确拒绝。0 周期仍表示关闭。未显式选择这些字段时，原生 JSON 的向量单位和参数保持不变。
+
+JSON 仍须显式提供 buffer_size；seed 与 total_timesteps 可以分别由显式平台 train.seed、train.total_timesteps 提供。完整配置保存 fastdsac_native_overrides（原 JSON）、fastdsac_platform_projection（显式值、原生字段赋值、实际 N、换算结果），以及 fastdsac_effective（最终生效 BaseArgs）；requested 是换算前快照，不能拿它当最终向量预算。恢复继续检查最终原生参数一致性，不绕过既有 resume 校验。使用平台 agent 单位恢复时，还要求保存的 mask agent_steps 与 received 一致；缺失历史 mask 计数或不一致时拒绝近似恢复，可继续原生向量单位或用 weights 开新实验。
+
+显式设置 PPO-only 的 optimizer、GAE、update_epochs、clip/value/V-trace、Adam 配置、entropy/anneal 开关、PPO prio 参数、CPU offload、compile_fullgraph 等会报错，防止把无效参数实验当作生效。请使用对应原生/PER JSON；原生参数没有同义项时不伪造映射。新接口没有改变算法公式、默认学习率、网络宽度或初始化。
+
+当前仅完成统一配置基础和静态审查；LSTM 的 rnn.* 参数、WOSAC 日志/触发、周期 artifact 和通用套件仍按审查清单后续处理，不能据此宣称全部缺口已修复。

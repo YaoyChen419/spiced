@@ -158,7 +158,8 @@
     "pufferlib/observation_history.py",
     "pufferlib/fast_dsac/prioritized_replay.py",
     "pufferlib/fast_dsac/per_computation.py",
-    "pufferlib/fast_dsac/replay_config.py"
+    "pufferlib/fast_dsac/replay_config.py",
+    "pufferlib/fast_dsac/platform_config.py"
   ],
   "reviewed_baseline": {
     "action_type": "continuous",
@@ -295,5 +296,20 @@
     "online_wandb_validation": "not_run",
     "legacy_resume_axis": "new logger mask counter resets explicitly if missing",
     "static_review": "36 source/AST comparisons matched; core learner and all sample/update calls unchanged"
+  },
+  "alignment_repairs": {
+    "step": 1,
+    "scope": "explicit platform configuration projection",
+    "implementation": "wired_static_review_only",
+    "native_defaults": "preserved unless explicitly overridden",
+    "runtime_validation": "not_run",
+    "remaining": [
+      "rnn component configuration",
+      "WOSAC keys and lifecycle",
+      "periodic checkpoint artifacts",
+      "suite adapters",
+      "runtime acceptance requires separate scope confirmation"
+    ],
+    "static_review": "39 source/AST comparisons matched; learner/BaseArgs/checkpoint implementation unchanged"
   }
 }

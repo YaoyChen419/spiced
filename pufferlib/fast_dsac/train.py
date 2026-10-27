@@ -27,6 +27,7 @@ from .drive_adapter import DriveTransitions
 from .learner import build_fastdsac
 from .replay_adapter import DriveReplay
 from .replay_config import configuration as replay_configuration, learning_budget, beta_value
+from .platform_config import project_native, resolve_vector_units
 from .utils import mark_step
 
 
@@ -41,8 +42,13 @@ def _configuration(env_name, full_args):
     allowed = {field.name for field in fields(BaseArgs)}
     if not isinstance(overrides, dict) or set(overrides) - allowed:
         raise pufferlib.APIUsageError("FastDSAC JSON must contain only native BaseArgs fields")
-    if any(key not in overrides for key in ("buffer_size", "total_timesteps", "seed")):
-        raise pufferlib.APIUsageError("Explicitly specify replay depth, native vector-iteration budget and seed")
+    native_overrides = dict(overrides)
+    overrides, projection = project_native(overrides, full_args)
+    required = {"buffer_size", "seed"}
+    if "train.total_timesteps" not in projection["values"]:
+        required.add("total_timesteps")
+    if required - set(overrides):
+        raise pufferlib.APIUsageError("Explicitly specify replay depth, native or platform budget, and native or platform seed")
     args = BaseArgs(**overrides)
     if args.use_domain_randomization or args.use_push_randomization or args.use_tuned_reward:
         raise pufferlib.APIUsageError("Humanoid/Playground task overrides do not define SPiCED semantics")
@@ -67,6 +73,10 @@ def _configuration(env_name, full_args):
     checkpoint_path = (resolve_path(full_args) if args.checkpoint_path or full_args.get("load_model_path") else None)
     checkpoint = read_checkpoint(checkpoint_path) if checkpoint_path else None
     if checkpoint is not None:
+        if full_args.get("fastdsac_load_mode", "weights") == "resume" and projection["requires_full_masks"]:
+            counts = checkpoint["counters"]
+            if counts.get("agent_steps") != counts.get("received"):
+                raise ValueError("Platform agent-unit resume requires recorded mask steps equal to received slots; use native units or start a weights experiment")
         validate_selection(full_args.get("fastdsac_network"), {"architecture": checkpoint["architecture"]})
         validate_timeout_selection(full_args, checkpoint)
     saved_network = (next(key for key, value in ARCHITECTURES.items()
@@ -87,6 +97,8 @@ def _configuration(env_name, full_args):
         raise ValueError("Checkpoint collection settings differ from this run")
     config["fastdsac_timeout_bootstrap"] = config["fastdsac_collection_spec"]["timeout_bootstrap"]
     config["fastdsac_requested"] = asdict(args)
+    config["fastdsac_native_overrides"] = native_overrides
+    config["fastdsac_platform_projection"] = projection
     env = config["env"]
     if env["dynamics_model"] != "delta_local":
         raise pufferlib.APIUsageError("This integration contract uses delta_local")
@@ -129,6 +141,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
     try:
         transitions = DriveTransitions(vecenv, device)
         args.num_envs = transitions.num_agents
+        resolve_vector_units(args, config, args.num_envs)
         config["fastdsac_effective"] = asdict(args)
         encoder_config = None
         recurrent = config["fastdsac_network"] == "drive_lstm"
@@ -166,7 +179,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
                 per_metadata_tensor_bytes=args.num_envs * args.buffer_size * (
                     29 + (8 if replay_config["per_alpha"] > 0 else 0)) + args.num_envs * 32 + 4)
         print(json.dumps({key: config[key] for key in
-                          ("fastdsac_requested", "fastdsac_effective", "fastdsac_model_spec", "fastdsac_replay_spec", "fastdsac_interface", "env", "vec")}, indent=2))
+                          ("fastdsac_requested", "fastdsac_effective", "fastdsac_model_spec", "fastdsac_replay_spec", "fastdsac_platform_projection", "fastdsac_interface", "env", "vec")}, indent=2))
         learner = build_fastdsac(args, transitions.n_obs, transitions.n_act, device,
                                  encoder_config=encoder_config, recurrent=recurrent)
         collector = None
@@ -254,6 +267,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
                         timeout[:, None], data["observations"], data["next"]["observations"])
             replay.extend(data, valid)
             observations = transitions.observations
+            if config["fastdsac_platform_projection"]["requires_full_masks"] and not transitions.masks.all():
+                raise pufferlib.APIUsageError("Exact platform budget/period projection requires every received mask to be valid")
             agent_steps += int(transitions.masks.sum())
             received += args.num_envs
             valid_received += int(valid.sum().item())

@@ -1802,6 +1802,8 @@ def load_config(env_name, config_dir=None):
     parser.add_argument("--fastdsac-config", type=str, default=None, help="Explicit native FastDSAC JSON configuration")
     parser.add_argument("--fastdsac-per-config", type=str, default=None,
                         help="Separate explicit PER JSON; new runs default off, loading inherits saved replay settings")
+    parser.add_argument("--fastdsac-platform-keys", nargs="+", default=None,
+                        help="Explicit dotted platform fields to project from INI/programmatic configuration")
     parser.add_argument("--load-model-path", type=str, default=None, help="Path to a pretrained checkpoint")
     parser.add_argument(
         "--load-id", type=str, default=None, help="Kickstart/eval from from a finished Wandb/Neptune run"
@@ -1873,6 +1875,18 @@ def load_config(env_name, config_dir=None):
         prev[subkey] = value
 
     args["train"]["use_rnn"] = args["rnn_name"] is not None
+    if args.get("agent", "ppo") == "fastdsac":
+        flags = {value.split("=", 1)[0] for value in sys.argv[1:] if value.startswith("--")}
+        options = {"--" + key.replace("_", "-"): key for key in parsed}
+        explicit = set()
+        for flag in flags:
+            if flag in options:
+                explicit.add(options[flag])
+            else:
+                matches = [key for option, key in options.items() if option.startswith(flag)]
+                if len(matches) == 1:
+                    explicit.add(matches[0])
+        args["_explicit_config_keys"] = sorted(explicit)
     return args
 
 
