@@ -80,3 +80,13 @@
 - 构造阶段从实际vector派生算法num_envs；rnn_name/use_rnn关闭，env使用已有continuous delta_local，启用转移旁路，lambda必须为0。
 - 当前必须显式关闭eval/render/save间隔和use_wandb；可选reward normalization、checkpoint/外部日志/DDP/多步等尚未对接的请求明确报错，不静默改变其行为。
 - 核心原生BaseArgs及算法代码不变；这些限制属于1C临时接口能力，不是正式benchmark配置。完整详情见1C-review.md。
+
+## 第三阶段当前接口补充（3F，2026-10-27）
+
+- 新增 `--fastdsac-network drive_lstm`，Actor/Q 各有独立编码器和记忆；Q1/Q2 共享 Q 编码器/LSTM。JSON 仍只接收原生 BaseArgs，Drive 两种变体要求显式 `obs_normalization=false`。
+- 循环组件读取平台 `train.rollout_horizon=32` 与 `train.batch_size=524288` 作为 BPTT 和采集记忆窗口阈值；它们不覆盖 JSON 中 FastDSAC 的 batch_size、并行数或更新预算。值须为正整数，完整向量窗口至少容纳每 agent 一个 BPTT 行。主动覆盖组件设置会记录为不同组件规格。
+- `--fastdsac-timeout-bootstrap` 提供 `ppo_proxy` / `final_observation`。新实验各架构默认 ppo_proxy，只投影 replay 的纯 timeout 后继，不改奖励、真实事件或采集下一观测。历史第一、二阶段报告中采用真实最终观测的描述继续作为当时记录。
+- 未显式指定架构或 timeout 模式时，加载沿用检查点的值；显式冲突拒绝。schema 1/2 固定按 final_observation 解释；新保存 schema 3，增加 collection_spec，循环网络记录宽度、初始化和参数共享规格。
+- resume 保留原有学习状态、RNG 和累计计数；环境、回放、h/c 及记忆窗口进度从新窗口重建并重新预热。collection_progress 仅作保存时的描述，不能据此宣称环境逐步精确续跑。
+- 标准评估、人类回放、自博弈、WOSAC 和逐地图脚本通过同一 act(observations, state) 接口逐步维护记忆，每次 rollout 新建 state；不按训练窗口、BPTT 或 episode 事件自动清零。stochastic/mean 继续显式区分。
+- 当前仅完成源码接线及静态审查；未运行测试、编译、模拟器、评估或训练，不构成运行验收。

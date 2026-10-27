@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "date": "2026-10-26",
-  "stage": "3E",
+  "date": "2026-10-27",
+  "stage": "3F",
   "review_mode": "static_only",
   "implementation_started": true,
   "branch": "fastdsac",
@@ -205,7 +205,7 @@
   "phase3_status": {
     "contract": "phase3-contract.md",
     "contract_status": "documented",
-    "implementation": "memory_collection_history_replay_and_recurrent_learning_components",
+    "implementation": "recurrent_training_and_lifecycle_wired",
     "bptt_horizon": 32,
     "memory_window_observation_slots": 524288,
     "planned_main_timeout_mode": "ppo_proxy",
@@ -214,7 +214,7 @@
     "memory_component": "implemented_static_review_only",
     "collection_wiring": "collector_component_implemented_static_review_only",
     "learning_wiring": "wired_static_review_only",
-    "training_entry_wiring": "pending_3F",
+    "training_entry_wiring": "wired_static_review_only",
     "history_replay": "implemented_static_review_only",
     "collector_timeout_modes": [
       "ppo_proxy",
@@ -222,6 +222,10 @@
     ],
     "recurrent_networks": "implemented_static_review_only",
     "recurrent_actor_collection": "online_actor_no_grad_preserves_lstm_cell_parameter_aliases",
-    "checkpoint_and_evaluation_wiring": "pending_3F"
+    "checkpoint_and_evaluation_wiring": "wired_static_review_only",
+    "checkpoint_schema": 3,
+    "collection_spec_source": "platform train.rollout_horizon and train.batch_size; independent of native BaseArgs learning batch",
+    "final_static_review": "pending_3G",
+    "report": "pending_3G"
   }
 }

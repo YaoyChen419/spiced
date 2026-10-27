@@ -1,13 +1,16 @@
 """Network metadata for construction and checkpoint compatibility; no tensor math."""
 from .config import BaseArgs
 
-ARCHITECTURES = {"native_mlp": "native_mlp_v1", "drive": "drive_shared_q_v1"}
+ARCHITECTURES = {"native_mlp": "native_mlp_v1", "drive": "drive_shared_q_v1",
+                 "drive_lstm": "drive_lstm_shared_q_v1"}
 LAYOUT_FIELDS = {"ego_features", "max_partner_objects", "partner_features",
                  "max_road_objects", "road_features"}
 ENCODER_FIELDS = LAYOUT_FIELDS | {"observation_size", "input_size", "hidden_size"}
 
 
-def model_spec(args, n_obs, encoder_config=None):
+def model_spec(args, n_obs, encoder_config=None, *, recurrent=False):
+    if recurrent and encoder_config is None:
+        raise ValueError("Recurrent FastDSAC requires a Drive encoder")
     if encoder_config is None:
         return {"architecture": ARCHITECTURES["native_mlp"],
                 "actor_encoder": None, "critic_encoder": None,
@@ -24,8 +27,16 @@ def model_spec(args, n_obs, encoder_config=None):
     if type(args.actor_hidden_dim) is not int or args.actor_hidden_dim < 4:
         raise ValueError("Drive Actor requires native hidden_dim >= 4 for its output branches")
     actor = dict(critic, hidden_size=args.actor_hidden_dim // 2)
-    return {"architecture": ARCHITECTURES["drive"], "actor_encoder": actor,
-            "critic_encoder": critic, "obs_normalization": False}
+    spec = {"architecture": ARCHITECTURES["drive_lstm" if recurrent else "drive"],
+            "actor_encoder": actor, "critic_encoder": critic, "obs_normalization": False}
+    if recurrent:
+        spec["memory"] = {
+            "actor_hidden_size": actor["hidden_size"],
+            "critic_hidden_size": critic["hidden_size"],
+            "cell_parameter_sharing": True,
+            "encoder_initialization": "ppo_lstm_gain1",
+        }
+    return spec
 
 
 def checkpoint_model_spec(checkpoint):
@@ -34,15 +45,18 @@ def checkpoint_model_spec(checkpoint):
     schema, architecture = checkpoint["schema_version"], checkpoint["architecture"]
     if schema == 1 and architecture == ARCHITECTURES["native_mlp"]:
         return model_spec(args, n_obs)
-    if schema != 2 or architecture not in ARCHITECTURES.values():
+    if schema not in (2, 3) or architecture not in ARCHITECTURES.values():
         raise ValueError("Unsupported FastDSAC checkpoint schema or network architecture")
+    recurrent = architecture == ARCHITECTURES["drive_lstm"]
+    if recurrent and schema != 3:
+        raise ValueError("Recurrent FastDSAC requires checkpoint schema 3")
     saved = checkpoint.get("model_spec")
     if not isinstance(saved, dict):
         raise ValueError("Checkpoint is missing model construction metadata")
-    encoder = saved.get("critic_encoder") if architecture == ARCHITECTURES["drive"] else None
-    if architecture == ARCHITECTURES["drive"] and encoder is None:
+    encoder = saved.get("critic_encoder") if architecture != ARCHITECTURES["native_mlp"] else None
+    if architecture != ARCHITECTURES["native_mlp"] and encoder is None:
         raise ValueError("Drive checkpoint is missing encoder metadata")
-    expected = model_spec(args, n_obs, encoder)
+    expected = model_spec(args, n_obs, encoder, recurrent=recurrent)
     if encoder is not None:
         layout = checkpoint["spaces"]["observation_layout"]
         if any(encoder[key] != layout[key] for key in LAYOUT_FIELDS):
@@ -56,3 +70,46 @@ def validate_selection(selection, spec):
     # None lets inference reconstruct the saved model; explicit choices must agree.
     if selection is not None and ARCHITECTURES.get(selection) != spec["architecture"]:
         raise ValueError("Requested FastDSAC network differs from the checkpoint architecture")
+
+
+def collection_spec(config, *, recurrent=False, timeout_bootstrap=None):
+    """Platform memory and timeout semantics, independent of native BaseArgs."""
+    mode = config.get("fastdsac_timeout_bootstrap") if timeout_bootstrap is None else timeout_bootstrap
+    if mode is None:
+        mode = "ppo_proxy"
+    if mode not in ("ppo_proxy", "final_observation"):
+        raise ValueError("Unknown FastDSAC timeout bootstrap mode")
+    spec = {"timeout_bootstrap": mode}
+    if recurrent:
+        spec.update(sequence_length=config["train"]["rollout_horizon"],
+                    memory_window_agent_steps=config["train"]["batch_size"])
+        if any(type(spec[key]) is not int or spec[key] <= 0
+               for key in ("sequence_length", "memory_window_agent_steps")):
+            raise ValueError("Recurrent collection requires explicit positive integer BPTT and memory window")
+    return spec
+
+
+def checkpoint_collection_spec(checkpoint):
+    if checkpoint["schema_version"] in (1, 2):
+        return {"timeout_bootstrap": "final_observation"}
+    if checkpoint["schema_version"] != 3:
+        raise ValueError("Unsupported FastDSAC collection schema")
+    saved = checkpoint.get("collection_spec")
+    if not isinstance(saved, dict) or saved.get("timeout_bootstrap") not in ("ppo_proxy", "final_observation"):
+        raise ValueError("Checkpoint is missing explicit collection semantics")
+    recorded_mode = checkpoint["full_args"].get("fastdsac_timeout_bootstrap")
+    if recorded_mode != saved["timeout_bootstrap"]:
+        raise ValueError("Checkpoint timeout mode differs from its recorded configuration")
+    recurrent = checkpoint["architecture"] == ARCHITECTURES["drive_lstm"]
+    expected = collection_spec(checkpoint["full_args"], recurrent=recurrent,
+                               timeout_bootstrap=saved["timeout_bootstrap"])
+    if saved != expected:
+        raise ValueError("Checkpoint collection metadata differs from its recorded configuration")
+    return expected
+
+
+def validate_timeout_selection(config, checkpoint):
+    requested = config.get("fastdsac_timeout_bootstrap")
+    saved = checkpoint_collection_spec(checkpoint)["timeout_bootstrap"]
+    if requested is not None and requested != saved:
+        raise ValueError("Requested timeout semantics differ from the checkpoint")

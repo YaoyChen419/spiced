@@ -11,7 +11,7 @@ import sys
 import numpy as np
 import torch
 
-from .architecture import checkpoint_model_spec, validate_selection
+from .architecture import ARCHITECTURES, checkpoint_model_spec, checkpoint_collection_spec, validate_selection, validate_timeout_selection
 from .checkpoint import read_checkpoint, resolve_path
 from .policy import load_policy
 
@@ -63,6 +63,7 @@ def _evaluate(request, output_dir):
     checkpoint = read_checkpoint(config["load_model_path"])
     spec = checkpoint_model_spec(checkpoint)
     validate_selection(config.get("fastdsac_network"), spec)
+    validate_timeout_selection(config, checkpoint)
     native = checkpoint["args"]
     random.seed(native["seed"])
     np.random.seed(native["seed"])
@@ -70,7 +71,7 @@ def _evaluate(request, output_dir):
     torch.backends.cudnn.deterministic = native["torch_deterministic"]
     torch.set_float32_matmul_precision("high")
     config["rnn_name"] = None
-    config["train"]["use_rnn"] = False
+    config["train"]["use_rnn"] = spec["architecture"] == ARCHITECTURES["drive_lstm"]
     config["env"].update(action_type="continuous", uses_memory=False, memory_size=0,
                           capture_transitions=False, reg_mode="None")
     if config["env"]["dynamics_model"] != "delta_local" or config["env"].get("lambda_value", 0) != 0:
@@ -125,7 +126,7 @@ def _evaluate(request, output_dir):
         finally:
             env.close()
     # Distinguish stochastic samples from mean actions in benchmark exports.
-    return {"metrics": metrics, "model_spec": spec, "policy_mode": config.get("fastdsac_eval_mode", "stochastic"),
+    return {"metrics": metrics, "model_spec": spec, "collection_spec": checkpoint_collection_spec(checkpoint), "policy_mode": config.get("fastdsac_eval_mode", "stochastic"),
             "seed": native["seed"], "environment_reset_seed": 0, "checkpoint": config["load_model_path"],
             "videos": [str(path) for path in sorted(output_dir.glob("*/*.mp4"))]}
 

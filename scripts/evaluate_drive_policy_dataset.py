@@ -368,7 +368,7 @@ def create_policy(base_args: dict, env: Drive):
 
 
 def init_rnn_state(base_args: dict, env: Drive, policy):
-    if not base_args["train"]["use_rnn"]:
+    if not (base_args["train"]["use_rnn"] or getattr(policy, "is_recurrent", False)):
         return {}
     hidden_size = policy.hidden_size
     device = base_args["train"]["device"]

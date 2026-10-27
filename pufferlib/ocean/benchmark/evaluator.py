@@ -199,7 +199,7 @@ class WOSACEvaluator:
             truncations = np.zeros((num_agents,), dtype=bool)
             state = {}
 
-            if args["train"]["use_rnn"] and policy is not None:
+            if policy is not None and (args["train"]["use_rnn"] or getattr(policy, "is_recurrent", False)):
                 state = dict(
                     lstm_h=torch.zeros(num_agents, policy.hidden_size, device=device),
                     lstm_c=torch.zeros(num_agents, policy.hidden_size, device=device),
@@ -942,7 +942,7 @@ class Evaluator:
 
         # Initialize RNN state if needed
         state = {}
-        if self.configs["train"]["use_rnn"]:
+        if self.configs["train"]["use_rnn"] or getattr(policy, "is_recurrent", False):
             state = dict(
                 lstm_h=torch.zeros(num_agents, policy.hidden_size, device=device),
                 lstm_c=torch.zeros(num_agents, policy.hidden_size, device=device),

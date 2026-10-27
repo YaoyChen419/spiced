@@ -18,7 +18,7 @@ from torch.amp import autocast
 
 import pufferlib
 from pufferlib.drive_encoder import drive_encoder_config
-from .architecture import ARCHITECTURES, model_spec
+from .architecture import ARCHITECTURES, model_spec, collection_spec, checkpoint_collection_spec, validate_selection, validate_timeout_selection
 from .checkpoint import read_checkpoint, resolve_path, restore_checkpoint, save_checkpoint
 from .config import BaseArgs
 from .evaluate import run_evaluation
@@ -62,13 +62,27 @@ def _configuration(env_name, full_args):
         raise pufferlib.APIUsageError("Download the artifact first and provide a local checkpoint path")
     if (full_args.get("wandb") or args.use_wandb) and full_args.get("neptune"):
         raise pufferlib.APIUsageError("Select only one external logger")
-    network = full_args.get("fastdsac_network") or "native_mlp"
+    checkpoint_path = (resolve_path(full_args) if args.checkpoint_path or full_args.get("load_model_path") else None)
+    checkpoint = read_checkpoint(checkpoint_path) if checkpoint_path else None
+    if checkpoint is not None:
+        validate_selection(full_args.get("fastdsac_network"), {"architecture": checkpoint["architecture"]})
+        validate_timeout_selection(full_args, checkpoint)
+    saved_network = (next(key for key, value in ARCHITECTURES.items()
+                          if value == checkpoint["architecture"]) if checkpoint is not None else "native_mlp")
+    network = full_args.get("fastdsac_network") or saved_network
     if network not in ARCHITECTURES:
-        raise pufferlib.APIUsageError("FastDSAC network must be native_mlp or drive")
-    if network == "drive" and args.obs_normalization is not False:
+        raise pufferlib.APIUsageError("FastDSAC network must be native_mlp, drive or drive_lstm")
+    if network != "native_mlp" and args.obs_normalization is not False:
         raise pufferlib.APIUsageError("Drive requires explicit obs_normalization=False in FastDSAC JSON")
     config = copy.deepcopy(full_args)
     config["fastdsac_network"] = network
+    timeout = (checkpoint_collection_spec(checkpoint)["timeout_bootstrap"] if checkpoint is not None
+               and full_args.get("fastdsac_timeout_bootstrap") is None else None)
+    config["fastdsac_collection_spec"] = collection_spec(
+        config, recurrent=network == "drive_lstm", timeout_bootstrap=timeout)
+    if checkpoint is not None and config["fastdsac_collection_spec"] != checkpoint_collection_spec(checkpoint):
+        raise ValueError("Checkpoint collection settings differ from this run")
+    config["fastdsac_timeout_bootstrap"] = config["fastdsac_collection_spec"]["timeout_bootstrap"]
     config["fastdsac_requested"] = asdict(args)
     env = config["env"]
     if env["dynamics_model"] != "delta_local":
@@ -79,7 +93,7 @@ def _configuration(env_name, full_args):
         raise pufferlib.APIUsageError("This integration supports Multiprocessing or Serial vectorization")
     # Explicit interface projection, independent of PPO's train hyperparameters.
     config["rnn_name"] = None
-    config["train"]["use_rnn"] = False
+    config["train"]["use_rnn"] = network == "drive_lstm"
     env.update(action_type="continuous", uses_memory=False, memory_size=0,
                capture_transitions=True, reg_mode="None")
     config["vec"]["batch_size"] = config["vec"]["num_envs"]
@@ -90,7 +104,7 @@ def _configuration(env_name, full_args):
         raise pufferlib.APIUsageError("This integration supports CPU or CUDA")
     args.cuda = device.type == "cuda"
     args.device_rank = device.index or 0
-    return args, config, device
+    return args, config, device, checkpoint
 
 
 def train(env_name, full_args, vecenv=None, policy=None, logger=None):
@@ -98,15 +112,13 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
 
     if policy is not None:
         raise pufferlib.APIUsageError("The native FastDSAC baseline constructs its own actor and critics")
-    args, config, device = _configuration(env_name, full_args)
+    args, config, device, checkpoint = _configuration(env_name, full_args)
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     torch.backends.cudnn.deterministic = args.torch_deterministic
     if args.cuda and not torch.cuda.is_available():
         raise pufferlib.APIUsageError("CUDA was requested but is unavailable")
-    checkpoint_path = (resolve_path(config) if args.checkpoint_path or config.get("load_model_path") else None)
-    checkpoint = read_checkpoint(checkpoint_path) if checkpoint_path else None
     owns_logger = logger is None
     final_path = None
     owns_env = vecenv is None
@@ -116,17 +128,22 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
         args.num_envs = transitions.num_agents
         config["fastdsac_effective"] = asdict(args)
         encoder_config = None
-        if config["fastdsac_network"] == "drive":
+        recurrent = config["fastdsac_network"] == "drive_lstm"
+        memory_config = config["fastdsac_collection_spec"]
+        if config["fastdsac_network"] != "native_mlp":
             encoder_config = drive_encoder_config(vecenv.driver_env,
                 input_size=config["policy"]["input_size"], hidden_size=config["policy"]["hidden_size"])
-        config["fastdsac_model_spec"] = model_spec(args, transitions.n_obs, encoder_config)
+        if recurrent and memory_config["memory_window_agent_steps"] < args.num_envs * memory_config["sequence_length"]:
+            raise ValueError("The full-vector memory window must fit one complete BPTT row per agent")
+        config["fastdsac_model_spec"] = model_spec(args, transitions.n_obs, encoder_config, recurrent=recurrent)
         config["fastdsac_interface"] = {
             "logical_step": "one complete vector return",
             "receive_agents": args.num_envs,
             "batch_size_projection": "vec.batch_size = vec.num_envs",
             "source_vector_batch_size": full_args["vec"].get("batch_size"),
             "effective_vector_batch_size": config["vec"]["batch_size"],
-            "checkpoint_restart": "learner state; simulator reset and replay warmup",
+            "checkpoint_restart": "learner state; simulator reset, zero memory and replay warmup",
+            "collection_spec": memory_config,
             "eval_policy_mode": config.get("fastdsac_eval_mode", "stochastic"),
             "lifecycle_interval_unit": "complete vector iterations; zero disables periodic calls",
             "reward": "SPiCED clip[-1,1] then native normalization",
@@ -134,13 +151,25 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
                 4 * (2 * transitions.n_obs + transitions.n_act + 1) + 8 + 8 + 1
             ),
         }
+        if recurrent:
+            config["fastdsac_interface"]["replay_storage_bytes"] += args.buffer_size * 25
         print(json.dumps({key: config[key] for key in
                           ("fastdsac_requested", "fastdsac_effective", "fastdsac_model_spec", "fastdsac_interface", "env", "vec")}, indent=2))
         learner = build_fastdsac(args, transitions.n_obs, transitions.n_act, device,
-                                 encoder_config=encoder_config)
-        replay = DriveReplay(args.num_envs, args.buffer_size, transitions.n_obs,
-                             transitions.n_act, args.gamma, device)
-        observations = transitions.reset(args.seed)
+                                 encoder_config=encoder_config, recurrent=recurrent)
+        collector = None
+        if recurrent:
+            from .recurrent_collector import RecurrentCollector
+            from .recurrent_replay import RecurrentReplay
+            replay = RecurrentReplay(args.num_envs, args.buffer_size, transitions.n_obs,
+                                     transitions.n_act, args.gamma, device,
+                                     sequence_length=memory_config["sequence_length"],
+                                     timeout_bootstrap=memory_config["timeout_bootstrap"])
+            collector = RecurrentCollector(transitions, learner.actor.hidden_size, **memory_config)
+        else:
+            replay = DriveReplay(args.num_envs, args.buffer_size, transitions.n_obs,
+                                 transitions.n_act, args.gamma, device)
+        observations = (collector.reset(args.seed) if recurrent else transitions.reset(args.seed))
         start_step, counters = 0, {}
         if checkpoint is not None:
             start_step, counters = restore_checkpoint(checkpoint, learner, config,
@@ -157,19 +186,30 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
         directory.mkdir(parents=True, exist_ok=False)
         print(f"FastDSAC artifacts: {directory.resolve()}")
         (directory / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+        history_rejected, current_tokens, successor_tokens, empty_batches = (
+            counters.get(key, 0) for key in ("history_rejected", "current_tokens", "successor_tokens", "empty_batches"))
         environment_stats = defaultdict(list)
         all_logs = []
         for collection_step, global_step in enumerate(range(start_step, args.total_timesteps)):
             mark_step()
-            active = torch.as_tensor(np.flatnonzero(transitions.active), device=device)
-            actions = torch.zeros((args.num_envs, transitions.n_act), device=device)
-            if active.numel():
-                with torch.no_grad(), autocast(device_type=learner.amp_device_type,
-                                               dtype=learner.amp_dtype, enabled=learner.amp_enabled):
-                    norm_obs = learner.normalize_obs(observations[active])
-                    proposals, _ = learner.policy(obs=norm_obs)
-                    actions[active] = proposals.float()
-            data, valid = transitions.step(actions)
+            if recurrent:
+                with autocast(device_type=learner.amp_device_type,
+                              dtype=learner.amp_dtype, enabled=learner.amp_enabled):
+                    data, valid = collector.step(learner.policy)
+            else:
+                active = torch.as_tensor(np.flatnonzero(transitions.active), device=device)
+                actions = torch.zeros((args.num_envs, transitions.n_act), device=device)
+                if active.numel():
+                    with torch.no_grad(), autocast(device_type=learner.amp_device_type,
+                                                   dtype=learner.amp_dtype, enabled=learner.amp_enabled):
+                        norm_obs = learner.normalize_obs(observations[active])
+                        proposals, _ = learner.policy(obs=norm_obs)
+                        actions[active] = proposals.float()
+                data, valid = transitions.step(actions)
+                if memory_config["timeout_bootstrap"] == "ppo_proxy":
+                    timeout = data["next"]["truncations"].bool()
+                    data["next"]["observations"] = torch.where(
+                        timeout[:, None], data["observations"], data["next"]["observations"])
             replay.extend(data, valid)
             observations = transitions.observations
             received += args.num_envs
@@ -184,7 +224,12 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
                 for update_index in range(args.num_updates):
                     batch = replay.sample(max(1, args.batch_size // args.num_envs))
                     sampled += replay.last_sampled
+                    if recurrent:
+                        history_rejected += replay.last_history_rejected
+                        current_tokens += replay.last_current_tokens
+                        successor_tokens += replay.last_successor_tokens
                     if batch.numel() == 0:
+                        empty_batches += 1
                         continue
                     metrics = learner.update(batch, global_step, update_index, metrics)
                     trained += batch.numel()
@@ -197,14 +242,20 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
             next_step = global_step + 1
             counters = dict(received=received, valid_received=valid_received, sampled=sampled,
                             trained=trained, actor_samples=actor_samples, q_updates=q_updates,
-                            actor_updates=actor_updates)
+                            actor_updates=actor_updates, history_rejected=history_rejected,
+                            current_tokens=current_tokens, successor_tokens=successor_tokens,
+                            empty_batches=empty_batches)
             done = next_step == args.total_timesteps
             due = lambda interval: interval > 0 and (next_step % interval == 0 or done)
             evaluate_due, render_due = due(args.eval_interval), due(args.render_interval)
             evaluation_logs = {}
             if due(args.save_interval) or evaluate_due or render_due or done:
                 final_path = save_checkpoint(directory / f"step_{next_step:012d}.pt", learner,
-                                             config, vecenv.driver_env, next_step, counters)
+                                             config, vecenv.driver_env, next_step, counters,
+                                             collection_progress=(None if collector is None else {
+                                                 key: getattr(collector, key) for key in (
+                                                     "window_id", "window_steps", "window_slots",
+                                                     "total_steps", "last_window_slots")}))
             if evaluate_due or render_due:
                 result = run_evaluation(final_path, config, directory / f"eval_{next_step:012d}",
                                         render=render_due)
@@ -226,6 +277,12 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
                             q_sample_utd=trained / max(1, valid_received),
                             actor_sample_utd=actor_samples / max(1, valid_received),
                             proposal_sample_utd=sampled / max(1, received))
+                logs.update(empty_batches=empty_batches)
+                if recurrent:
+                    logs.update(history_rejected=history_rejected, current_history_tokens=current_tokens,
+                                successor_history_tokens=successor_tokens,
+                                memory_windows=collector.window_id,
+                                completed_window_slots=collector.last_window_slots)
                 logs.update({"environment/" + key: float(np.mean(values))
                              for key, values in environment_stats.items()})
                 environment_stats.clear()

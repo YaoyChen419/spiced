@@ -9,9 +9,6 @@ from torch import nn
 from pufferlib.observation_memory import build_drive_memory
 from .networks import Actor, Critic, GaussianQNetwork
 
-RECURRENT_ARCHITECTURE = "drive_lstm_shared_q_v1"
-
-
 class RecurrentActor(Actor):
     def __init__(
         self,

@@ -8,7 +8,7 @@ import random
 import numpy as np
 import torch
 
-from .architecture import checkpoint_model_spec
+from .architecture import ARCHITECTURES, checkpoint_model_spec, checkpoint_collection_spec
 
 SOURCE = "7c916b430d474ee80df0dc391ddfd1c90c50bbe0"
 PLATFORM_SOURCE = "c8ea358305e76615018d7adf1f82a886450f09c5"
@@ -26,6 +26,7 @@ def read_checkpoint(path):
     ) != ("fastdsac", SOURCE, PLATFORM_SOURCE):
         raise ValueError("Expected a source-identified FastDSAC SPiCED checkpoint")
     checkpoint_model_spec(checkpoint)
+    checkpoint_collection_spec(checkpoint)
     return checkpoint
 
 
@@ -48,12 +49,14 @@ def validate_spaces(checkpoint, env):
         raise ValueError("Checkpoint dynamics model differs from the environment")
 
 
-def save_checkpoint(path, learner, config, env, next_step, counters):
+def save_checkpoint(path, learner, config, env, next_step, counters, *, collection_progress=None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     obs, act = env.single_observation_space, env.single_action_space
     state = {
-        "algorithm": "fastdsac", "schema_version": 2,
+        "algorithm": "fastdsac", "schema_version": 3,
+        "collection_spec": copy.deepcopy(config["fastdsac_collection_spec"]),
+        "collection_progress": copy.deepcopy(collection_progress),
         "architecture": learner.model_spec["architecture"],
         "model_spec": copy.deepcopy(learner.model_spec), "algorithm_source": SOURCE,
         "platform_source": PLATFORM_SOURCE,
@@ -74,7 +77,7 @@ def save_checkpoint(path, learner, config, env, next_step, counters):
         "rng": {"python": random.getstate(), "numpy": np.random.get_state(),
                 "torch": torch.get_rng_state(),
                 "cuda": torch.cuda.get_rng_state(learner.device) if learner.args.cuda else None},
-        "restart_contract": "learner state only; new simulator and empty replay require fresh warmup",
+        "restart_contract": "learner state only; new simulator, empty replay and zero collection memory require fresh warmup; collection_progress is descriptive only",
     }
     temporary = path.with_suffix(path.suffix + ".tmp")
     try:
@@ -102,6 +105,8 @@ def restore_checkpoint(checkpoint, learner, config, env, mode):
     validate_spaces(checkpoint, env)
     if checkpoint_model_spec(checkpoint) != learner.model_spec:
         raise ValueError("Checkpoint architecture or encoder settings differ from the learner")
+    if checkpoint_collection_spec(checkpoint) != config["fastdsac_collection_spec"]:
+        raise ValueError("Checkpoint timeout or memory collection settings differ from this run")
     current, saved = asdict(learner.args), checkpoint["args"]
     # Weights initialization may change the run budget, but never the network definition.
     keys = {"actor_hidden_dim", "critic_hidden_dim", "obs_normalization",
@@ -163,10 +168,9 @@ def resolve_path(config):
     if path == "latest":
         paths = list(Path(config["train"]["data_dir"]).glob("puffer_drive_fastdsac_*/*.pt"))
         selection = config.get("fastdsac_network")
-        if selection == "drive":
-            paths = [path for path in paths if path.parent.name.startswith("puffer_drive_fastdsac_drive_")]
-        elif selection == "native_mlp":
-            paths = [path for path in paths if not path.parent.name.startswith("puffer_drive_fastdsac_drive_")]
+        if selection is not None:
+            paths = [path for path in paths
+                     if read_checkpoint(path)["architecture"] == ARCHITECTURES[selection]]
         if not paths:
             raise ValueError("No local FastDSAC checkpoints found for the requested network")
         path = max(paths, key=lambda item: item.stat().st_mtime_ns)

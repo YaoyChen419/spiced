@@ -32,7 +32,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
     """
     if recurrent and (encoder_config is None or args.num_steps != 1 or args.reward_normalization):
         raise ValueError("Recurrent FastDSAC requires Drive, one-step replay and reward_normalization=False")
-    network = model_spec(args, n_obs, encoder_config)
+    network = model_spec(args, n_obs, encoder_config, recurrent=recurrent)
     if encoder_config is not None and n_critic_obs is not None:
         raise ValueError("Drive integration supports symmetric SPiCED observations only")
     device = torch.device(device)
@@ -88,15 +88,8 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         actor_kwargs["encoder_config"] = network["actor_encoder"]
         critic_kwargs["encoder_config"] = network["critic_encoder"]
     if recurrent:
-        from .recurrent_networks import RecurrentActor, RecurrentCritic, RECURRENT_ARCHITECTURE
+        from .recurrent_networks import RecurrentActor, RecurrentCritic
         actor_cls, critic_cls = RecurrentActor, RecurrentCritic
-        network["architecture"] = RECURRENT_ARCHITECTURE
-        network["memory"] = {
-            "actor_hidden_size": network["actor_encoder"]["hidden_size"],
-            "critic_hidden_size": network["critic_encoder"]["hidden_size"],
-            "cell_parameter_sharing": True,
-            "encoder_initialization": "ppo_lstm_gain1",
-        }
     actor = actor_cls(**actor_kwargs)
     from tensordict import from_module
 
