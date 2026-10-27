@@ -27,7 +27,7 @@ from .drive_adapter import DriveTransitions
 from .learner import build_fastdsac
 from .replay_adapter import DriveReplay
 from .replay_config import configuration as replay_configuration, learning_budget, beta_value
-from .platform_config import project_native, resolve_vector_units
+from .platform_config import project_native, resolve_vector_units, native_inline
 from .utils import mark_step
 
 
@@ -39,10 +39,13 @@ def _configuration(env_name, full_args):
         raise pufferlib.APIUsageError("Provide --fastdsac-config with an explicitly reviewed native JSON config")
     with open(path, encoding="utf-8") as file:
         overrides = json.load(file)
-    allowed = {field.name for field in fields(BaseArgs)}
+    field_types = {field.name: field.type for field in fields(BaseArgs)}
+    allowed = set(field_types)
     if not isinstance(overrides, dict) or set(overrides) - allowed:
         raise pufferlib.APIUsageError("FastDSAC JSON must contain only native BaseArgs fields")
     native_overrides = dict(overrides)
+    inline_overrides = native_inline(full_args, field_types)
+    overrides.update(inline_overrides)
     overrides, projection = project_native(overrides, full_args)
     required = {"buffer_size", "seed"}
     if "train.total_timesteps" not in projection["values"]:
@@ -99,6 +102,7 @@ def _configuration(env_name, full_args):
     config["fastdsac_timeout_bootstrap"] = config["fastdsac_collection_spec"]["timeout_bootstrap"]
     config["fastdsac_requested"] = asdict(args)
     config["fastdsac_native_overrides"] = native_overrides
+    config["fastdsac_inline_overrides"] = inline_overrides
     config["fastdsac_platform_projection"] = projection
     env = config["env"]
     if env["dynamics_model"] != "delta_local":

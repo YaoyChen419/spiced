@@ -61,6 +61,15 @@ def configuration(config, checkpoint):
             spec = replay_spec(json.load(file))
     else:
         spec = dict(saved)
+    inline = config.get("fastdsac_per", {})
+    if not isinstance(inline, dict) or set(inline) - FIELDS:
+        raise ValueError("fastdsac_per inline fields must match the explicit PER configuration")
+    if inline:
+        settings = {key: value for key, value in spec.items() if key in FIELDS}
+        settings.update(inline)
+        if inline.get("prioritized_replay") is False and set(inline) == {"prioritized_replay"}:
+            settings = {"prioritized_replay": False}
+        spec = replay_spec(settings)
     if checkpoint is not None and config.get("fastdsac_load_mode", "weights") == "resume" and spec != saved:
         raise ValueError("PER settings differ from checkpoint; use weights for a new experiment")
     return spec

@@ -169,6 +169,16 @@ def select_network(config, saved_network):
     network = selected or saved_network
     if keys & {"rnn.input_size", "rnn.hidden_size"} and network != "drive_lstm":
         raise ValueError("Explicit LSTM dimensions require --fastdsac-network drive_lstm or --rnn-name Recurrent")
+    if keys & {"policy.input_size", "policy.hidden_size"} and network == "native_mlp":
+        raise ValueError("Explicit Drive encoder dimensions require drive or drive_lstm")
+    if "train.rollout_horizon" in keys and network != "drive_lstm":
+        raise ValueError("Explicit BPTT length requires drive_lstm")
+    window_used = network == "drive_lstm" or any(
+        key in keys and config[section][field] > 0
+        for key, section, field in (("train.checkpoint_interval", "train", "checkpoint_interval"),
+                                    ("eval.eval_interval", "eval", "eval_interval")))
+    if "train.batch_size" in keys and not window_used:
+        raise ValueError("train.batch_size is a collection/lifecycle window; select recurrence or platform periods, or use fastdsac.batch_size for the learning batch")
     return network
 
 

@@ -160,7 +160,8 @@
     "pufferlib/fast_dsac/per_computation.py",
     "pufferlib/fast_dsac/replay_config.py",
     "pufferlib/fast_dsac/platform_config.py",
-    "pufferlib/utils.py"
+    "pufferlib/utils.py",
+    "pufferlib/fast_dsac/experiments.py"
   ],
   "reviewed_baseline": {
     "action_type": "continuous",
@@ -307,16 +308,18 @@
     "checkpoint_artifacts": "periodic checkpoint type; final run_id model; snapshot-time mask metadata; static only"
   },
   "alignment_repairs": {
-    "step": 4,
-    "scope": "periodic checkpoint artifacts, exact snapshot metadata and final model compatibility",
+    "step": 5,
+    "scope": "sweep and controlled_exp actual parameter, budget and observation adapters",
     "implementation": "wired_static_review_only",
     "native_defaults": "preserved unless explicitly overridden",
     "runtime_validation": "not_run",
     "remaining": [
-      "suite adapters including remote load_id",
+      "profile/export/autotune/sanity adapters",
+      "optional Carbs sweep interface",
+      "remote load_id",
       "runtime acceptance requires separate scope confirmation"
     ],
-    "static_review": "37 source/AST comparisons matched; serialization, learner, WOSAC and native logger implementation retained",
+    "static_review": "58 source/AST comparisons matched; native learner, search algorithms and PPO paths retained",
     "checkpoint_schema": 5,
     "legacy_checkpoint_schemas": [
       1,
@@ -329,6 +332,13 @@
     "wosac_dispatch": "one child per event; one WOSAC run; standard protocol independently selected",
     "artifact_payload": "single existing atomic unified checkpoint; no reload/reserialization or duplicate trainer state",
     "artifact_final": "run_id model collection retained; final checkpoint not submitted twice",
-    "artifact_runtime_validation": "not_run; no SDK imports or upload"
+    "artifact_runtime_validation": "not_run; no SDK imports or upload",
+    "substep": "5A",
+    "suite_algorithms": [
+      "Random",
+      "ParetoGenetic",
+      "Protein"
+    ],
+    "suite_parameters": "explicit platform aliases, native/PER inline overrides; ineffective/conflicting controls rejected"
   }
 }

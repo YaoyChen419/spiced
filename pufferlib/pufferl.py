@@ -1502,6 +1502,9 @@ def verify(env_name, args=None, vecenv=None):
 
 def sweep(args=None, env_name=None):
     args = args or load_config(env_name)
+    if args.get("agent", "ppo") == "fastdsac":
+        from pufferlib.fast_dsac.experiments import sweep as sweep_fastdsac
+        return sweep_fastdsac(env_name, args, train_fn=train, downsample_fn=downsample)
     if not args["wandb"] and not args["neptune"]:
         raise pufferlib.APIUsageError("Sweeps require either wandb or neptune")
 
@@ -1546,6 +1549,9 @@ def controlled_exp(env_name, args=None):
     from copy import deepcopy
 
     args = args or load_config(env_name)
+    if args.get("agent", "ppo") == "fastdsac":
+        from pufferlib.fast_dsac.experiments import suite_configuration
+        args = suite_configuration(args, "controlled_exp")
     if not args["wandb"] and not args["neptune"]:
         raise pufferlib.APIUsageError("Targeted experiments require either wandb or neptune")
 
@@ -1570,6 +1576,10 @@ def controlled_exp(env_name, args=None):
         raise pufferlib.APIUsageError("No parameters with 'values' lists found in [controlled_exp.*] sections")
 
     keys = list(params.keys())
+    fastdsac_suite = args.get("agent", "ppo") == "fastdsac"
+    if fastdsac_suite:
+        from pufferlib.fast_dsac.experiments import initialize_suite, prepare_trial
+        initialize_suite(args, keys)
     combinations = list(itertools.product(*[params[k] for k in keys]))
 
     print(f"Running a total of {len(combinations)} experiments with parameters: {keys}")
@@ -1599,6 +1609,8 @@ def controlled_exp(env_name, args=None):
 
         exp_name = "_".join(run_name_parts)
         exp_args["wandb_run_name"] = f"{exp_name}"
+        if fastdsac_suite:
+            prepare_trial(exp_args, keys, "controlled_exp")
 
         print(f"\nExperiment {i}/{len(combinations)}: {dict(zip(keys, combo))}")
 
@@ -1802,6 +1814,8 @@ def load_config(env_name, config_dir=None):
     parser.add_argument("--fastdsac-config", type=str, default=None, help="Explicit native FastDSAC JSON configuration")
     parser.add_argument("--fastdsac-per-config", type=str, default=None,
                         help="Separate explicit PER JSON; new runs default off, loading inherits saved replay settings")
+    parser.add_argument("--fastdsac-experiments-config", type=str, default=None,
+                        help="Explicit JSON sweep/controlled_exp spaces using the platform schema")
     parser.add_argument("--fastdsac-platform-keys", nargs="+", default=None,
                         help="Explicit dotted platform fields to project from INI/programmatic configuration")
     parser.add_argument("--load-model-path", type=str, default=None, help="Path to a pretrained checkpoint")

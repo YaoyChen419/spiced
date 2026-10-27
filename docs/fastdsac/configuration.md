@@ -177,3 +177,34 @@ JSON 仍须显式提供 buffer_size；seed 与 total_timesteps 可以分别由�
 - 正常完成和异常退出分别设置 W&B finish 的退出码；拥有的环境关闭失败或收尾上传失败也标记非零。调用者提供 logger 时，训练不会替调用者 finish/close。NoLogger/Neptune 路径保留原行为，不初始化新 W&B 客户端。
 
 本步只做 37 项源码/AST 对照，未导入项目/SDK、创建 run、提交 artifact、运行测试、编译或训练。在线上传完成、下载往返和恢复仍未验收。CLI load_id 直接下载仍属于后续套件适配，不能把保留原下载命名入口视为该 CLI 已完成。
+
+
+## sweep / controlled_exp 套件（修复 5A，2026-10-27）
+
+- 新增 `--fastdsac-experiments-config`，读取与 SPiCED 相同结构的 JSON：顶层为 sweep / controlled_exp，可只提供本次使用的一项。所选空间整体替换本次套件配置，不与 PPO 默认空间残留轴合并，不改动原 drive.ini。sweep 参数仍使用 distribution/min/mean/max/scale，grid 参数仍使用非空 values 列表；method、metric、goal、downsample 等沿用平台定义。
+- 支持原生 Random、ParetoGenetic、Protein 搜索器，搜索器代码不改。Carbs 的另一套接口本轮未适配，会明确拒绝。默认 PPO 空间含熵系数、非零 lambda 和噪声等当前不适用项，必须显式提供兼容空间；不自动过滤参数、不替用户挑范围或追加实验。
+
+| 参数命名空间 | 实际去向 |
+|---|---|
+| train.* | 修复 1 已支持的平台映射及 device/data_dir/BPTT/采集窗口；声明即登记为显式参数，即使值等于默认值 |
+| policy.* / rnn.* | 已接入的 Drive/LSTM 组件参数，继续检查维度约束 |
+| env.* / vec.* / eval.* | 原平台参数；拒绝会被适配器覆盖的派生字段及不受支持的候选值 |
+| base.*（rnn_name、fastdsac_network、fastdsac_timeout_bootstrap、fastdsac_eval_mode） | 写入实际顶层选择字段，处理架构与检查点冲突 |
+| fastdsac.* | 原生 BaseArgs 的有效可调字段，作为内存中的显式覆盖，不重写原 JSON |
+| fastdsac_per.* | PER 的六个配置字段，合并到已有 PER 规格后再次作完整校验 |
+
+原生内存覆盖优先于原 JSON；与平台别名控制同一原生字段时明确报错，不任意选一个生效。num_envs/device 等由平台派生的字段、原生代码未实际读取的 target_entropy/use_nact 等声明字段不能作为实验旋钮；原 JSON 中这些声明保留原行为。布尔/整数严格校验，搜索产生的 NumPy 标量先转为 Python 标量，声明为浮点的内存覆盖按浮点传入。fastdsac_native_overrides、fastdsac_inline_overrides、fastdsac_effective 分别记录原 JSON、显式覆盖和最终值。
+
+PER 内存覆盖继续使用原 replay_spec 校验，不改评分/IS 规则。修改 beta 开关仍只影响 IS；不因扫描 per_alpha 而自动启用 PER。只显式设 prioritized_replay=False 时可关闭已有 PER，并移除继承的闲置字段；同时显式提供无效字段仍会报错。PPO prio_* 不被偷偷解释成同义参数。
+
+每次 trial 从同一模板复制配置，保留用户给出的算法种子和原生默认参数。搜索空间按声明路径登记，不靠“建议值与默认值是否相同”判断。仅训练一次、提议一次；grid 继续用原平台的笛卡尔积和命名流程，不增加任何隐含 ablation。
+
+搜索使用平台的固定种子 42 初始化一次；训练前保存、训练后 finally 恢复 Python/NumPy/Torch CPU 搜索随机状态，不让原生训练的种子和随机数消耗改变下一次提议，也不把 Random 每轮重置成同一个点。训练内部仍自行使用其配置种子，未修改学习计算。
+
+score、uptime、agent_steps 和 vector_steps 从同一批含目标指标的最后五条日志取值，再用原 downsample 工具同步处理，避免观察值错位。观察只改配置副本：平台预算使用 agent_steps，显式原生预算使用向量步；不回写下一次 trial 模板。目标指标缺失或非有限时明确报错，不伪造分数。自动观察的下采样资源坐标可为均值，仅供原搜索器建模，不拿它重新训练或宣称是新 checkpoint。
+
+套件要求独立 weights 运行，不允许把 resume 状态在不同配置之间串用。不兼容的模型、PER、整向量预算及未支持的非零 lambda/噪声等仍明确拒绝；不自动缩短序列、改原生网络或加入 KL。完整配置记录 fastdsac_experiment 的套件类型与本次声明参数，便于与最终生效配置核对。
+
+本步仅静态审查，未启动搜索、网格实验、测试、编译、训练或 W&B。profile/export/autotune/sanity、Carbs 及远程 load_id 的剩余适配不在本步宣称完成。
+
+对不含 Drive 的 native_mlp，显式编码器宽度会报错；非循环网络不接受 BPTT 参数。train.batch_size 仅在循环采集或显式平台周期换算中生效，不把它当作学习 batch；需要学习 batch 时使用 fastdsac.batch_size 或已支持的 train.minibatch_size。这样不会把根本不进入当前架构的旋钮记录成有效实验。

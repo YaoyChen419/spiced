@@ -21,6 +21,32 @@ PPO_ONLY = {
 }
 
 
+# These declarations are derived, platform-owned or inactive in the native core.
+# They remain legal in the original JSON; experiments must not pretend to tune them.
+INACTIVE_NATIVE = {"env_name", "num_envs", "num_eval_envs", "cuda", "device_rank",
+                   "checkpoint_path", "target_entropy", "use_nact", "measure_burnin",
+                   "project", "exp_name", "use_wandb", "use_domain_randomization",
+                   "use_push_randomization", "use_tuned_reward"}
+
+
+def native_inline(config, allowed):
+    values = config.get("fastdsac", {})
+    if not isinstance(values, dict) or set(values) - set(allowed):
+        raise ValueError("fastdsac inline configuration must contain only native BaseArgs fields")
+    if set(values) & INACTIVE_NATIVE:
+        raise ValueError(f"Derived/unsupported native inline fields: {sorted(set(values) & INACTIVE_NATIVE)}")
+    result = dict(values)
+    for key, value in values.items():
+        expected = allowed[key]
+        if ((expected in (bool, int) and type(value) is not expected)
+                or (expected is float and (type(value) not in (int, float) or not math.isfinite(value)))
+                or (expected is str and not isinstance(value, str))):
+            raise ValueError(f"Native inline value has the wrong type: {key}")
+        if expected is float:
+            result[key] = float(value)
+    return result
+
+
 def explicit_keys(config):
     keys = config.get("_explicit_config_keys", [])
     selected = config.get("fastdsac_platform_keys") or []
@@ -82,11 +108,22 @@ def project_native(overrides, config):
               or (key == "train.gamma" and value > 1)
               or (key == "train.max_grad_norm" and value == 0)):
             raise ValueError(f"Invalid explicit platform value: {key}")
+        if key in ("train.learning_rate", "train.gamma", "train.max_grad_norm"):
+            value = float(value)
         assignments.update({field: value for field in ALIASES[key]})
         if key == "train.max_grad_norm":
             assignments["use_grad_norm_clipping"] = True
+    targets = set(assignments)
+    for key, fields in (("train.total_timesteps", {"total_timesteps"}),
+                        ("train.checkpoint_interval", {"save_interval"}),
+                        ("eval.eval_interval", {"eval_interval", "render_interval"})):
+        if key in values:
+            targets.update(fields)
+    conflicts = targets & set(config.get("fastdsac", {}))
+    if conflicts:
+        raise ValueError(f"Platform and native inline controls overlap: {sorted(conflicts)}")
     projected.update(assignments)
-    return projected, {"source": "explicit platform values > native JSON > native defaults",
+    return projected, {"source": "explicit controls (overlaps rejected); native inline > native JSON > native defaults",
                        "values": values, "native_assignments": assignments,
                        "requires_full_masks": ("train.total_timesteps" in values
                            or any(values.get(key, 0) > 0 for key in ("train.checkpoint_interval", "eval.eval_interval")))}
