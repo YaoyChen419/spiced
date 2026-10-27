@@ -36,8 +36,16 @@ class DriveTransitions:
         self.vecenv.async_reset(seed)
         self.observations, _, _, self.ids, masks = self._receive()
         self.dead.fill(False)
+        self.masks = masks
         self.active = masks
         return self.observations
+
+    def reset_memory_window(self):
+        """Reset PPO-style validity bookkeeping, without resetting the C environment."""
+        if not hasattr(self, "masks"):
+            raise pufferlib.APIUsageError("Reset collection before starting a memory window")
+        self.dead.fill(False)
+        self.active = self.masks.copy()
 
     def step(self, policy_actions):
         if policy_actions.shape != (self.num_agents, self.n_act):
@@ -100,6 +108,7 @@ class DriveTransitions:
         self.dead[ids] |= terminated
         self.dead[ids] &= ~truncated
         self.observations, self.ids = observations, ids
+        self.masks = masks
         self.active = masks & ~self.dead[ids]
         # Preserve the native bootstrap expression: true terminal wins over world reset.
         data = TensorDict({

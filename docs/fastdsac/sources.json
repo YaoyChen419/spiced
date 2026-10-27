@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "date": "2026-10-26",
-  "stage": "3B",
+  "stage": "3C",
   "review_mode": "static_only",
   "implementation_started": true,
   "branch": "fastdsac",
@@ -140,7 +140,8 @@
     "pufferlib/ocean/torch.py",
     "pufferlib/fast_dsac/drive_networks.py",
     "pufferlib/fast_dsac/architecture.py",
-    "pufferlib/observation_memory.py"
+    "pufferlib/observation_memory.py",
+    "pufferlib/fast_dsac/recurrent_collector.py"
   ],
   "reviewed_baseline": {
     "action_type": "continuous",
@@ -185,19 +186,32 @@
       "commit": "c8ea358305e76615018d7adf1f82a886450f09c5",
       "transform": "head-free LSTM/Cell parameter sharing and zero-state sequence interface; Drive-only gain-1 initialization; packed batch layout follows reference branch",
       "reference_commit": "0a9ffcefee3ee0f2893967b96ad323356e5ca3ec"
+    },
+    {
+      "path": "pufferlib/fast_dsac/recurrent_collector.py",
+      "upstream": "pufferlib/pufferl.py::PuffeRL.evaluate collection window semantics",
+      "commit": "c8ea358305e76615018d7adf1f82a886450f09c5",
+      "reference_commit": "0a9ffcefee3ee0f2893967b96ad323356e5ca3ec",
+      "transform": "full-vector ID-keyed h/c collection; completed BPTT-row window accounting; independent memory boundary and timeout mode adapters"
     }
   ],
   "phase3_status": {
     "contract": "phase3-contract.md",
     "contract_status": "documented",
-    "implementation": "memory_component_only",
+    "implementation": "memory_and_collection_components_only",
     "bptt_horizon": 32,
     "memory_window_observation_slots": 524288,
     "planned_main_timeout_mode": "ppo_proxy",
     "legacy_checkpoint_timeout_mode": "final_observation",
     "runtime_validation": "not_run",
     "memory_component": "implemented_static_review_only",
-    "collection_wiring": "pending_3C",
-    "learning_wiring": "pending_3E"
+    "collection_wiring": "collector_component_implemented_static_review_only",
+    "learning_wiring": "pending_3E",
+    "training_entry_wiring": "pending_3E_3F",
+    "history_replay": "pending_3D",
+    "collector_timeout_modes": [
+      "ppo_proxy",
+      "final_observation"
+    ]
   }
 }
