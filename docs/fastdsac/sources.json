@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "date": "2026-10-27",
-  "stage": "4G",
-  "review_mode": "static_only",
+  "date": "2026-10-28",
+  "stage": "minimal_runtime_acceptance",
+  "review_mode": "static_and_authorized_minimal_runtime",
   "implementation_started": true,
   "branch": "fastdsac",
   "platform": {
@@ -162,7 +162,8 @@
     "pufferlib/fast_dsac/platform_config.py",
     "pufferlib/utils.py",
     "pufferlib/fast_dsac/experiments.py",
-    "pufferlib/fast_dsac/profiling.py"
+    "pufferlib/fast_dsac/profiling.py",
+    "pufferlib/fast_dsac/tools.py"
   ],
   "reviewed_baseline": {
     "action_type": "continuous",
@@ -301,26 +302,27 @@
     "implementation": "platform_fields_and_mask_axis_adapted_static_only",
     "algorithm_changes": "none",
     "kl_regularization": "not_added",
-    "runtime_validation": "not_run",
+    "runtime_validation": "passed local CPU metrics and actual offline WandbLogger lifecycle; online not run",
     "online_wandb_validation": "not_run",
     "legacy_resume_axis": "new logger mask counter resets explicitly if missing",
     "static_review": "36 source/AST comparisons matched; core learner and all sample/update calls unchanged",
     "wosac_fields": "shared native seven-field mapping; eval/wosac_ prefix; raw results retained separately",
-    "checkpoint_artifacts": "periodic checkpoint type; final run_id model; snapshot-time mask metadata; static only"
+    "checkpoint_artifacts": "periodic checkpoint type; final run_id model; snapshot-time mask metadata; static only",
+    "offline_wandb_validation": "passed 2 vector steps; one periodic checkpoint and one final model artifact"
   },
   "alignment_repairs": {
     "step": 5,
-    "scope": "bounded profiling of actual FastDSAC training loop",
+    "scope": "remaining platform tools and bounded runtime acceptance",
     "implementation": "wired_static_review_only",
     "native_defaults": "preserved unless explicitly overridden",
-    "runtime_validation": "not_run",
+    "runtime_validation": "minimal_passed_with_documented_limits",
     "remaining": [
-      "export/autotune/sanity adapters",
-      "optional Carbs sweep interface",
-      "remote load_id",
-      "runtime acceptance requires separate scope confirmation"
+      "online W&B/Neptune upload/download acceptance",
+      "native Carbs optimizer runtime (optional dependency absent)",
+      "declared upstream torch/tensordict version runtime acceptance",
+      "long-run learning and production-scale benchmark (not authorized)"
     ],
-    "static_review": "41 source/AST comparisons matched; native learning core and ordinary train path retained",
+    "static_review": "25 final source/AST comparisons plus 10 Drive source comparisons matched",
     "checkpoint_schema": 5,
     "legacy_checkpoint_schemas": [
       1,
@@ -334,13 +336,27 @@
     "artifact_payload": "single existing atomic unified checkpoint; no reload/reserialization or duplicate trainer state",
     "artifact_final": "run_id model collection retained; final checkpoint not submitted twice",
     "artifact_runtime_validation": "not_run; no SDK imports or upload",
-    "substep": "5B",
+    "substep": "5C-final",
     "suite_algorithms": [
       "Random",
       "ParetoGenetic",
-      "Protein"
+      "Protein",
+      "Carbs (mapping adapter; native dependency not installed)"
     ],
     "suite_parameters": "explicit platform aliases, native/PER inline overrides; ineffective/conflicting controls rejected",
     "profiling": "explicit mode; at most configured vector iterations including warmup; no algorithm budget override; local trace only"
+  },
+  "acceptance": {
+    "report": "acceptance-report.md",
+    "evidence": "acceptance-evidence.json",
+    "date": "2026-10-28",
+    "cpu_architectures": 6,
+    "native_oracle_max_loss_difference": 0.0,
+    "cuda_amp_compile": "passed; native reduce-overhead; first compile timed out, cached retry passed",
+    "unit_tests": 5,
+    "online_services": "not_run",
+    "kl_regularization": "intentionally excluded",
+    "C_browser_binary": "explicitly unsupported; use .pt and Python native evaluator/renderer",
+    "input_data": "must be current native converter format; legacy 8-array files incompatible with 13-array delta_local loader"
   }
 }

@@ -123,6 +123,7 @@ def _evaluate(request, output_dir):
         cfg = copy.deepcopy(config)
         if cfg["eval"]["backend"] != "PufferEnv":
             raise ValueError("SPiCED WOSAC requires the PufferEnv backend")
+        cfg["env"]["episode_length"] = WOSACEvaluator.NUM_STEPS
         cfg["env"]["termination_mode"] = 0
         cfg["env"]["map_dir"] = cfg["eval"]["map_dir"]
         for key in ("init_mode", "control_mode", "init_steps", "goal_behavior", "goal_radius"):

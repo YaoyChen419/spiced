@@ -38,12 +38,6 @@ import pufferlib.utils
 
 from pufferlib.ocean.benchmark.evaluator import Evaluator
 
-try:
-    from pufferlib import _C
-except ImportError:
-    raise ImportError(
-        "Failed to import C/CUDA advantage kernel. If you have non-default PyTorch, try installing with --no-build-isolation"
-    )
 
 import rich
 import rich.traceback
@@ -63,6 +57,12 @@ ADVANTAGE_CUDA = shutil.which("nvcc") is not None
 
 class PuffeRL:
     def __init__(self, config, vecenv, policy, logger=None, full_args=None):
+        try:
+            from pufferlib import _C
+        except ImportError:
+            raise ImportError(
+                "Failed to import C/CUDA advantage kernel. If you have non-default PyTorch, try installing with --no-build-isolation"
+            )
         self.full_args = full_args
         # Backend perf optimization
         torch.set_float32_matmul_precision("high")
@@ -1326,6 +1326,7 @@ def eval(env_name, args=None, vecenv=None, policy=None):
         assert backend == "PufferEnv" or not wosac_enabled, "WOSAC evaluation only supports PufferEnv backend."
 
         # Configure environment for WOSAC
+        args["env"]["episode_length"] = WOSACEvaluator.NUM_STEPS
         args["vec"] = dict(backend=backend, num_envs=1)
         args["env"]["init_mode"] = args["eval"]["wosac_init_mode"]
         args["env"]["control_mode"] = args["eval"]["wosac_control_mode"]
@@ -1663,6 +1664,10 @@ def sanity(env_name, args=None):
         if run_args.get("wandb"):
             run_args["wandb_name"] = name
 
+        if args.get("agent", "ppo") == "fastdsac":
+            from pufferlib.fast_dsac.tools import sanity_config
+            run_args = sanity_config(run_args, binary_dir, name)
+
         print(f"Running sanity map '{name}' from {binary.name}")
         run_logs = train(env_name=env_name, args=run_args)
         runs.append({"map": name, "logs": run_logs})
@@ -1709,6 +1714,9 @@ def profile(args=None, env_name=None, vecenv=None, policy=None):
 
 def export(args=None, env_name=None, vecenv=None, policy=None, path=None, silent=False):
     args = args or load_config(env_name)
+    if args.get("agent", "ppo") == "fastdsac":
+        from pufferlib.fast_dsac.tools import export
+        return export(args, path=path, silent=silent, vecenv=vecenv, policy=policy)
     vecenv = vecenv or load_env(env_name, args)
     policy = policy or load_policy(args, vecenv)
 
@@ -1729,6 +1737,10 @@ def export(args=None, env_name=None, vecenv=None, policy=None, path=None, silent
 
 
 def autotune(args=None, env_name=None, vecenv=None, policy=None):
+    args = args or load_config(env_name)
+    if args.get("agent", "ppo") == "fastdsac":
+        from pufferlib.fast_dsac.tools import autotune
+        return autotune(env_name or args["env_name"], args, vecenv=vecenv, policy=policy)
     package = args["package"]
     module_name = "pufferlib.ocean" if package == "ocean" else f"pufferlib.environments.{package}"
     env_module = importlib.import_module(module_name)

@@ -34,9 +34,11 @@ _METRIC_FIELD_NAMES = [
 class WOSACEvaluator:
     """Evaluates policys on the Waymo Open Sim Agent Challenge (WOSAC) in PufferDrive. Info and links in the readme."""
 
+    NUM_STEPS = 91  # Existing WOSAC trajectory horizon.
+
     def __init__(self, config: Dict):
         self.config = config
-        self.num_steps = 91  # Hardcoded for WOSAC (9.1s at 10Hz)
+        self.num_steps = self.NUM_STEPS
         self.init_steps = config.get("eval", {}).get("wosac_init_steps", 0)
         self.sim_steps = self.num_steps - self.init_steps
         self.num_rollouts = config.get("eval", {}).get("wosac_num_rollouts", 32)
@@ -126,6 +128,8 @@ class WOSACEvaluator:
             raise ValueError("WOSAC evaluation produced no scenario records")
         # Combine batch results into single dataframe
         df_combined = pd.concat(combined_results)
+        if df_combined.empty:
+            raise ValueError("WOSAC found no evaluable tracks; check Tracks-to-Predict metadata and scene validity")
 
         # Optionally drop duplicate scenarios (keep first occurrence)
         if drop_scene_duplicates:
@@ -840,7 +844,10 @@ class Evaluator:
         eval_config["env"]["termination_mode"] = 1  # Important to ensure correct statistics
         backend = eval_config["eval"].get("backend", "PufferEnv")
         eval_config["env"]["map_dir"] = eval_config["eval"]["map_dir"]
-        eval_config["env"]["num_maps"] = 200  # Interactive validation set
+        num_maps = eval_config["eval"].get("num_eval_maps", 200)
+        if type(num_maps) is not int or num_maps <= 0:
+            raise ValueError("eval.num_eval_maps must be a positive integer")
+        eval_config["env"]["num_maps"] = num_maps
         eval_config["env"]["num_agents"] = eval_config["eval"]["num_eval_agents"]
         eval_config["env"]["episode_length"] = 130
         eval_config["vec"] = dict(backend=backend, num_envs=1)
@@ -917,6 +924,9 @@ class Evaluator:
             per_env_logs=True,
             view_mode=view_mode,
         )
+
+        if not env_statistics:
+            raise ValueError(f"{mode} produced no completed-episode logs in {self.sim_steps} evaluation steps; inspect scene termination and report_interval")
 
         if mode == "self_play":
             self.self_play_stats = env_statistics

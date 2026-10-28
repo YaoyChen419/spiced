@@ -810,6 +810,7 @@ def autotune(
     max_env_ram_gb=32,
     max_batch_vram_gb=0.05,
     time_per_test=5,
+    full_batch=False,
 ):
     """Determine the optimal vectorization parameters for your system"""
     # TODO: fix multiagent
@@ -852,7 +853,7 @@ def autotune(
     reset_percent = 100 * sum(reset_times) / sum_time
     sps = steps * num_agents / sum_time
     step_variance = 100 * np.std(step_times) / np.mean(step_times)
-    reset_mean = np.mean(reset_times)
+    reset_mean = np.mean(reset_times) if reset_times else 0.0
     ram_usage = max(1, (idle_ram - load_ram)) / 1e9
 
     obs_size_gb = np.prod(obs_space.shape) * np.dtype(obs_space.dtype).itemsize * num_agents / 1e9
@@ -962,6 +963,14 @@ def autotune(
             backend=Serial,
         )
     )
+
+    if full_batch:
+        # A FastDSAC logical step must receive every stable agent exactly once.
+        unique = {}
+        for config in configs:
+            if config.get("batch_size", config["num_envs"]) == config["num_envs"]:
+                unique[tuple(sorted(config.items()))] = config
+        configs = list(unique.values())
 
     for config in configs:
         with pufferlib.Suppress():

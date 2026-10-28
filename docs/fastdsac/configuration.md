@@ -219,3 +219,19 @@ FastDSAC 的 profile 入口调用现有 FastDSAC train，不再构造 PPO 训练
 Torch profiler 在 learner、replay、环境及初始观测构造后启动，记录实际训练循环和环境收尾；CPU 总是采集，只有实际 CUDA 设备才加入 CUDA activity。trace.json 放在本次独立 artifacts 目录，退出时停止并导出一次；输出本次完成的向量步数和 learner 调用数。若未执行更新，明确提示增加 profile 步数以覆盖 warmup 和 replay 就绪，不能把此 trace 当作学习吞吐结果。若循环中途异常，仍执行环境退出清理和 profiler 收尾；调用数只统计已完成并通知 profiler 的迭代。
 
 此入口是性能采样工具，执行它会真实采集并更新模型；本轮仅完成 41 项源码/AST 对照，没有启动 profile、测试、编译、训练或在线日志。未保证 profiler 与所有 Torch/CUDA/compile 组合的运行兼容性，仍需后续运行验收。export/autotune/sanity、可选 Carbs 和远程 load_id 留待后续项。
+
+
+## 剩余工具与最小运行验收（2026-10-28）
+
+本轮经用户明确授权解除静态限制，完成最小测试、当前分支 Drive 绑定编译、短程仿真、评估和离线日志检查；不做长训练。完整结果及边界见 acceptance-report.md 和 acceptance-evidence.json。历史各阶段的 static_only 结论不替代本轮运行证据。
+
+- export：FastDSAC 从可信检查点导出字节一致的 .pt，保留观测归一化、Drive/LSTM 元数据和原生权重，复用 FastDSACPolicy/eval；不创建多余环境或重算模型。已有目标文件不覆盖。浏览器的固定 C DriveNet 只有原策略布局，不能接收高斯/LSTM .bin；明确拒绝该格式，Python 评估与视频渲染可用。
+- autotune：使用已投影的原生环境 kwargs，保持 vec.num_envs，候选只保留完整同步返回的 Serial/Multiprocessing，复用原采样动作和计时方法。full_batch 默认为 False，不改变其他算法候选；此开关仅由 FastDSAC 使用并去除重复候选。无显式 reset 的异步环境 reset_times 为空时报告 0，不再对空列表计算均值。
+- sanity：继续使用原项目地图转换、逐图训练及 environment/score 清单；FastDSAC 标准评估同步指向当前 sanity 地图，num_eval_maps=1。WOSAC 需要另选有效多场景数据，不在单 sanity 图上伪造可用性；同时启用时明确拒绝。原 sanity JSON 的整数 scenario_id 在写入时转为字符串。
+- load_id：W&B 使用只读 Public API 下载 model artifact，不为下载创建或恢复远端 run。短 ID 使用 wandb_project，完整 entity/project/name:version 原样保留；要求唯一统一 .pt。Neptune 沿用原 read-only logger/download 并停止句柄。远端来源与本地路径冲突时拒绝，训练保存下载来源与已解析路径；后续评估不重复下载。线上读写本轮未执行。
+- Carbs：通过可逆的参数槽映射接原生 train/env 接口，支持各命名空间，minimize 目标转换符号；不改原优化器。映射通过小型测试；本机未装可选 carbs，未启动原生 Carbs 优化。
+- FastDSAC 导入不再强制加载仅 PPO 使用的 _C advantage kernel；PPO 构造器仍保留原依赖检查。没有用伪内核替代它。
+- WOSAC 两入口统一读取原生 91 帧时域；原默认训练 episode_length=110 不能直接当成 WOSAC 参考轨迹长度。计分函数、最后场景丢弃、场景均值/标准差及七个面板字段保持原语义。无有效场景时显式报错，不记录整组 NaN；单个有效场景的样本标准差仍为原生 NaN。标准评估无完成回合时也明确报错，避免空列表越界或伪造指标。
+- eval.num_eval_maps 新增可配置入口，默认仍为原值 200，PPO/FastDSAC 共用。最小验收只用一张标准评估测试图。
+
+W&B 只读 API 依据：https://docs.wandb.ai/ref/python/public-api/api/ 。

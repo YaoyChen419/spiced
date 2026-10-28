@@ -69,11 +69,9 @@ def _configuration(env_name, full_args):
         raise pufferlib.APIUsageError("This baseline supports native reward_normalization=False; masked reward statistics need a separate contract")
     if "LOCAL_RANK" in os.environ:
         raise pufferlib.APIUsageError("FastDSAC currently supports single-device training")
-    if full_args.get("load_id"):
-        raise pufferlib.APIUsageError("Download the artifact first and provide a local checkpoint path")
     if (full_args.get("wandb") or args.use_wandb) and full_args.get("neptune"):
         raise pufferlib.APIUsageError("Select only one external logger")
-    checkpoint_path = (resolve_path(full_args) if args.checkpoint_path or full_args.get("load_model_path") else None)
+    checkpoint_path = (resolve_path(full_args) if args.checkpoint_path or full_args.get("load_model_path") or full_args.get("load_id") else None)
     checkpoint = read_checkpoint(checkpoint_path) if checkpoint_path else None
     if checkpoint is not None:
         if full_args.get("fastdsac_load_mode", "weights") == "resume" and projection["requires_full_masks"]:
@@ -91,6 +89,10 @@ def _configuration(env_name, full_args):
     if checkpoint is not None:
         validate_selection(network, {"architecture": checkpoint["architecture"]})
     config = copy.deepcopy(full_args)
+    if full_args.get("load_id"):
+        config["fastdsac_source_artifact"] = full_args["load_id"]
+        config["load_model_path"] = checkpoint_path
+        config["load_id"] = None
     config["fastdsac_network"] = network
     config["fastdsac_replay_spec"] = replay_configuration(config, checkpoint)
     timeout = (checkpoint_collection_spec(checkpoint)["timeout_bootstrap"] if checkpoint is not None

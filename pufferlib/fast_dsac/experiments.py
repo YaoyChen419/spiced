@@ -139,6 +139,32 @@ def _train_trial(train_fn, env_name, trial):
         torch.set_rng_state(states[2])
 
 
+class CarbsInterface:
+    """Translate dotted platform paths to the native Carbs train/env interface."""
+    def __init__(self, space, paths, max_cost):
+        self.paths = {f"parameter_{index}": path for index, path in enumerate(paths)}
+        self.space = {}
+        for name, path in self.paths.items():
+            node = space
+            for part in path.split("."):
+                node = node[part]
+            self.space[name] = deepcopy(node)
+        goal = space["goal"]
+        if goal not in ("maximize", "minimize"):
+            raise ValueError("sweep.goal must be maximize or minimize")
+        self.sign = 1 if goal == "maximize" else -1
+        self.searcher = pufferlib.sweep.Carbs(self.space, max_suggestion_cost=max_cost)
+
+    def suggest(self, config):
+        translated = {"sweep": {"train": self.space, "env": {}}, "train": {}, "env": {}}
+        self.searcher.suggest(translated)
+        for name, path in self.paths.items():
+            _write(config, path, translated["train"][name])
+
+    def observe(self, config, score, cost):
+        return self.searcher.observe(config, self.sign * score, cost)
+
+
 def sweep(env_name, args, *, train_fn, downsample_fn):
     if not args["wandb"] and not args["neptune"]:
         raise pufferlib.APIUsageError("Sweeps require either wandb or neptune")
@@ -149,8 +175,8 @@ def sweep(env_name, args, *, train_fn, downsample_fn):
         raise pufferlib.APIUsageError("FastDSAC sweep requires an explicit nonempty search space")
     initialize_suite(template, paths)
     method = space["method"]
-    if method not in ("Random", "ParetoGenetic", "Protein"):
-        raise pufferlib.APIUsageError("FastDSAC currently supports the native Random, ParetoGenetic and Protein sweep interfaces")
+    if method not in ("Random", "ParetoGenetic", "Protein", "Carbs"):
+        raise pufferlib.APIUsageError("Unknown FastDSAC sweep method")
     points = space["downsample"]
     if type(points) is not int or points < 0:
         raise pufferlib.APIUsageError("sweep.downsample must be a nonnegative integer")
@@ -161,7 +187,8 @@ def sweep(env_name, args, *, train_fn, downsample_fn):
     random.seed(42)
     np.random.seed(42)
     torch.manual_seed(42)
-    searcher = getattr(pufferlib.sweep, method)(search_config)
+    searcher = (CarbsInterface(space, paths, template["max_suggestion_cost"]) if method == "Carbs"
+                else getattr(pufferlib.sweep, method)(search_config))
     for index in range(template["max_runs"]):
         trial = deepcopy(template)
         for path in paths:

@@ -171,7 +171,10 @@ def resolve_path(config):
         raise ValueError("Conflicting platform and native checkpoint paths")
     path = explicit or native
     if config.get("load_id"):
-        raise ValueError("Download the FastDSAC artifact first and supply its local --load-model-path")
+        if path:
+            raise ValueError("Select a local checkpoint or load_id, not both")
+        from .tools import download_checkpoint
+        path = download_checkpoint(config)
     if path == "latest":
         paths = list(Path(config["train"]["data_dir"]).glob("puffer_drive_fastdsac_*/*.pt"))
         selection = config.get("fastdsac_network")
