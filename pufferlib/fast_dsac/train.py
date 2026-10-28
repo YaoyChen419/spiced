@@ -314,10 +314,12 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             # A resumed learner cannot sample a missing historical replay pool.
             if global_step > args.learning_starts and collection_step > args.learning_starts:
                 for update_index in range(args.num_updates):
+                    update_actor = (update_index % args.policy_frequency == 1 if args.num_updates > 1
+                                    else global_step % args.policy_frequency == 0)
                     if use_per:
                         if replay.segments.num_ready == 0:
                             break
-                        batch = replay.sample(global_learning_positions, beta)
+                        batch = replay.sample(global_learning_positions, beta, include_actor=update_actor)
                         last_per_sample = batch.sample
                     else:
                         batch = replay.sample(max(1, args.batch_size // args.num_envs))
@@ -336,8 +338,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                         metrics = learner.update(batch, global_step, update_index, metrics)
                     trained += batch.numel()
                     q_updates += 1
-                    if (update_index % args.policy_frequency == 1 if args.num_updates > 1
-                            else global_step % args.policy_frequency == 0):
+                    if update_actor:
                         actor_updates += 1
                         actor_samples += batch.numel()
             learner.step_schedulers()

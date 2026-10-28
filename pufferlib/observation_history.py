@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 
 import torch
-from torch.nn.utils.rnn import PackedSequence
+from torch.nn.utils.rnn import PackedSequence, pack_padded_sequence
 
 
 @dataclass(frozen=True)
@@ -13,15 +13,16 @@ class HistoryLevel:
 
 @dataclass(frozen=True)
 class HistoryChunk:
-    # Packed data contains encoder-token indices, not learned features.
-    packed: PackedSequence
+    # Dense/packed inputs contain encoder-token indices, not learned features.
+    packed: PackedSequence | torch.Tensor
     parents: torch.Tensor | None
 
 
 @dataclass(frozen=True)
 class HistorySequencePlan:
     chunks: tuple[HistoryChunk, ...]
-    restore: torch.Tensor
+    # Direct sequence outputs already have their final query-index order.
+    restore: torch.Tensor | None
 
 
 @torch.no_grad()
@@ -89,7 +90,86 @@ class ObservationHistory:
 
     @property
     def num_nodes(self):
+        if not self.levels:
+            inputs = self.sequence_plan.chunks[0].packed
+            return inputs.data.numel() if isinstance(inputs, PackedSequence) else inputs.numel()
         return sum(level.tokens.numel() for level in self.levels)
+
+
+@torch.no_grad()
+def segment_histories(observations, paths, path_lengths, current_rows, current_times,
+                      successor_rows, successor_times, *, include_actor=True):
+    """Direct sequence layouts for PER segments and zero-state reset roots.
+
+    The caller guarantees each base segment has a distinct root and no internal
+    memory reset. Extra paths contain only one reset-root observation. Therefore
+    equal first tokens identify equal prefixes; true final-observation forks
+    must use observation_history instead. No parent tree is built or transferred.
+    """
+    device, width = paths.device, paths.shape[1]
+    roots, groups = torch.unique(paths[:, 0], sorted=True, return_inverse=True)
+    # Reset roots may alias the next sampled segment's zero-state first token.
+    # Choose the longest available representative, never a padded reset path.
+    available = torch.zeros(roots.numel(), dtype=torch.long, device=device)
+    available.scatter_reduce_(0, groups, path_lengths, reduce="amax", include_self=True)
+    row_ids = torch.arange(paths.shape[0], device=device)
+    representatives = torch.full_like(available, paths.shape[0])
+    representatives.scatter_reduce_(0, groups,
+        torch.where(path_lengths == available[groups], row_ids, paths.shape[0]),
+        reduce="amin", include_self=True)
+    root_paths = paths[representatives]
+    current_groups, successor_groups = groups[current_rows], groups[successor_rows]
+    lengths = torch.zeros((roots.numel(), 2), dtype=torch.long, device=device)
+    lengths[:, 0].scatter_reduce_(0, current_groups, current_times + 1, reduce="amax", include_self=True)
+    lengths[:, 1].scatter_reduce_(0, successor_groups, successor_times + 1, reduce="amax", include_self=True)
+    # One compact lengths transfer, as in FastTD3. CPU tensor operations pack
+    # whole rows; there is no Python loop over history nodes or time levels.
+    lengths_cpu = lengths.cpu()
+    positions = torch.arange(root_paths.numel(), device="cpu").reshape_as(root_paths)
+
+    def build(role_lengths):
+        active = (role_lengths > 0).nonzero().flatten()
+        selected_lengths = role_lengths[active]
+        dense = bool((selected_lengths == selected_lengths[0]).all())
+        if dense:
+            layout = positions[active, :int(selected_lengths[0])].to(device=device)
+            node_ids = layout.flatten()
+        else:
+            layout = pack_padded_sequence(positions[active], selected_lengths,
+                                          batch_first=True, enforce_sorted=False).to(device=device)
+            node_ids = layout.data
+        tokens, inverse = torch.unique(root_paths.flatten()[node_ids], sorted=True, return_inverse=True)
+        inputs = inverse.reshape_as(layout) if dense else layout._replace(data=inverse)
+        order = torch.arange(node_ids.numel(), device=device)
+        plan = HistorySequencePlan((HistoryChunk(inputs, None),), None)
+        history = ObservationHistory(observations, tokens, (), plan)
+        lookup = torch.full((root_paths.numel(),), -1, dtype=torch.long, device=device)
+        lookup[node_ids] = order
+        return history, lookup
+
+    current, current_lookup = build(lengths_cpu[:, 0])
+    if torch.equal(lengths_cpu[:, 0], lengths_cpu[:, 1]):
+        successor, successor_lookup = current, current_lookup
+    else:
+        successor, successor_lookup = build(lengths_cpu[:, 1])
+    current_queries = current_groups * width + current_times
+    successor_queries = successor_groups * width + successor_times
+    current_indices = current_lookup[current_queries]
+    successor_indices = successor_lookup[successor_queries]
+    if include_actor:
+        union_lengths = lengths_cpu.amax(dim=1)
+        if torch.equal(union_lengths, lengths_cpu[:, 1]):
+            actor, actor_lookup = successor, successor_lookup
+        elif torch.equal(union_lengths, lengths_cpu[:, 0]):
+            actor, actor_lookup = current, current_lookup
+        else:
+            actor, actor_lookup = build(union_lengths)
+        actor_current = actor_lookup[current_queries]
+        actor_successor = actor_lookup[successor_queries]
+    else:
+        # prepare_actor uses successor_history only on Critic-only iterations.
+        actor, actor_current, actor_successor = successor, None, None
+    return current, current_indices, successor, successor_indices, actor, actor_current, actor_successor
 
 
 @torch.no_grad()

@@ -85,9 +85,15 @@ class ObservationMemory(nn.Module):
             state = None if chunk.parents is None else (
                 torch.cat(hidden, dim=1).index_select(1, chunk.parents),
                 torch.cat(cells, dim=1).index_select(1, chunk.parents))
-            inputs = chunk.packed._replace(data=embedded[chunk.packed.data])
-            output, (h, c) = self.lstm(inputs, state)
-            outputs.append(output.data)
+            if isinstance(chunk.packed, PackedSequence):
+                inputs = chunk.packed._replace(data=embedded[chunk.packed.data])
+                output, (h, c) = self.lstm(inputs, state)
+                outputs.append(output.data)
+            else:
+                output, (h, c) = self.lstm(embedded[chunk.packed], state)
+                outputs.append(output.flatten(0, 1))
             hidden.append(h)
             cells.append(c)
+        if plan.restore is None:
+            return outputs[0]
         return torch.cat(outputs, dim=0)[plan.restore]

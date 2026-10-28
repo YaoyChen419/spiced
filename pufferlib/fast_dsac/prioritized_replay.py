@@ -9,7 +9,7 @@ import torch
 from tensordict import TensorDict
 
 import pufferlib
-from pufferlib.observation_history import ObservationHistory, observation_history, history_view
+from pufferlib.observation_history import ObservationHistory, observation_history, history_view, segment_histories
 from .prioritized_segments import PrioritizedSegments, SegmentSample
 from .replay_adapter import DriveReplay
 from .recurrent_replay import RecurrentBatch, RecurrentReplay
@@ -57,7 +57,7 @@ class _PrioritizedSampling:
         }, batch_size=[agents.numel()], device=self.device)
 
     @torch.no_grad()
-    def sample(self, learning_positions, beta=None):
+    def sample(self, learning_positions, beta=None, *, include_actor=True):
         # The training caller skips when num_ready==0. There is one PER draw,
         # with no post-draw filtering, refill, or change to its probability.
         sample = self.segments.sample(learning_positions, beta)
@@ -83,7 +83,7 @@ class _PrioritizedSampling:
         if isinstance(self, RecurrentReplay):
             (current, current_indices, successor, successor_indices, actor_history,
              actor_current_indices, actor_successor_indices) = self._histories(
-                unique_data, agents, starts, rows, times, lookup, slots)
+                unique_data, agents, starts, rows, times, lookup, slots, include_actor=include_actor)
         else:
             unique_data["observations"] = self.observations[agents[rows], slots[rows, times]]
             current = successor = current_indices = successor_indices = None
@@ -122,8 +122,8 @@ class _PrioritizedSampling:
         # amax reduction. Its session/generation guards run once in update().
         self.segments.update(batch.sample, scores, mask)
 
-    def _histories(self, data, agents, starts, rows, times, lookup, slots):
-        """Build raw token trees once per unique segment, including target forks.
+    def _histories(self, data, agents, starts, rows, times, lookup, slots, *, include_actor=True):
+        """Build direct BPTT sequences, retaining trees only for genuine target forks.
 
         PER length equals BPTT, and completed recurrent segments start at a BPTT
         boundary. Ownership invalidation therefore protects the entire prefix.
@@ -174,6 +174,18 @@ class _PrioritizedSampling:
         successor_times = torch.where(terminal | proxy, times, times + 1)
         successor_times[reset] = 0
         data["observations"] = observations[base_paths[rows, times]]
+        if self.timeout_bootstrap == "ppo_proxy" or not final.any().item():
+            result = segment_histories(observations, paths, torch.cat((base_lengths, fork_lengths)),
+                rows, times, successor_rows, successor_times, include_actor=include_actor)
+            current, _, successor, _, actor, _, _ = result
+            self.last_actor_tokens = actor.num_nodes if include_actor else 0
+            self.last_actor_observations = actor.observation_indices.numel() if include_actor else 0
+            self.last_current_tokens, self.last_successor_tokens = current.num_nodes, successor.num_nodes
+            self.last_current_observations = current.observation_indices.numel()
+            self.last_successor_observations = successor.observation_indices.numel()
+            return result
+        # True final-observation branches retain the general shared-prefix tree;
+        # keep their pre-reset memory and differentiable prefix exactly as before.
         # One tree for the unchanged Actor's current+target features; Q roles
         # prune views of this topology without redoing prefix deduplication.
         actor_history, actor_indices = observation_history(
