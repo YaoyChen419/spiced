@@ -5,7 +5,8 @@
 | 参数 | 值与配置区 |
 |---|---|
 | seed / 总预算 | train：42 / 200亿 agentstep |
-| 批次结束 | fastdsac_adapter：ceil，按首个达到预算的完整向量结束 |
+| 批次结束 | fastdsac_adapter：ceil，按累计 N 个 agent 槽的逻辑步结束；N为总agent数 |
+| Worker 返回 | vec：8 个 worker，每次返回 4 个；按稳定 ID 配对待完成动作 |
 | Drive / LSTM | policy：64→256；rnn：256→256 |
 | BPTT / 采集窗口 | train：32 / 524288 |
 | Actor | 原生双头256→128→3，actor_hidden_dim字段仍512；没有额外512宽前置层 |
@@ -23,7 +24,7 @@
 | KL/anchor | 不加入，lambda=0 |
 | 其余算法参数 | INI按原生默认声明：学习率3e-4、gamma .99、tau .1、AdamW weight_decay .1、BF16及reduce-overhead编译等 |
 
-UTD维持每向量步2次Q更新。按样本量口径，名义稳态为 `num_updates × N*max(1,floor(batch_size/N)) / N`；N=8192时为8，原生默认N=128时为512。没有加入参考FastTD3分支的额外65536 agentstep学习间隔。实际比值仍受有效位置、warmup和实际N影响。
+UTD维持每累计N个接收槽2次Q更新，不随worker返回批次减半而翻倍。按样本量口径，名义稳态为 `num_updates × N*max(1,floor(batch_size/N)) / N`；N=8192时为8，原生默认N=128时为512。没有加入参考FastTD3分支的额外65536 agentstep学习间隔。实际比值仍受有效位置、warmup和实际N影响。
 
 正常启动：`python -m pufferlib.pufferl train puffer_drive --agent fastdsac`。map_dir、设备、W&B等可通过原项目CLI覆盖。可选快捷方式 `bash scripts/train_fastdsac_spiced.sh` 不再存储参数。
 

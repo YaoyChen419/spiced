@@ -4,6 +4,9 @@ Draws and gathers follow upstream SimpleReplayBuffer.sample; only platform
 placeholder rows are removed before the unchanged learner consumes the batch.
 See the adjacent LICENSE for the native replay's retained notices.
 """
+import copy
+
+import numpy as np
 import torch
 from tensordict import TensorDict
 
@@ -16,6 +19,81 @@ class DriveReplay(SimpleReplayBuffer):
                          n_steps=1, gamma=gamma, device=device)
         self.valid = torch.zeros((num_agents, buffer_size), dtype=torch.bool, device=device)
         self.last_sampled = 0
+        self.worker_views = None
+        self.is_worker_view = False
+
+    def partition_workers(self, agents_per_worker):
+        """Reuse native per-agent rings through worker-local views, without copies.
+
+        Global sampling/priority feedback still see one pool. Only writes and
+        recurrent clocks are worker-local, as in the FastTD3 integration.
+        """
+        if (self.ptr or self.worker_views is not None or type(agents_per_worker) is not int
+                or agents_per_worker <= 0 or self.n_env % agents_per_worker):
+            raise ValueError("Partition an empty replay into complete worker groups")
+        self.agents_per_worker = agents_per_worker
+        workers = self.n_env // agents_per_worker
+        clock_fields = ("collection_steps", "memory_windows", "memory_positions", "memory_ends")
+        for name in clock_fields:
+            if hasattr(self, name):
+                value = getattr(self, name)
+                setattr(self, name, value.expand(workers, -1).clone())
+        self.worker_views = []
+        raw_fields = ("observations", "actions", "rewards", "dones", "truncations", "next_observations", "valid")
+        for worker in range(workers):
+            view = copy.copy(self)
+            view.worker_views = None
+            view.is_worker_view = True
+            view.n_env = agents_per_worker
+            region = slice(worker * agents_per_worker, (worker + 1) * agents_per_worker)
+            for name in raw_fields:
+                setattr(view, name, getattr(self, name)[region])
+            for name in clock_fields:
+                if hasattr(self, name):
+                    setattr(view, name, getattr(self, name)[worker])
+            if hasattr(self, "segments"):
+                view.segments = copy.copy(self.segments)
+                view.segments.num_agents = agents_per_worker
+                for name in ("mass", "ready", "segment_lengths", "generations", "owners",
+                             "starts", "lengths", "learning_counts"):
+                    setattr(view.segments, name, getattr(self.segments, name)[region])
+                view.segments.agents = self.segments.agents[:agents_per_worker]
+            self.worker_views.append(view)
+
+    @torch.no_grad()
+    def extend_workers(self, data, valid, ids):
+        """Write only arrived worker transitions; never synthesize missing rows."""
+        if self.worker_views is None:
+            raise ValueError("Worker replay views must be initialized before partial writes")
+        width = self.agents_per_worker
+        groups = np.asarray(ids).reshape(-1, width)
+        workers = groups[:, 0] // width
+        expected = workers[:, None] * width + np.arange(width)
+        if (not np.array_equal(groups, expected) or np.unique(workers).size != workers.size
+                or np.any((workers < 0) | (workers >= len(self.worker_views)))
+                or data.numel() != len(ids) or valid.shape != (len(ids),)):
+            raise ValueError("Replay writes require complete unique stable-ID worker groups")
+        membership_changed = False
+        for row, worker in enumerate(workers):
+            view = self.worker_views[int(worker)]
+            region = slice(row * width, (row + 1) * width)
+            before = ((view.segments.num_ready, view.segments.expired_segments)
+                      if hasattr(self, "segments") else None)
+            view.extend(data[region], valid[region])
+            if before is not None:
+                membership_changed |= before != (view.segments.num_ready, view.segments.expired_segments)
+        self.ptr = max(view.ptr for view in self.worker_views)
+        if hasattr(self, "segments"):
+            self.segments.num_ready = sum(view.segments.num_ready for view in self.worker_views)
+            self.segments.expired_segments = sum(view.segments.expired_segments for view in self.worker_views)
+            if membership_changed:
+                self.segments.candidates = None
+
+    def clock_at(self, field, agents, slots):
+        storage = getattr(self, field)
+        if self.worker_views is None:
+            return storage[slots]
+        return storage[agents // self.agents_per_worker, slots]
 
     @torch.no_grad()
     def extend(self, data, valid):
@@ -25,9 +103,16 @@ class DriveReplay(SimpleReplayBuffer):
 
     @torch.no_grad()
     def sample(self, batch_size, *, return_locations=False):
-        indices = torch.randint(
-            0, min(self.buffer_size, self.ptr), (self.n_env, batch_size), device=self.device,
-        )
+        if self.worker_views is None:
+            indices = torch.randint(
+                0, min(self.buffer_size, self.ptr), (self.n_env, batch_size), device=self.device,
+            )
+        else:
+            # Equal native proposals per agent, with each worker's own ring bound.
+            # Empty rings contain only invalid rows and contribute no loss.
+            indices = torch.cat([torch.randint(
+                0, max(1, min(self.buffer_size, view.ptr)), (view.n_env, batch_size), device=self.device)
+                for view in self.worker_views])
         obs_indices = indices.unsqueeze(-1).expand(-1, -1, self.n_obs)
         act_indices = indices.unsqueeze(-1).expand(-1, -1, self.n_act)
         observations = torch.gather(self.observations, 1, obs_indices).reshape(self.n_env * batch_size, self.n_obs)

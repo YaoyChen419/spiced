@@ -1,6 +1,6 @@
 """Minimal SPiCED training dispatch for the unchanged native FastDSAC learner.
 
-This native baseline uses complete vector steps. Checkpoints and evaluation are
+Native update clocks count total-agent slot budgets over partial worker returns. Checkpoints and evaluation are
 platform lifecycle adapters; the learner and network computations stay upstream.
 """
 import copy
@@ -121,7 +121,6 @@ def _configuration(env_name, full_args):
     config["train"]["use_rnn"] = network == "drive_lstm"
     env.update(action_type="continuous", uses_memory=False, memory_size=0,
                capture_transitions=True, reg_mode="None")
-    config["vec"]["batch_size"] = config["vec"]["num_envs"]
     config["vec"]["seed"] = args.seed
     args.env_name = env_name
     device = torch.device(config["train"]["device"])
@@ -170,34 +169,34 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
         if config["fastdsac_network"] != "native_mlp":
             encoder_config = drive_encoder_config(vecenv.driver_env,
                 input_size=config["policy"]["input_size"], hidden_size=config["policy"]["hidden_size"])
-        if recurrent and memory_config["memory_window_agent_steps"] < args.num_envs * memory_config["sequence_length"]:
-            raise ValueError("The full-vector memory window must fit one complete BPTT row per agent")
         rnn_config = recurrent_config(config, encoder_config, checkpoint) if recurrent else None
         config["fastdsac_model_spec"] = model_spec(args, transitions.n_obs, encoder_config,
                                                   recurrent=recurrent, memory_config=rnn_config)
         config["fastdsac_interface"] = {
-            "logical_step": "one complete vector return",
-            "receive_agents": args.num_envs,
-            "batch_size_projection": "vec.batch_size = vec.num_envs",
+            "logical_step": "total-agent received-slot budget; no all-worker ID barrier",
+            "receive_agents": transitions.receive_agents,
+            "receives_per_logical_step": transitions.receives_per_step,
+            "batch_size_projection": "preserve SPiCED vec.batch_size",
             "source_vector_batch_size": full_args["vec"].get("batch_size"),
             "effective_vector_batch_size": config["vec"]["batch_size"],
             "checkpoint_restart": "learner state; simulator reset, zero memory and replay warmup",
             "collection_spec": memory_config,
             "eval_policy_mode": config.get("fastdsac_eval_mode", "stochastic"),
-            "lifecycle_interval_unit": "complete vector iterations; zero disables periodic calls",
+            "lifecycle_interval_unit": "total-agent received-slot budgets; zero disables periodic calls",
             "reward": "SPiCED clip[-1,1] then native normalization",
             "replay_storage_bytes": args.num_envs * args.buffer_size * (
                 4 * (2 * transitions.n_obs + transitions.n_act + 1) + 8 + 8 + 1
             ),
         }
         if recurrent:
-            config["fastdsac_interface"]["replay_storage_bytes"] += args.buffer_size * 25
+            config["fastdsac_interface"]["replay_storage_bytes"] += (
+                args.buffer_size * 25 * (args.num_envs // transitions.agents_per_worker))
         if use_per:
             config["fastdsac_interface"].update(
                 per_nominal_learning_positions=global_learning_positions,
                 per_nominal_segment_draws=global_learning_positions // replay_config["per_sequence_length"],
-                per_metadata_tensor_bytes=args.num_envs * args.buffer_size * (
-                    29 + (8 if replay_config["per_alpha"] > 0 else 0)) + args.num_envs * 32 + 4)
+                per_metadata_tensor_bytes_upper_bound=args.num_envs * args.buffer_size * (
+                    29 + (16 if replay_config["per_alpha"] > 0 else 8)) + args.num_envs * 32 + 4)
         print(json.dumps({key: config[key] for key in
                           ("fastdsac_requested", "fastdsac_effective", "fastdsac_model_spec", "fastdsac_replay_spec", "fastdsac_platform_projection", "fastdsac_interface", "env", "vec")}, indent=2))
         learner = build_fastdsac(args, transitions.n_obs, transitions.n_act, device,
@@ -221,6 +220,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             replay = replay_type(args.num_envs, args.buffer_size, transitions.n_obs,
                                  transitions.n_act, args.gamma, device,
                                  **({**per_kwargs, "timeout_bootstrap": memory_config["timeout_bootstrap"]} if use_per else {}))
+        replay.partition_workers(transitions.agents_per_worker)
         observations = (collector.reset(args.seed) if recurrent else transitions.reset(args.seed))
         start_step, counters = 0, {}
         if checkpoint is not None:
@@ -269,39 +269,43 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
         for collection_step, global_step in enumerate(range(start_step, args.total_timesteps)):
             mark_step()
             profile("eval", global_step)
-            if recurrent:
-                with autocast(device_type=learner.amp_device_type,
-                              dtype=learner.amp_dtype, enabled=learner.amp_enabled):
-                    data, valid = collector.step(learner.policy)
-            else:
-                active = torch.as_tensor(np.flatnonzero(transitions.active), device=device)
-                actions = torch.zeros((args.num_envs, transitions.n_act), device=device)
-                if active.numel():
-                    with torch.no_grad(), autocast(device_type=learner.amp_device_type,
-                                                   dtype=learner.amp_dtype, enabled=learner.amp_enabled):
-                        norm_obs = learner.normalize_obs(observations[active])
-                        proposals, _ = learner.policy(obs=norm_obs)
-                        actions[active] = proposals.float()
-                data, valid = transitions.step(actions)
-                if memory_config["timeout_bootstrap"] == "ppo_proxy":
-                    timeout = data["next"]["truncations"].bool()
-                    data["next"]["observations"] = torch.where(
-                        timeout[:, None], data["observations"], data["next"]["observations"])
-            replay.extend(data, valid)
-            observations = transitions.observations
-            if config["fastdsac_platform_projection"]["requires_full_masks"] and not transitions.masks.all():
-                raise pufferlib.APIUsageError("Platform agent-unit budget/period projection requires every received mask to be valid")
-            agent_steps += int(transitions.masks.sum())
-            received += args.num_envs
-            valid_received += int(valid.sum().item())
-            for info in transitions.last_environment_infos:
-                for key, value in pufferlib.unroll_nested_dict(info):
-                    if isinstance(value, (list, tuple, np.ndarray)):
-                        values = np.asarray(value)
-                        if np.issubdtype(values.dtype, np.number) or values.dtype == np.bool_:
-                            environment_stats[key].extend(values.reshape(-1).tolist())
-                    elif isinstance(value, (int, float, np.number)):
-                        environment_stats[key].append(float(value))
+            # Match native SPiCED recv/send batches. Each returned group is
+            # paired with its own outstanding action before the next inference.
+            # Keep the original update/LR/beta budgets per N received slots.
+            for _ in range(transitions.receives_per_step):
+                if recurrent:
+                    with autocast(device_type=learner.amp_device_type,
+                                  dtype=learner.amp_dtype, enabled=learner.amp_enabled):
+                        data, valid = collector.step(learner.policy)
+                else:
+                    active = torch.as_tensor(np.flatnonzero(transitions.active), device=device)
+                    actions = torch.zeros((transitions.receive_agents, transitions.n_act), device=device)
+                    if active.numel():
+                        with torch.no_grad(), autocast(device_type=learner.amp_device_type,
+                                                       dtype=learner.amp_dtype, enabled=learner.amp_enabled):
+                            norm_obs = learner.normalize_obs(observations[active])
+                            proposals, _ = learner.policy(obs=norm_obs)
+                            actions[active] = proposals.float()
+                    data, valid = transitions.step(actions)
+                    if memory_config["timeout_bootstrap"] == "ppo_proxy":
+                        timeout = data["next"]["truncations"].bool()
+                        data["next"]["observations"] = torch.where(
+                            timeout[:, None], data["observations"], data["next"]["observations"])
+                replay.extend_workers(data, valid, transitions.transition_ids)
+                observations = transitions.observations
+                if config["fastdsac_platform_projection"]["requires_full_masks"] and not transitions.masks.all():
+                    raise pufferlib.APIUsageError("Platform agent-unit budget/period projection requires every received mask to be valid")
+                agent_steps += int(transitions.masks.sum())
+                received += transitions.receive_agents
+                valid_received += int(valid.sum().item())
+                for info in transitions.last_environment_infos:
+                    for key, value in pufferlib.unroll_nested_dict(info):
+                        if isinstance(value, (list, tuple, np.ndarray)):
+                            values = np.asarray(value)
+                            if np.issubdtype(values.dtype, np.number) or values.dtype == np.bool_:
+                                environment_stats[key].extend(values.reshape(-1).tolist())
+                        elif isinstance(value, (int, float, np.number)):
+                            environment_stats[key].append(float(value))
             profile("train", global_step)
             metrics = None
             last_per_sample = None

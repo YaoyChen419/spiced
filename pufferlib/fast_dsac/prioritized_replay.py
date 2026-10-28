@@ -132,7 +132,7 @@ class _PrioritizedSampling:
         """
         length = self.segments.length
         dones, timeouts = data["next"]["dones"].bool(), data["next"]["truncations"].bool()
-        memory_end = self.memory_ends[slots[rows, times]]
+        memory_end = self.clock_at("memory_ends", agents[rows], slots[rows, times])
         terminal = dones & ~timeouts
         proxy = timeouts if self.timeout_bootstrap == "ppo_proxy" else torch.zeros_like(timeouts)
         reset = memory_end & ~dones

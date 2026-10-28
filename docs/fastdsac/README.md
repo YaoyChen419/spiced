@@ -13,7 +13,7 @@ python -m pufferlib.pufferl train puffer_drive --agent fastdsac
 - `[env] [vec] [policy] [rnn] [train] [eval]`：复用原 SPiCED 环境、组件与平台设置。
 - `[fastdsac]`：原生算法参数与用户批准的覆盖值。
 - `[fastdsac_per]`：PER 参数。
-- `[fastdsac_adapter]`：架构选择、平台单位映射和完整向量取整规则。
+- `[fastdsac_adapter]`：架构选择、平台单位映射和总 agent 槽预算取整规则。
 
 仅选择 FastDSAC 时才读取后三个专属区；PPO 的配置及算法行为不受影响。`config.py` 继续保留原生 BaseArgs，日常调参无需改算法源文件。
 

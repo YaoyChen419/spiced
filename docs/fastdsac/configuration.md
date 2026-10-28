@@ -10,7 +10,7 @@
 | eval | 原平台评估、视频、WOSAC 及指标 |
 | fastdsac | 原生算法学习参数；保留用户批准的覆盖 |
 | fastdsac_per | PER 优先级及 IS 权重 |
-| fastdsac_adapter | 选择 drive_lstm，映射平台字段，按完整向量结束 |
+| fastdsac_adapter | 选择 drive_lstm，映射平台字段，按总 agent 槽预算结束 |
 
 PPO 仍读取原配置区，忽略 FastDSAC 专属区。FastDSAC 不自动接收 PPO 的 optimizer、GAE、clip、熵系数、学习率等设置。只有 adapter.platform_keys 列出的通用字段以及显式 CLI 映射进入原生参数；避免同名字段含义混淆。
 
@@ -26,7 +26,7 @@ INI 默认值单独记录在 `_fastdsac_defaults`、`_fastdsac_per_defaults`、`
 
 ## 单位与组件规则
 
-- train.total_timesteps：agentstep；fastdsac 原生 total_timesteps：完整向量迭代。平台 `ceil` 取整保留完整批次并记录越界步数；外部原生预算不换单位。
+- train.total_timesteps：agentstep；fastdsac 原生 total_timesteps：累计 N 个接收槽的逻辑步，N为总agent数。平台 `ceil` 取整保留完整逻辑步并记录越界步数；外部原生预算不换单位。
 - train.batch_size：采集记忆/周期换算窗口；fastdsac.batch_size：学习 batch，不能混用。
 - 共享 Drive 64→256、LSTM256、BPTT32；Actor保留256→128→3双高斯头。架构/恢复检查集中在 settings.py，不改模型内部公式。
 - 学习 batch 继续按原生 N*K 生成并执行既有 PER 整除检查；不自动补样本或改采样概率。
@@ -34,6 +34,26 @@ INI 默认值单独记录在 `_fastdsac_defaults`、`_fastdsac_per_defaults`、`
 - sweep/controlled_exp 继续使用项目 INI 的相应配置区，也保留可选实验空间 JSON。搜索空间仍必须使用当前算法实际支持的参数，原 PPO 专用默认轴不会被偷偷转成 FastDSAC 参数或自动展开新实验。
 
 完整学习、回放、记忆、日志及评估语义见保留的历史合同与 logging-contract.md；这些内容没有因入口归并而重写。
+
+## Worker 返回接口更新
+
+训练保留 SPiCED 的 `vec.num_workers=8`、`vec.batch_size=4`，不再强制每次返回全部 worker。
+每次收到 4 个 worker 后，按稳定 agent ID 配对其此前发出的动作与观测；
+首次 reset 返回且尚无对应动作的行不写入 replay。下一次动作仅针对当前收到的 worker。
+各 worker 复用同一个原始回放池的切片，独立推进环形指针、BPTT 时钟和 PER 段；
+PER 仍对所有 worker 的有效段统一抽样，保持优先级与 IS 规则。
+
+原生 `num_envs=N` 仍为总 agent 数。每累计收到 N 个 agent 槽执行一次原生训练块，
+不要求这 N 个槽来自全部不同 worker；默认对应两次 4-worker 返回。
+每块仍为 2 次 Q 更新，学习 batch、Actor/alpha 延迟、warmup、scheduler、beta、
+生命周期周期和总预算沿用原有 N 槽单位，避免把接收次数翻倍变成 UTD 翻倍。
+日志横轴仍按每次实际返回的 mask 累加。
+
+记忆窗口按完成的 worker BPTT 行累计，达到平台阈值后清零 h/c；
+迟到 worker 的最后一个待完成动作仍归属旧窗口，在收到该动作结果后才关闭其旧段。
+因此窗口末尾允许短段，不能把旧动作写入新窗口。历史合同中的“仅完整向量返回”限制
+由本节替代；网络、算法损失、终止与超时 bootstrap 规则不变。
+本轮只做静态审查，未运行测试、编译或训练，异步运行与吞吐尚未验证。
 
 ## 循环训练执行整改
 

@@ -66,11 +66,13 @@ class RecurrentReplay(DriveReplay):
         step, window, position, ends, mode = metadata[0].cpu().tolist()
         if mode != int(self.timeout_bootstrap == "final_observation"):
             raise pufferlib.APIUsageError("Collector and replay timeout bootstrap modes differ")
-        expected_window, expected_position = (0, 0) if self._previous is None else (
+        expected_window, expected_position = ((window if self.is_worker_view else 0), 0) if self._previous is None else (
             self._previous[0] + int(self._previous[2]), 0 if self._previous[2] else self._previous[1] + 1)
         if step != self.ptr or (window, position) != (expected_window, expected_position):
             raise pufferlib.APIUsageError("Recurrent replay clock is discontinuous; reset collection and replay together")
-        if ends and (position + 1) % self.sequence_length:
+        # A global PPO window can close a lagging worker's partial BPTT row.
+        # That worker's final outstanding transition marks the short segment.
+        if not self.is_worker_view and ends and (position + 1) % self.sequence_length:
             raise pufferlib.APIUsageError("Memory windows must end after completed BPTT rows")
         slot = self.ptr % self.buffer_size
         super().extend(data, valid)
@@ -90,11 +92,11 @@ class RecurrentReplay(DriveReplay):
         count = agents.numel()
         offsets = torch.arange(self.sequence_length, device=self.device)[None, :]
         rows, times = (offsets < lengths[:, None]).nonzero(as_tuple=True)
-        keys = torch.stack((agents[rows], self.collection_steps[history_slots[rows, times]],
+        keys = torch.stack((agents[rows], self.clock_at("collection_steps", agents[rows], history_slots[rows, times]),
                             torch.zeros_like(rows)), dim=1)
         tail_rows = (~same_prefix).nonzero().flatten()
         final = data["next"]["truncations"][tail_rows].bool()
-        tail_keys = torch.stack((agents[tail_rows], self.collection_steps[slots[tail_rows]] + 1,
+        tail_keys = torch.stack((agents[tail_rows], self.clock_at("collection_steps", agents[tail_rows], slots[tail_rows]) + 1,
                                 final.long()), dim=1)
         # Deduplicate identities before reading the raw replay; final observations
         # remain distinct from the next scene's reset observations.
@@ -133,18 +135,18 @@ class RecurrentReplay(DriveReplay):
         if data.numel() == 0:
             return self._empty(data)
         agents, slots = locations.unbind(1)
-        steps = self.collection_steps[slots]
-        windows = self.memory_windows[slots]
-        positions = self.memory_positions[slots]
+        steps = self.clock_at("collection_steps", agents, slots)
+        windows = self.clock_at("memory_windows", agents, slots)
+        positions = self.clock_at("memory_positions", agents, slots)
         lengths = positions.remainder(self.sequence_length) + 1
         offsets = torch.arange(self.sequence_length, device=self.device)[None, :]
         expected_steps = steps[:, None] - lengths[:, None] + 1 + offsets
         history_slots = expected_steps.remainder(self.buffer_size)
         required = offsets < lengths[:, None]
-        complete = ((self.collection_steps[history_slots] == expected_steps)
-                    & (self.memory_windows[history_slots] == windows[:, None])
-                    & (self.memory_positions[history_slots] == positions[:, None] - lengths[:, None] + 1 + offsets)
-                    & (~self.memory_ends[history_slots] | (offsets == lengths[:, None] - 1)))
+        complete = ((self.clock_at("collection_steps", agents[:, None], history_slots) == expected_steps)
+                    & (self.clock_at("memory_windows", agents[:, None], history_slots) == windows[:, None])
+                    & (self.clock_at("memory_positions", agents[:, None], history_slots) == positions[:, None] - lengths[:, None] + 1 + offsets)
+                    & (~self.clock_at("memory_ends", agents[:, None], history_slots) | (offsets == lengths[:, None] - 1)))
         complete = (complete | ~required).all(dim=1)
         data = data[complete]
         agents, slots, lengths = agents[complete], slots[complete], lengths[complete]
@@ -159,7 +161,7 @@ class RecurrentReplay(DriveReplay):
         # Terminal targets are unused; a safe current prefix avoids invalid successor context.
         same_prefix = terminal | proxy
         # Final-observation timeouts keep old history even at a memory boundary.
-        reset = self.memory_ends[slots] & ~dones
+        reset = self.clock_at("memory_ends", agents, slots) & ~dones
         successor_lengths = torch.where(same_prefix, lengths,
                                          torch.where(reset, torch.ones_like(lengths), lengths + 1))
         current, current_indices, successor, successor_indices, actor_plan = self._shared_histories(

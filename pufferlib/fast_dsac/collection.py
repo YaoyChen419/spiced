@@ -6,7 +6,7 @@ import pufferlib
 
 
 class DriveTransitions:
-    """Own transition data across send/recv using native full-vector logical steps."""
+    """Own outstanding actions by stable ID across native partial-worker recv."""
 
     def __init__(self, vecenv, device):
         self.vecenv = vecenv
@@ -14,19 +14,31 @@ class DriveTransitions:
         self.num_agents = vecenv.num_agents
         self.n_obs = vecenv.single_observation_space.shape[0]
         self.n_act = vecenv.single_action_space.shape[0]
-        if vecenv.agents_per_batch != self.num_agents:
-            raise pufferlib.APIUsageError("The native baseline requires full-vector batches; partial collection needs a separate schedule contract")
+        self.receive_agents = vecenv.agents_per_batch
+        self.agents_per_worker = self.num_agents // getattr(vecenv, "num_workers", 1)
+        if self.num_agents % self.receive_agents:
+            raise pufferlib.APIUsageError("Collection requires equal receive batches dividing the total agent count")
+        self.receives_per_step = self.num_agents // self.receive_agents
         if vecenv.single_action_space.dtype != np.float32 or self.n_act != 3:
             raise pufferlib.APIUsageError("FastDSAC delta_local requires a float32 continuous action space of size 3")
         if not vecenv.driver_env.capture_transitions:
             raise pufferlib.APIUsageError("Drive transition side channel must be enabled")
         self.dead = np.zeros(self.num_agents, dtype=bool)
+        self.pending = np.zeros(self.num_agents, dtype=bool)
+        self.previous_obs = torch.zeros((self.num_agents, self.n_obs), device=device)
+        self.previous_actions = torch.zeros((self.num_agents, self.n_act), device=device)
+        self.previous_valid = np.zeros(self.num_agents, dtype=bool)
 
     def _receive(self):
         observations, rewards, terminals, truncations, infos, ids, masks = self.vecenv.recv()
         ids = np.array(ids, dtype=np.int64, copy=True)
-        if not np.array_equal(np.sort(ids), np.arange(self.num_agents)):
-            raise pufferlib.APIUsageError("A logical FastDSAC step must return each agent ID exactly once")
+        if (ids.shape != (self.receive_agents,) or np.any((ids < 0) | (ids >= self.num_agents))
+                or np.unique(ids).size != ids.size):
+            raise pufferlib.APIUsageError("Worker returns require unique stable agent IDs within range")
+        groups = ids.reshape(-1, self.agents_per_worker)
+        if not np.array_equal(groups, groups[:, :1] // self.agents_per_worker * self.agents_per_worker
+                              + np.arange(self.agents_per_worker)):
+            raise pufferlib.APIUsageError("Collection requires complete ordered worker agent groups")
         # Native recv arrays can be shared views; own every tensor that survives send.
         observations = torch.as_tensor(np.array(observations, copy=True), device=self.device)
         return observations, np.array(rewards, copy=True), infos, ids, np.array(masks, dtype=bool, copy=True)
@@ -35,38 +47,45 @@ class DriveTransitions:
         self.vecenv.async_reset(seed)
         self.observations, _, _, self.ids, masks = self._receive()
         self.dead.fill(False)
+        self.pending.fill(False)
         self.masks = masks
         self.active = masks
         return self.observations
 
-    def reset_memory_window(self):
+    def reset_memory_window(self, ids=None):
         """Reset PPO-style validity bookkeeping, without resetting the C environment."""
         if not hasattr(self, "masks"):
             raise pufferlib.APIUsageError("Reset collection before starting a memory window")
-        self.dead.fill(False)
-        self.active = self.masks.copy()
+        if ids is None:
+            self.dead.fill(False)
+        else:
+            self.dead[ids] = False
+        self.active = self.masks & ~self.dead[self.ids]
 
     def step(self, policy_actions):
-        if policy_actions.shape != (self.num_agents, self.n_act):
+        if policy_actions.shape != (self.receive_agents, self.n_act):
             raise pufferlib.APIUsageError("Policy action shape differs from the current vector batch")
-        previous_obs = self.observations
-        previous_ids = self.ids
-        previous_valid = self.active.copy()
-        policy_actions = policy_actions.detach().float().clone()
+        # The stable-ID bank owns the pending action before another policy call.
+        policy_actions = policy_actions.detach().float()
+        sent = torch.as_tensor(self.ids, device=self.device)
+        self.previous_obs[sent] = self.observations
+        self.previous_actions[sent] = policy_actions
+        self.previous_valid[self.ids] = self.active
+        self.pending[self.ids] = True
         executed = np.clip(
             policy_actions.cpu().numpy(),
             self.vecenv.single_action_space.low, self.vecenv.single_action_space.high,
         )
         self.vecenv.send(executed)
         observations, rewards, infos, ids, masks = self._receive()
-        order = np.argsort(previous_ids)[ids]
-        rows = torch.as_tensor(order, device=self.device)
-        valid = previous_valid[order] & masks
-        id_to_row = np.argsort(ids)
-        terminated = np.zeros(self.num_agents, dtype=bool)
-        truncated = np.zeros(self.num_agents, dtype=bool)
-        final_valid = np.zeros(self.num_agents, dtype=bool)
-        covered = np.zeros(self.num_agents, dtype=bool)
+        ready = self.pending[ids].copy()
+        valid = self.previous_valid[ids] & masks & ready
+        id_to_row = np.full(self.num_agents, -1, dtype=np.int64)
+        id_to_row[ids] = np.arange(ids.size)
+        terminated = np.zeros(ids.size, dtype=bool)
+        truncated = np.zeros(ids.size, dtype=bool)
+        final_valid = np.zeros(ids.size, dtype=bool)
+        covered = np.zeros(ids.size, dtype=bool)
         next_observations = observations.clone()
         environment_infos = []
         for info in infos:
@@ -76,11 +95,13 @@ class DriveTransitions:
                 continue
             start, count = transition["offset"], transition["count"]
             end = start + count
-            if start < 0 or end > self.num_agents or count <= 0 or covered[start:end].any():
+            if start < 0 or end > self.num_agents or count <= 0:
                 raise pufferlib.APIUsageError("Overlapping or out-of-range Drive transition offsets")
-            covered[start:end] = True
             # Vector metadata offsets name stable agent IDs, not receive row positions.
             metadata_rows = id_to_row[start:end]
+            if (metadata_rows < 0).any() or covered[metadata_rows].any():
+                raise pufferlib.APIUsageError("Transition metadata must belong to the returned worker IDs exactly once")
+            covered[metadata_rows] = True
             terminal_flags = np.asarray(transition["terminals"], dtype=bool)
             truncation_flags = np.asarray(transition["truncations"], dtype=bool)
             if terminal_flags.shape != (count,) or truncation_flags.shape != (count,):
@@ -100,7 +121,7 @@ class DriveTransitions:
                 next_observations[torch.as_tensor(indices, device=self.device)] = torch.as_tensor(
                     final_values, device=self.device,
                 )
-        if not covered.all():
+        if not covered[ready].all():
             raise pufferlib.APIUsageError("Drive did not provide complete transition metadata")
         if np.any(valid & truncated & ~terminated & ~final_valid):
             raise pufferlib.APIUsageError("A bootstrap timeout is missing its pre-reset final observation")
@@ -109,22 +130,27 @@ class DriveTransitions:
         self.observations, self.ids = observations, ids
         self.masks = masks
         self.active = masks & ~self.dead[ids]
+        # Initial reset observations have no action/reward pair and never enter replay.
+        order = np.argsort(ids)
+        order = order[ready[order]]
+        self.transition_ids = ids[order]
+        returned = torch.as_tensor(self.transition_ids, device=self.device)
+        selected = torch.as_tensor(order, device=self.device)
         # Preserve the native bootstrap expression: true terminal wins over world reset.
         data = TensorDict({
-            "observations": previous_obs[rows],
-            "actions": policy_actions[rows],
+            "observations": self.previous_obs[returned],
+            "actions": self.previous_actions[returned],
             "next": {
-                "observations": next_observations,
-                "rewards": torch.as_tensor(rewards, device=self.device).float().clamp(-1, 1),
-                "dones": torch.as_tensor(terminated | truncated, device=self.device).long(),
-                "truncations": torch.as_tensor(truncated & ~terminated, device=self.device).long(),
+                "observations": next_observations[selected],
+                "rewards": torch.as_tensor(rewards[order], device=self.device).float().clamp(-1, 1),
+                "dones": torch.as_tensor((terminated | truncated)[order], device=self.device).long(),
+                "truncations": torch.as_tensor((truncated & ~terminated)[order], device=self.device).long(),
             },
-        }, batch_size=[self.num_agents], device=self.device)
-        # Store each row at its stable agent ID, independent of receive ordering.
-        stable = torch.as_tensor(id_to_row, device=self.device)
+        }, batch_size=[order.size], device=self.device)
+        self.pending[ids] = False
         self.last_environment_infos = environment_infos
         self.last_raw_rewards = rewards
-        return data[stable], torch.as_tensor(valid[id_to_row], device=self.device)
+        return data, torch.as_tensor(valid[order], device=self.device)
 
 
 class RecurrentCollector:
@@ -135,10 +161,9 @@ class RecurrentCollector:
         if (type(sequence_length) is not int or sequence_length <= 0
                 or type(memory_window_agent_steps) is not int or memory_window_agent_steps <= 0):
             raise pufferlib.APIUsageError("Memory row length and observation-slot window must be positive integers")
-        if transitions.vecenv.agents_per_batch != transitions.num_agents:
-            raise pufferlib.APIUsageError("Recurrent collection currently requires complete vector returns")
-        if memory_window_agent_steps < transitions.num_agents * sequence_length:
-            raise pufferlib.APIUsageError("The full-vector memory window must fit one complete BPTT row per agent")
+        if (memory_window_agent_steps < transitions.agents_per_worker * sequence_length
+                or memory_window_agent_steps % (transitions.agents_per_worker * sequence_length)):
+            raise pufferlib.APIUsageError("Memory windows must contain complete worker BPTT rows")
         if timeout_bootstrap not in ("ppo_proxy", "final_observation"):
             raise pufferlib.APIUsageError("Unknown timeout bootstrap mode")
         self.transitions = transitions
@@ -162,6 +187,14 @@ class RecurrentCollector:
         self.c.zero_()
         self.window_id = self.window_steps = self.window_slots = self.total_steps = 0
         self.last_window_slots = 0
+        workers = self.num_agents // self.transitions.agents_per_worker
+        self.worker_steps = np.zeros(workers, dtype=np.int64)
+        self.worker_windows = np.zeros(workers, dtype=np.int64)
+        self.worker_positions = np.zeros(workers, dtype=np.int64)
+        self.pending_steps = np.zeros(workers, dtype=np.int64)
+        self.pending_windows = np.zeros(workers, dtype=np.int64)
+        self.pending_positions = np.zeros(workers, dtype=np.int64)
+        self.reset_pending = np.zeros(workers, dtype=bool)
         self.ready = True
         return observations
 
@@ -173,15 +206,24 @@ class RecurrentCollector:
         state = (self.h.index_select(0, ids), self.c.index_select(0, ids))
         # All slots advance memory, including dead/invalid learning context.
         actions, next_state = policy(self.transitions.observations, state)
-        if actions.shape != (self.num_agents, self.transitions.n_act) or actions.device != self.device:
+        count = self.transitions.receive_agents
+        if actions.shape != (count, self.transitions.n_act) or actions.device != self.device:
             raise pufferlib.APIUsageError("Recurrent policy action shape/device differs from collection")
-        if len(next_state) != 2 or any(value.shape != (self.num_agents, self.hidden_size)
+        if len(next_state) != 2 or any(value.shape != (count, self.hidden_size)
                                      or value.device != self.device or not value.is_floating_point()
                                      for value in next_state):
             raise pufferlib.APIUsageError("Recurrent policy must return floating h/c with shape [agents, hidden]")
         for bank, value in zip((self.h, self.c), next_state):
             bank.index_copy_(0, ids, value.float())
-        window_id, position, collection_step = self.window_id, self.window_steps, self.total_steps
+        width = self.transitions.agents_per_worker
+        workers = self.transitions.ids[::width] // width
+        self.pending_steps[workers] = self.worker_steps[workers]
+        self.pending_windows[workers] = self.worker_windows[workers]
+        self.pending_positions[workers] = self.worker_positions[workers]
+        self.worker_steps[workers] += 1
+        self.worker_positions[workers] += 1
+        finished = self.worker_positions[workers] % self.sequence_length == 0
+        self.window_slots += int(finished.sum()) * width * self.sequence_length
         data, valid = self.transitions.step(actions)
         if self.timeout_bootstrap == "ppo_proxy":
             # Keep actual collector observations; only the TD successor uses A instead of B/C.
@@ -191,23 +233,29 @@ class RecurrentCollector:
             )
         self.total_steps += 1
         self.window_steps += 1
-        if self.window_steps % self.sequence_length == 0:
-            self.window_slots += self.num_agents * self.sequence_length
         closes_window = self.window_slots >= self.memory_window_agent_steps
-        # DriveTransitions returns stable-ID rows. Metadata describes the old action window.
-        for name, value in (("_collection_step", collection_step), ("_memory_window", window_id),
-                            ("_memory_position", position),
-                            ("_timeout_bootstrap", int(self.timeout_bootstrap == "final_observation"))):
-            data[name] = torch.full((self.num_agents,), value, dtype=torch.long, device=self.device)
-        data["_memory_end"] = torch.full((self.num_agents,), closes_window,
-                                         dtype=torch.bool, device=self.device)
         if closes_window:
             self.last_window_slots = self.window_slots
             self.h.zero_()
             self.c.zero_()
-            # The already-built transition/valid mask belongs to the old window.
-            # This clears Python bookkeeping, not the simulator's removed entities.
-            self.transitions.reset_memory_window()
+            self.reset_pending.fill(True)
             self.window_id += 1
             self.window_steps = self.window_slots = 0
+        # A late worker's outstanding transition still belongs to its old window.
+        # Close it on arrival, before that worker's next action uses zero memory.
+        transition_workers = self.transitions.transition_ids // width
+        for name, values in (("_collection_step", self.pending_steps),
+                             ("_memory_window", self.pending_windows),
+                             ("_memory_position", self.pending_positions)):
+            data[name] = torch.as_tensor(values[transition_workers].copy(), device=self.device)
+        data["_timeout_bootstrap"] = torch.full((data.numel(),),
+            int(self.timeout_bootstrap == "final_observation"), dtype=torch.long, device=self.device)
+        data["_memory_end"] = torch.as_tensor(self.reset_pending[transition_workers].copy(), device=self.device)
+        returned_workers = self.transitions.ids[::width] // width
+        reset_workers = returned_workers[self.reset_pending[returned_workers]]
+        self.worker_windows[reset_workers] += 1
+        self.worker_positions[reset_workers] = 0
+        self.reset_pending[reset_workers] = False
+        reset_ids = (reset_workers[:, None] * width + np.arange(width)).ravel()
+        self.transitions.reset_memory_window(reset_ids)
         return data, valid
