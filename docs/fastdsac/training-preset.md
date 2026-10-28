@@ -17,6 +17,8 @@
 | PER | fastdsac_per：开启；alpha=.4，beta0=.4，IS开启并退火到1 |
 | PER长度 / eps | 32 / 1e-6 |
 | 观测 / 奖励归一化 | fastdsac：False / False |
+| 梯度裁剪 | fastdsac：use_grad_norm_clipping=True，max_grad_norm=1.0；Actor、Critic和熵温度各自裁剪 |
+| 奖励裁剪 | 原SPiCED的单步clip[-1,1]，FastDSAC在写入回放前已执行；环境原始日志不裁剪 |
 | 保存 / 评估 | 原SPiCED的500个采集窗口 |
 | KL/anchor | 不加入，lambda=0 |
 | 其余算法参数 | INI按原生默认声明：学习率3e-4、gamma .99、tau .1、AdamW weight_decay .1、BF16及reduce-overhead编译等 |
