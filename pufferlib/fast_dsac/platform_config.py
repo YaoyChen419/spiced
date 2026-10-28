@@ -123,21 +123,31 @@ def project_native(overrides, config):
     if conflicts:
         raise ValueError(f"Platform and native inline controls overlap: {sorted(conflicts)}")
     projected.update(assignments)
+    rounding = config.get("fastdsac_platform_rounding", "exact")
+    if rounding not in ("exact", "ceil"):
+        raise ValueError("fastdsac_platform_rounding must be exact or ceil")
     return projected, {"source": "explicit controls (overlaps rejected); native inline > native JSON > native defaults",
                        "values": values, "native_assignments": assignments,
+                       "rounding": rounding,
                        "requires_full_masks": ("train.total_timesteps" in values
                            or any(values.get(key, 0) > 0 for key in ("train.checkpoint_interval", "eval.eval_interval")))}
 
 
 def resolve_vector_units(args, config, num_agents):
-    """Project exact agent/rollout units before learner/scheduler construction."""
+    """Project agent/rollout units before learner/scheduler construction."""
     spec = config["fastdsac_platform_projection"]
     values = spec["values"]
-    resolved = {}
+    resolved, rounded = {}, {}
     def vectors(slots, key):
-        if slots % num_agents:
-            raise ValueError(f"{key} must map exactly to complete {num_agents}-agent vector steps")
-        return slots // num_agents
+        count, remainder = divmod(slots, num_agents)
+        if remainder:
+            if spec.get("rounding", "exact") == "exact":
+                raise ValueError(f"{key} must map exactly to complete {num_agents}-agent vector steps")
+            count += 1
+        rounded[key] = {"requested_agent_steps": slots,
+                        "scheduled_agent_steps": count * num_agents,
+                        "overshoot_agent_steps": count * num_agents - slots}
+        return count
     if "train.total_timesteps" in values:
         resolved["total_timesteps"] = vectors(values["train.total_timesteps"], "train.total_timesteps")
     if "train.minibatch_size" in values and args.batch_size % num_agents:
@@ -152,5 +162,6 @@ def resolve_vector_units(args, config, num_agents):
     for field, value in resolved.items():
         setattr(args, field, value)
     spec["resolved_vector_values"] = resolved
+    spec["agent_unit_resolution"] = rounded
     spec["actual_num_agents"] = num_agents
     spec["period_unit"] = "platform rollout slot budget (train.batch_size), not gradient updates"

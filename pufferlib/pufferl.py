@@ -1829,6 +1829,8 @@ def load_config(env_name, config_dir=None):
     parser.add_argument("--fastdsac-config", type=str, default=None, help="Explicit native FastDSAC JSON configuration")
     parser.add_argument("--fastdsac-per-config", type=str, default=None,
                         help="Separate explicit PER JSON; new runs default off, loading inherits saved replay settings")
+    parser.add_argument("--fastdsac-platform-rounding", choices=["exact", "ceil"], default="exact",
+                        help="Platform agent-unit budgets/periods: require exact vectors or round up to full vectors")
     parser.add_argument("--fastdsac-profile-steps", type=int, default=10,
                         help="Maximum complete vector iterations in FastDSAC profile mode; includes collection warmup")
     parser.add_argument("--fastdsac-experiments-config", type=str, default=None,

@@ -287,7 +287,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             replay.extend(data, valid)
             observations = transitions.observations
             if config["fastdsac_platform_projection"]["requires_full_masks"] and not transitions.masks.all():
-                raise pufferlib.APIUsageError("Exact platform budget/period projection requires every received mask to be valid")
+                raise pufferlib.APIUsageError("Platform agent-unit budget/period projection requires every received mask to be valid")
             agent_steps += int(transitions.masks.sum())
             received += args.num_envs
             valid_received += int(valid.sum().item())

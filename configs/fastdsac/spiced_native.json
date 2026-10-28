@@ -1,0 +1,9 @@
+{
+  "buffer_size": 64,
+  "critic_hidden_dim": 256,
+  "actor_hidden_dim": 512,
+  "v_min": -2.0,
+  "v_max": 2.0,
+  "obs_normalization": false,
+  "reward_normalization": false
+}

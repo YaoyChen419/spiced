@@ -1,0 +1,8 @@
+{
+  "prioritized_replay": true,
+  "per_alpha": 0.4,
+  "per_beta0": 0.4,
+  "per_beta_enabled": true,
+  "per_eps": 0.000001,
+  "per_sequence_length": 32
+}

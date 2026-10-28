@@ -16,7 +16,7 @@ from .replay_config import FIELDS
 
 PLATFORM_TRAIN = {key.split(".")[1] for key in set(ALIASES) | DEFERRED if key.startswith("train.")}
 PLATFORM_TRAIN |= {"device", "data_dir", "batch_size", "rollout_horizon", "precision"}
-BASE_FIELDS = {"rnn_name", "fastdsac_network", "fastdsac_timeout_bootstrap", "fastdsac_eval_mode"}
+BASE_FIELDS = {"rnn_name", "fastdsac_network", "fastdsac_timeout_bootstrap", "fastdsac_eval_mode", "fastdsac_platform_rounding"}
 
 
 def suite_configuration(config, kind):

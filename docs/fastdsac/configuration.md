@@ -235,3 +235,10 @@ Torch profiler 在 learner、replay、环境及初始观测构造后启动，记
 - eval.num_eval_maps 新增可配置入口，默认仍为原值 200，PPO/FastDSAC 共用。最小验收只用一张标准评估测试图。
 
 W&B 只读 API 依据：https://docs.wandb.ai/ref/python/public-api/api/ 。
+
+
+## 用户指定的运行前配置（2026-10-28）
+
+见 training-preset.md、configs/fastdsac/ 与 scripts/train_fastdsac_spiced.sh：seed42、200亿agentstep、PER alpha/beta0=.4、每agent回放深度64、Critic宽256、Q均值边界±2，Actor仍为LSTM256后的原生256→128→3双输出头；Drive和LSTM宽度64/256、256/256不变。其他原生算法默认值不改。
+
+--fastdsac-platform-rounding 默认 exact，保留此前精确整除检查；该脚本显式选 ceil，允许预算与平台周期在下一个完整向量批次结束。使用整数除法，记录请求/计划/越界agent步数；不截断向量、改学习batch或伪造横轴。旧原生向量单位预算不受影响。

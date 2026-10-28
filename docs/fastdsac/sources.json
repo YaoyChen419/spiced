@@ -373,5 +373,27 @@
     "cpu_architecture_matrix": 6,
     "cuda_amp_compile": "uniform and PER passed",
     "long_training": "not_run"
+  },
+  "training_preset": {
+    "date": "2026-10-28",
+    "status": "prepared_not_trained",
+    "report": "training-preset.md",
+    "native_overrides": "configs/fastdsac/spiced_native.json",
+    "per_config": "configs/fastdsac/spiced_per.json",
+    "launcher": "scripts/train_fastdsac_spiced.sh",
+    "seed": 42,
+    "requested_agent_steps": 20000000000,
+    "platform_rounding": "ceil; default remains exact",
+    "actor": "unchanged native 256-128-3 Gaussian heads",
+    "critic_hidden_dim": 256,
+    "buffer_depth_per_agent": 64,
+    "per_alpha": 0.4,
+    "per_beta0": 0.4,
+    "v_min": -2,
+    "v_max": 2,
+    "num_updates": 2,
+    "nominal_batch_size": 32768,
+    "configuration_and_structure_tests": 5,
+    "actual_map_and_agent_count": "resolved at runtime; no production allocation in this turn"
   }
 }
