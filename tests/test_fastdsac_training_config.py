@@ -1,7 +1,5 @@
 """Explicit SPiCED preset and complete-vector budget projection contracts."""
-import json
 from pathlib import Path
-import shlex
 import sys
 import unittest
 from unittest.mock import patch
@@ -10,8 +8,8 @@ import torch
 
 from pufferlib.fast_dsac.config import BaseArgs
 from pufferlib.fast_dsac.learner import build_fastdsac
-from pufferlib.fast_dsac.platform_config import project_native, resolve_vector_units
-from pufferlib.fast_dsac.replay_config import learning_budget
+from pufferlib.fast_dsac.settings import project_native, resolve_vector_units
+from pufferlib.fast_dsac.settings import learning_budget
 from pufferlib.drive_encoder import DriveEncoder
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,13 +57,8 @@ class FastDSACTrainingConfig(unittest.TestCase):
         from pufferlib.pufferl import load_config
         from pufferlib.fast_dsac.train import _configuration
 
-        script = (ROOT / "scripts/train_fastdsac_spiced.sh").read_text()
-        controls = script[script.index("  --agent"):script.index('  "$@"')].replace("\\\n", " ")
-        with patch.object(sys, "argv", ["acceptance", *shlex.split(controls)]):
+        with patch.object(sys, "argv", ["acceptance", "--agent", "fastdsac"]):
             config = load_config("puffer_drive")
-        # Resolve file paths for calls made from any working directory.
-        for key in ("fastdsac_config", "fastdsac_per_config"):
-            config[key] = str(ROOT / config[key])
         args, projected, _, checkpoint = _configuration("puffer_drive", config)
         self.assertIsNone(checkpoint)
         args.num_envs = 8192
@@ -83,8 +76,10 @@ class FastDSACTrainingConfig(unittest.TestCase):
                                         projected["fastdsac_collection_spec"]), 32768)
 
     def test_narrow_critics_keep_native_gaussian_heads_and_shared_memory(self):
-        overrides = json.loads((ROOT / "configs/fastdsac/spiced_native.json").read_text())
-        args = BaseArgs(**overrides, cuda=False, amp=False, compile=False, num_envs=1)
+        from pufferlib.pufferl import load_config
+        with patch.object(sys, "argv", ["acceptance", "--agent", "fastdsac"]):
+            overrides = load_config("puffer_drive")["_fastdsac_defaults"]
+        args = BaseArgs(**{**overrides, "cuda": False, "amp": False, "compile": False, "num_envs": 1})
         encoder = dict(observation_size=1125, ego_features=12, max_partner_objects=31,
                        partner_features=7, max_road_objects=128, road_features=7,
                        input_size=64, hidden_size=256)

@@ -3,7 +3,7 @@ import torch
 from torch import nn
 from torch.amp import autocast
 
-from .architecture import ARCHITECTURES, checkpoint_model_spec, validate_selection, validate_timeout_selection, memory_from_spec
+from .settings import ARCHITECTURES, checkpoint_model_spec, validate_selection, validate_timeout_selection, memory_from_spec
 from .checkpoint import read_checkpoint, resolve_path, validate_spaces
 from .config import BaseArgs
 from .networks import Actor
@@ -30,10 +30,10 @@ class FastDSACPolicy(nn.Module):
         n_act = checkpoint["spaces"]["action_shape"][0]
         actor_cls, encoder_kwargs = Actor, {}
         if spec["architecture"] in (ARCHITECTURES["drive"], ARCHITECTURES["drive_lstm"]):
-            from .drive_networks import DriveActor
+            from .models import DriveActor
             actor_cls = DriveActor
             if self.is_recurrent:
-                from .recurrent_networks import RecurrentActor
+                from .models import RecurrentActor
                 actor_cls = RecurrentActor
                 encoder_kwargs["memory_config"] = memory_from_spec(spec)["actor"]
             encoder_kwargs["encoder_config"] = spec["actor_encoder"]

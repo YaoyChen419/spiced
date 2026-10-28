@@ -8,8 +8,8 @@ from unittest.mock import patch
 import torch
 
 from pufferlib.fast_dsac.prioritized_segments import PrioritizedSegments, SegmentSample
-from pufferlib.fast_dsac.per_computation import replay_mean
-from pufferlib.fast_dsac.experiments import CarbsInterface
+from pufferlib.fast_dsac.computation import replay_mean
+from pufferlib.fast_dsac.tools import CarbsInterface
 from pufferlib.fast_dsac.tools import sanity_config
 from pufferlib.observation_memory import build_drive_memory
 

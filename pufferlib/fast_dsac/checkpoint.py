@@ -8,8 +8,8 @@ import random
 import numpy as np
 import torch
 
-from .architecture import ARCHITECTURES, checkpoint_model_spec, checkpoint_collection_spec
-from .replay_config import checkpoint_replay_spec
+from .settings import ARCHITECTURES, checkpoint_model_spec, checkpoint_collection_spec
+from .settings import checkpoint_replay_spec
 
 SCHEMA_VERSION = 5
 

@@ -19,15 +19,15 @@ from torch.amp import autocast
 
 import pufferlib
 from pufferlib.drive_encoder import drive_encoder_config
-from .architecture import ARCHITECTURES, model_spec, collection_spec, checkpoint_collection_spec, validate_selection, validate_timeout_selection, select_network, recurrent_config
+from .settings import ARCHITECTURES, model_spec, collection_spec, checkpoint_collection_spec, validate_selection, validate_timeout_selection, select_network, recurrent_config
 from .checkpoint import read_checkpoint, resolve_path, restore_checkpoint, save_checkpoint, log_checkpoint_artifact
 from .config import BaseArgs
 from .evaluate import run_evaluation
-from .drive_adapter import DriveTransitions
+from .collection import DriveTransitions
 from .learner import build_fastdsac
 from .replay_adapter import DriveReplay
-from .replay_config import configuration as replay_configuration, learning_budget, beta_value
-from .platform_config import project_native, resolve_vector_units, native_inline
+from .settings import configuration as replay_configuration, learning_budget, beta_value
+from .settings import project_native, resolve_vector_units, native_inline
 from .utils import mark_step
 
 
@@ -35,10 +35,11 @@ def _configuration(env_name, full_args):
     if env_name != "puffer_drive":
         raise pufferlib.APIUsageError("This adapter is for SPiCED puffer_drive")
     path = full_args.get("fastdsac_config")
-    if not path:
-        raise pufferlib.APIUsageError("Provide --fastdsac-config with an explicitly reviewed native JSON config")
-    with open(path, encoding="utf-8") as file:
-        overrides = json.load(file)
+    if path:
+        with open(path, encoding="utf-8") as file:
+            overrides = json.load(file)
+    else:
+        overrides = dict(full_args.get("_fastdsac_defaults", {}))
     field_types = {field.name: field.type for field in fields(BaseArgs)}
     allowed = set(field_types)
     if not isinstance(overrides, dict) or set(overrides) - allowed:
@@ -80,7 +81,8 @@ def _configuration(env_name, full_args):
                 raise ValueError("Platform agent-unit resume requires recorded mask steps equal to received slots; use native units or start a weights experiment")
         validate_timeout_selection(full_args, checkpoint)
     saved_network = (next(key for key, value in ARCHITECTURES.items()
-                          if value == checkpoint["architecture"]) if checkpoint is not None else "native_mlp")
+                          if value == checkpoint["architecture"]) if checkpoint is not None else
+                     ("native_mlp" if path else full_args.get("_fastdsac_adapter_defaults", {}).get("network", "native_mlp")))
     network = select_network(full_args, saved_network)
     if network not in ARCHITECTURES:
         raise pufferlib.APIUsageError("FastDSAC network must be native_mlp, drive or drive_lstm")
@@ -104,6 +106,7 @@ def _configuration(env_name, full_args):
     config["fastdsac_timeout_bootstrap"] = config["fastdsac_collection_spec"]["timeout_bootstrap"]
     config["fastdsac_requested"] = asdict(args)
     config["fastdsac_native_overrides"] = native_overrides
+    config["fastdsac_parameter_source"] = "external_json" if path else "project_ini"
     config["fastdsac_inline_overrides"] = inline_overrides
     config["fastdsac_platform_projection"] = projection
     env = config["env"]
@@ -205,7 +208,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
         if use_per:
             from .prioritized_replay import PrioritizedDriveReplay, PrioritizedRecurrentReplay
         if recurrent:
-            from .recurrent_collector import RecurrentCollector
+            from .collection import RecurrentCollector
             from .recurrent_replay import RecurrentReplay
             replay_type = PrioritizedRecurrentReplay if use_per else RecurrentReplay
             replay = replay_type(args.num_envs, args.buffer_size, transitions.n_obs,

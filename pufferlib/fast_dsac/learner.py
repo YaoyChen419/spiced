@@ -11,10 +11,10 @@ from torch.amp import autocast, GradScaler
 from torch.distributions import Normal
 from tensordict import TensorDict
 
-from .architecture import model_spec, memory_from_spec
+from .settings import model_spec, memory_from_spec
 from .config import BaseArgs
 from .networks import Actor, Critic
-from .per_computation import (per_inputs, prepare_actor, sample_actor, current_q,
+from .computation import (per_inputs, prepare_actor, sample_actor, current_q,
                               successor_q, policy_q, replay_mean, target_bounds,
                               critic_means, prepare_history_actor)
 from .utils import EmpiricalNormalization, RewardNormalizer
@@ -86,12 +86,12 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
     actor_cls = Actor
     critic_cls = Critic
     if encoder_config is not None:
-        from .drive_networks import DriveActor, DriveCritic
+        from .models import DriveActor, DriveCritic
         actor_cls, critic_cls = DriveActor, DriveCritic
         actor_kwargs["encoder_config"] = network["actor_encoder"]
         critic_kwargs["encoder_config"] = network["critic_encoder"]
     if recurrent:
-        from .recurrent_networks import RecurrentActor, RecurrentCritic
+        from .models import RecurrentActor, RecurrentCritic
         actor_cls, critic_cls = RecurrentActor, RecurrentCritic
         memory = memory_from_spec(network)
         actor_kwargs["memory_config"] = memory["actor"]

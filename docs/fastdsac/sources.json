@@ -132,7 +132,7 @@
     }
   ],
   "interface_files": [
-    "pufferlib/fast_dsac/drive_adapter.py",
+    "pufferlib/fast_dsac/collection.py",
     "pufferlib/fast_dsac/replay_adapter.py",
     "pufferlib/fast_dsac/train.py",
     "pufferlib/pufferl.py",
@@ -148,21 +148,15 @@
     "scripts/evaluate_drive_policy_dataset.py",
     "pufferlib/drive_encoder.py",
     "pufferlib/ocean/torch.py",
-    "pufferlib/fast_dsac/drive_networks.py",
-    "pufferlib/fast_dsac/architecture.py",
+    "pufferlib/fast_dsac/models.py",
+    "pufferlib/fast_dsac/settings.py",
     "pufferlib/observation_memory.py",
-    "pufferlib/fast_dsac/recurrent_collector.py",
     "pufferlib/fast_dsac/recurrent_replay.py",
-    "pufferlib/fast_dsac/recurrent_networks.py",
     "pufferlib/fast_dsac/prioritized_segments.py",
     "pufferlib/observation_history.py",
     "pufferlib/fast_dsac/prioritized_replay.py",
-    "pufferlib/fast_dsac/per_computation.py",
-    "pufferlib/fast_dsac/replay_config.py",
-    "pufferlib/fast_dsac/platform_config.py",
+    "pufferlib/fast_dsac/computation.py",
     "pufferlib/utils.py",
-    "pufferlib/fast_dsac/experiments.py",
-    "pufferlib/fast_dsac/profiling.py",
     "pufferlib/fast_dsac/tools.py"
   ],
   "reviewed_baseline": {
@@ -180,10 +174,10 @@
     "implementation": "complete_with_documented_limits",
     "static_review": "complete",
     "runtime_1F": "pending_explicit_runtime_authorization",
-    "report": "phase1-report.md"
+    "report": "history/phase1-report.md"
   },
   "phase2_status": {
-    "contract": "phase2-contract.md",
+    "contract": "history/phase2-contract.md",
     "component_extraction": "implemented_static_review_only",
     "fastdsac_drive_actor": "wired_static_review_only",
     "fastdsac_shared_drive_critic": "wired_static_review_only",
@@ -192,7 +186,7 @@
     "target_optimizer_wiring": "wired_static_review_only",
     "implementation": "complete_with_documented_limits",
     "static_review": "complete",
-    "report": "phase2-report.md",
+    "report": "history/phase2-report.md",
     "lstm": "not_started"
   },
   "platform_derived_source_files": [
@@ -230,7 +224,7 @@
     }
   ],
   "phase3_status": {
-    "contract": "phase3-contract.md",
+    "contract": "history/phase3-contract.md",
     "contract_status": "documented",
     "implementation": "complete_with_documented_limits",
     "bptt_horizon": 32,
@@ -253,11 +247,11 @@
     "checkpoint_schema": 3,
     "collection_spec_source": "platform train.rollout_horizon and train.batch_size; independent of native BaseArgs learning batch",
     "final_static_review": "complete",
-    "report": "phase3-report.md",
+    "report": "history/phase3-report.md",
     "static_review": "complete"
   },
   "phase4_status": {
-    "contract": "phase4-contract.md",
+    "contract": "history/phase4-contract.md",
     "contract_status": "documented",
     "implementation": "complete_with_documented_limits",
     "reference_semantics": "ftlstm-sharedQ@0a9ffcefee3ee0f2893967b96ad323356e5ca3ec",
@@ -283,7 +277,7 @@
     "lifecycle_static_review": "32 source/AST comparisons matched; no project module execution",
     "static_review": "complete",
     "final_static_review": "complete",
-    "report": "phase4-report.md",
+    "report": "history/phase4-report.md",
     "runtime_next": "scope_requires_explicit_confirmation; no automatic training",
     "final_review_implementation_commit": "028fffd3",
     "final_source_comparisons": {
@@ -347,8 +341,8 @@
     "profiling": "explicit mode; at most configured vector iterations including warmup; no algorithm budget override; local trace only"
   },
   "acceptance": {
-    "report": "acceptance-report.md",
-    "evidence": "acceptance-evidence.json",
+    "report": "history/acceptance-report.md",
+    "evidence": "history/acceptance-evidence.json",
     "date": "2026-10-28",
     "cpu_architectures": 6,
     "native_oracle_max_loss_difference": 0.0,
@@ -362,8 +356,8 @@
   "computation_optimization": {
     "baseline": "6b82ee64",
     "date": "2026-10-28",
-    "report": "computation-review.md",
-    "evidence": "computation-evidence.json",
+    "report": "history/computation-review.md",
+    "evidence": "history/computation-evidence.json",
     "native_defaults": "unchanged",
     "native_network_bytes": "unchanged",
     "math_rng_and_update_schedule": "preserved; CPU native oracle exact; recurrent roundoff recorded",
@@ -378,12 +372,12 @@
     "date": "2026-10-28",
     "status": "prepared_not_trained",
     "report": "training-preset.md",
-    "native_overrides": "configs/fastdsac/spiced_native.json",
-    "per_config": "configs/fastdsac/spiced_per.json",
+    "native_overrides": "pufferlib/config/ocean/drive.ini [fastdsac]",
+    "per_config": "pufferlib/config/ocean/drive.ini [fastdsac_per]",
     "launcher": "scripts/train_fastdsac_spiced.sh",
     "seed": 42,
     "requested_agent_steps": 20000000000,
-    "platform_rounding": "ceil; default remains exact",
+    "platform_rounding": "project INI ceil; external native JSON exact unless explicitly overridden",
     "actor": "unchanged native 256-128-3 Gaussian heads",
     "critic_hidden_dim": 256,
     "buffer_depth_per_agent": 64,
@@ -395,5 +389,58 @@
     "nominal_batch_size": 32768,
     "configuration_and_structure_tests": 5,
     "actual_map_and_agent_count": "resolved at runtime; no production allocation in this turn"
+  },
+  "integration_layout": {
+    "date": "2026-10-28",
+    "baseline_commit": "0acfde14",
+    "entry": "python -m pufferlib.pufferl train puffer_drive --agent fastdsac",
+    "configuration": "pufferlib/config/ocean/drive.ini",
+    "algorithm_sections": [
+      "fastdsac",
+      "fastdsac_per",
+      "fastdsac_adapter"
+    ],
+    "module_map": {
+      "platform_config.py": "settings.py",
+      "replay_config.py": "settings.py",
+      "architecture.py": "settings.py",
+      "drive_networks.py": "models.py",
+      "recurrent_networks.py": "models.py",
+      "drive_adapter.py": "collection.py",
+      "recurrent_collector.py": "collection.py",
+      "experiments.py": "tools.py",
+      "profiling.py": "tools.py",
+      "per_computation.py": "computation.py"
+    },
+    "python_modules_before": 24,
+    "python_modules_after": 18,
+    "public_native_API": "unchanged",
+    "checkpoint_schema": 5,
+    "legacy_external_json": "optional and compatible",
+    "stage_documents": "history/; content hashes preserved",
+    "archived_sha256": {
+      "1A-contract.md": "1275a54e95368be9e3e7a9f3957220b7262d89ec1d8f52fdf4617b06fe0885c4",
+      "1B-review.md": "40aa5b186ccdec0b894be110649fc63c85a4ef8d16921404d81804256393a7c7",
+      "1B-static-review.json": "b577dc086da96658d9583647b96e8310e83010a44a429408ac423bdf1e43c997",
+      "1C-review.md": "10acf436a3e227d1c08effeaa3ad513ded8e54df6b42ed50917f30a319a657fb",
+      "1C-static-review.json": "ba2c3b13abee34c756e1e8c35396522bcb3a78382b3416eaf0b2b836e91f1e4e",
+      "acceptance-evidence.json": "a4dbc1887a6ee2d94ee9d1840f101693aeb930f1f8d8df319e3847a56be6b964",
+      "acceptance-report.md": "6b6bbf00c746fd9d5dad65c1eaadea5191ab24c7a196e6bbb4cf95b7c4b2d4ab",
+      "computation-evidence.json": "62398269b062bdfe85d121fa46c20c38fa482352f2d424a90b3672c5d7838848",
+      "computation-review.md": "3eeaa6cf9c1c04e5d945dcd2158ea59df94489810e1e0be49a1fc8b3a68b876d",
+      "phase1-report.md": "ca9b380a2ec4e1fb6552966de9bdcd0f3a91a7f85cde36c3af6fc8bbb6032a57",
+      "phase2-contract.md": "d08de1b9e020193dfdae2e9fe7aed772547fa016c210cc754c8c4c09a6d5664e",
+      "phase2-report.md": "cfcdba81e65ff86483381cd1fb545a47a0bb83557b99961483e7cc7005e9ecb1",
+      "phase3-contract.md": "143e30b2ef8e3f97ad3599ce5e2fe168647d7faadc2f45e738b3a13edb87e90e",
+      "phase3-report.md": "0dc05ad392887767bee1ca2a44e37228b6a8838a93c5025c033f8f69f2055b08",
+      "phase4-contract.md": "3f0c5c1830ed6ca81247c1b4e6963f5f79b90a236ee4820aa20c47c2f1b113d4",
+      "phase4-report.md": "ab913aa42ddf041fefba989b38ace7b4966fb5d05be6df82fb1bf181e575472d",
+      "configuration-before-unification.md": "9e2747dc2d2bcd98327d9bea2d736472c25af7b8b95dc79998d8b11553006f54",
+      "training-preset-before-unification.md": "f333ace258046064dab74ec08c48ae14178c331d28b5684ff5efe5252490cd69"
+    },
+    "native_parameter_snapshot": "all effective fields exactly match previous approved preset",
+    "source_body_comparisons": 90,
+    "unit_tests": 20,
+    "runtime_checks": "passed short CPU training, inference, export, profile/sweep/controlled_exp/sanity, pre-refactor checkpoint inference and full learner/optimizer restore; no long training or online services"
   }
 }

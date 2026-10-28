@@ -11,7 +11,7 @@ import sys
 import numpy as np
 import torch
 
-from .architecture import ARCHITECTURES, checkpoint_model_spec, checkpoint_collection_spec, validate_selection, validate_timeout_selection
+from .settings import ARCHITECTURES, checkpoint_model_spec, checkpoint_collection_spec, validate_selection, validate_timeout_selection
 from .checkpoint import read_checkpoint, resolve_path
 from .policy import load_policy
 from pufferlib.utils import wosac_log_metrics

@@ -6,7 +6,7 @@ from tensordict import TensorDict
 
 from pufferlib.fast_dsac.config import BaseArgs
 from pufferlib.fast_dsac.learner import build_fastdsac
-from pufferlib.fast_dsac.per_computation import critic_means
+from pufferlib.fast_dsac.computation import critic_means
 from pufferlib.fast_dsac.recurrent_replay import RecurrentReplay
 from pufferlib.observation_memory import build_drive_memory
 

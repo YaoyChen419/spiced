@@ -1504,7 +1504,7 @@ def verify(env_name, args=None, vecenv=None):
 def sweep(args=None, env_name=None):
     args = args or load_config(env_name)
     if args.get("agent", "ppo") == "fastdsac":
-        from pufferlib.fast_dsac.experiments import sweep as sweep_fastdsac
+        from pufferlib.fast_dsac.tools import sweep as sweep_fastdsac
         return sweep_fastdsac(env_name, args, train_fn=train, downsample_fn=downsample)
     if not args["wandb"] and not args["neptune"]:
         raise pufferlib.APIUsageError("Sweeps require either wandb or neptune")
@@ -1551,7 +1551,7 @@ def controlled_exp(env_name, args=None):
 
     args = args or load_config(env_name)
     if args.get("agent", "ppo") == "fastdsac":
-        from pufferlib.fast_dsac.experiments import suite_configuration
+        from pufferlib.fast_dsac.tools import suite_configuration
         args = suite_configuration(args, "controlled_exp")
     if not args["wandb"] and not args["neptune"]:
         raise pufferlib.APIUsageError("Targeted experiments require either wandb or neptune")
@@ -1579,7 +1579,7 @@ def controlled_exp(env_name, args=None):
     keys = list(params.keys())
     fastdsac_suite = args.get("agent", "ppo") == "fastdsac"
     if fastdsac_suite:
-        from pufferlib.fast_dsac.experiments import initialize_suite, prepare_trial
+        from pufferlib.fast_dsac.tools import initialize_suite, prepare_trial
         initialize_suite(args, keys)
     combinations = list(itertools.product(*[params[k] for k in keys]))
 
@@ -1692,7 +1692,7 @@ def sanity(env_name, args=None):
 def profile(args=None, env_name=None, vecenv=None, policy=None):
     args = args or load_config(env_name)
     if args.get("agent", "ppo") == "fastdsac":
-        from pufferlib.fast_dsac.profiling import profile as profile_fastdsac
+        from pufferlib.fast_dsac.tools import profile as profile_fastdsac
         return profile_fastdsac(env_name or args["env_name"], args, vecenv=vecenv, policy=policy)
     vecenv = vecenv or load_env(env_name, args)
     policy = policy or load_policy(args, vecenv)
@@ -1820,16 +1820,16 @@ def load_config(env_name, config_dir=None):
     )
     parser.add_argument("--agent", choices=["ppo", "fastdsac"], default="ppo")
     parser.add_argument("--fastdsac-network", choices=["native_mlp", "drive", "drive_lstm"], default=None,
-                        help="New training defaults to native_mlp; loading defaults to the saved architecture")
+                        help="Defaults to the selected project profile or saved architecture")
     parser.add_argument("--fastdsac-timeout-bootstrap", choices=["ppo_proxy", "final_observation"], default=None,
                         help="New training defaults to ppo_proxy; loading preserves saved timeout semantics")
     parser.add_argument("--fastdsac-load-mode", choices=["weights", "resume"], default="weights",
                         help="Initialize weights or restore learner state with a fresh replay warmup")
     parser.add_argument("--fastdsac-eval-mode", choices=["stochastic", "mean"], default="stochastic")
-    parser.add_argument("--fastdsac-config", type=str, default=None, help="Explicit native FastDSAC JSON configuration")
+    parser.add_argument("--fastdsac-config", type=str, default=None, help="Optional native JSON override; otherwise read the project FastDSAC INI section")
     parser.add_argument("--fastdsac-per-config", type=str, default=None,
-                        help="Separate explicit PER JSON; new runs default off, loading inherits saved replay settings")
-    parser.add_argument("--fastdsac-platform-rounding", choices=["exact", "ceil"], default="exact",
+                        help="Optional PER JSON override; otherwise read project INI or saved replay settings")
+    parser.add_argument("--fastdsac-platform-rounding", choices=["exact", "ceil"], default=None,
                         help="Platform agent-unit budgets/periods: require exact vectors or round up to full vectors")
     parser.add_argument("--fastdsac-profile-steps", type=int, default=10,
                         help="Maximum complete vector iterations in FastDSAC profile mode; includes collection warmup")
@@ -1887,10 +1887,25 @@ def load_config(env_name, config_dir=None):
         except:
             return value
 
+    algorithm_defaults = {}
+    algorithm_sections = {"fastdsac", "fastdsac_per", "fastdsac_adapter"}
     for section in p.sections():
+        if section in algorithm_sections:
+            if args.agent != "fastdsac":
+                continue
+            algorithm_defaults[section] = {key: puffer_type(value) for key, value in p[section].items()}
+            if section == "fastdsac_adapter":
+                continue
         for key in p[section]:
             fmt = f"--{key}" if section == "base" else f"--{section}.{key}"
-            parser.add_argument(fmt.replace("_", "-"), default=puffer_type(p[section][key]), type=puffer_type)
+            if section == "fastdsac":
+                from pufferlib.fast_dsac.settings import INACTIVE_NATIVE
+                if key in INACTIVE_NATIVE:
+                    continue
+            # Algorithm CLI values contain explicit overrides only. Keep INI
+            # defaults separate so an optional legacy JSON file still wins.
+            default = argparse.SUPPRESS if section in algorithm_sections else puffer_type(p[section][key])
+            parser.add_argument(fmt.replace("_", "-"), default=default, type=puffer_type)
 
     parser.add_argument(
         "-h", "--help", default=argparse.SUPPRESS, action="help", help="Show this help message and exit"
@@ -1907,6 +1922,10 @@ def load_config(env_name, config_dir=None):
 
         prev[subkey] = value
 
+    if parsed.get("agent") == "fastdsac":
+        args["_fastdsac_defaults"] = algorithm_defaults.get("fastdsac", {})
+        args["_fastdsac_per_defaults"] = algorithm_defaults.get("fastdsac_per", {})
+        args["_fastdsac_adapter_defaults"] = algorithm_defaults.get("fastdsac_adapter", {})
     args["train"]["use_rnn"] = args["rnn_name"] is not None
     if args.get("agent", "ppo") == "fastdsac":
         flags = {value.split("=", 1)[0] for value in sys.argv[1:] if value.startswith("--")}

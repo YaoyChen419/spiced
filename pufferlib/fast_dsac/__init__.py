@@ -1,4 +1,4 @@
-"""Native FastDSAC core, pending SPiCED collection integration."""
+"""Native FastDSAC core with SPiCED interfaces; loaded only when selected."""
 from .config import BaseArgs
 from .learner import build_fastdsac
 from .networks import Actor, Critic, GaussDistribution
