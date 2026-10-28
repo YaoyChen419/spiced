@@ -8,7 +8,7 @@ from torch import nn
 from torch.nn.utils.rnn import PackedSequence
 
 from pufferlib.drive_encoder import DriveEncoder
-from pufferlib.observation_history import ObservationHistory
+from pufferlib.observation_history import ObservationHistory, history_sequence_plan
 
 
 def build_drive_memory(encoder_config, device, *, hidden_size=None):
@@ -55,7 +55,10 @@ class ObservationMemory(nn.Module):
         """Unroll raw observation histories from zero; never encode padded packed rows."""
         if isinstance(observations, ObservationHistory):
             embedded = self.encoder(observations.observations[observations.observation_indices])
-            return self.unroll_history(embedded, observations.levels).float()
+            plan = observations.sequence_plan
+            if plan is None:
+                plan = history_sequence_plan(observations.levels)
+            return self.unroll_history(embedded, plan).float()
         if isinstance(observations, PackedSequence):
             return self.unroll(self.encoder(observations.data), observations).float()
         batch, length = observations.shape[:2]
@@ -71,12 +74,20 @@ class ObservationMemory(nn.Module):
         return output if packed is None else output.data
 
     @torch.compiler.disable
-    def unroll_history(self, embedded, levels):
-        """Shared-prefix BPTT using the original LSTM-bound Cell parameters."""
-        outputs = []
-        h = c = None
-        for level in levels:
-            state = None if h is None else (h[level.parents], c[level.parents])
-            h, c = self.cell(embedded[level.tokens], state)
-            outputs.append(h)
-        return torch.cat(outputs, dim=0)
+    def unroll_history(self, embedded, plan):
+        """Fused sequence BPTT; only genuine forks need another packed call.
+
+        Carry final h/c across forks without detaching, so a shared prefix
+        receives the sum of its descendants' gradients exactly once.
+        """
+        outputs, hidden, cells = [], [], []
+        for chunk in plan.chunks:
+            state = None if chunk.parents is None else (
+                torch.cat(hidden, dim=1).index_select(1, chunk.parents),
+                torch.cat(cells, dim=1).index_select(1, chunk.parents))
+            inputs = chunk.packed._replace(data=embedded[chunk.packed.data])
+            output, (h, c) = self.lstm(inputs, state)
+            outputs.append(output.data)
+            hidden.append(h)
+            cells.append(c)
+        return torch.cat(outputs, dim=0)[plan.restore]

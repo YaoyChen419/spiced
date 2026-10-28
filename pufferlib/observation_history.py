@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 
 import torch
+from torch.nn.utils.rnn import PackedSequence
 
 
 @dataclass(frozen=True)
@@ -11,11 +12,80 @@ class HistoryLevel:
 
 
 @dataclass(frozen=True)
+class HistoryChunk:
+    # Packed data contains encoder-token indices, not learned features.
+    packed: PackedSequence
+    parents: torch.Tensor | None
+
+
+@dataclass(frozen=True)
+class HistorySequencePlan:
+    chunks: tuple[HistoryChunk, ...]
+    restore: torch.Tensor
+
+
+@torch.no_grad()
+def history_sequence_plan(levels):
+    """Pack maximal nonbranching chains once, outside model/compiled forwards.
+
+    Ordinary BPTT histories use one fused LSTM call. A true history fork ends
+    its parent chain; child chains inherit that chain's differentiable final h/c.
+    No prefix is replayed and every original history node occurs exactly once.
+    """
+    device = levels[0].tokens.device
+    tokens = torch.cat([level.tokens for level in levels])
+    parents, offset, previous = [], 0, 0
+    for depth, level in enumerate(levels):
+        parents.append(torch.full_like(level.parents, -1) if depth == 0 else level.parents + previous)
+        previous, offset = offset, offset + level.tokens.numel()
+    # One topology transfer per raw plan, reused by every network that consumes it.
+    parent_ids = torch.cat(parents).cpu().tolist()
+    children = [0] * len(parent_ids)
+    for parent in parent_ids:
+        if parent >= 0:
+            children[parent] += 1
+    owners, chains, chain_parents, ranks = [], [], [], []
+    for node, parent in enumerate(parent_ids):
+        if parent < 0 or children[parent] != 1:
+            owner = len(chains)
+            ancestor = -1 if parent < 0 else owners[parent]
+            chains.append([])
+            chain_parents.append(ancestor)
+            ranks.append(0 if ancestor < 0 else ranks[ancestor] + 1)
+        else:
+            owner = owners[parent]
+        owners.append(owner)
+        chains[owner].append(node)
+    groups = {}
+    for chain, rank in enumerate(ranks):
+        groups.setdefault(rank, []).append(chain)
+    chunks, node_order, completed = [], [], {}
+    for rank in sorted(groups):
+        ordered = sorted(groups[rank], key=lambda chain: len(chains[chain]), reverse=True)
+        lengths = [len(chains[chain]) for chain in ordered]
+        sizes = [sum(length > time for length in lengths) for time in range(lengths[0])]
+        node_ids = [chains[chain][time] for time, size in enumerate(sizes) for chain in ordered[:size]]
+        nodes = torch.tensor(node_ids, dtype=torch.long, device=device)
+        initial = (None if rank == 0 else torch.tensor(
+            [completed[chain_parents[chain]] for chain in ordered], dtype=torch.long, device=device))
+        packed = PackedSequence(tokens[nodes], torch.tensor(sizes, dtype=torch.long, device="cpu"))
+        chunks.append(HistoryChunk(packed, initial))
+        node_order.append(nodes)
+        start = len(completed)
+        completed.update((chain, start + row) for row, chain in enumerate(ordered))
+    nodes = torch.cat(node_order)
+    restore = torch.empty_like(nodes)
+    restore[nodes] = torch.arange(nodes.numel(), device=device)
+    return HistorySequencePlan(tuple(chunks), restore)
+
+
+@dataclass(frozen=True)
 class ObservationHistory:
     # Current/target plans share raw observations, never trainable embeddings.
     observations: torch.Tensor
     observation_indices: torch.Tensor
     levels: tuple[HistoryLevel, ...]
+    sequence_plan: HistorySequencePlan | None = None
 
     @property
     def num_nodes(self):
@@ -51,7 +121,7 @@ def observation_history(observations, paths, query_paths, query_offsets):
         node_ids[active, depth] = count + inverse
         previous[active] = inverse
         count += unique.shape[0]
-    history = ObservationHistory(observations, tokens, tuple(levels))
+    history = ObservationHistory(observations, tokens, tuple(levels), history_sequence_plan(levels))
     return history, node_ids[query_paths, query_offsets]
 
 
@@ -84,5 +154,6 @@ def history_view(history, queries):
         previous = torch.full_like(level.tokens, -1)
         previous[selected] = torch.arange(selected.numel(), device=queries.device)
         count += selected.numel()
-    view = ObservationHistory(history.observations, history.observation_indices[used_tokens], tuple(levels))
+    view = ObservationHistory(history.observations, history.observation_indices[used_tokens], tuple(levels),
+                              history_sequence_plan(levels))
     return view, remap[queries]

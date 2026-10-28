@@ -1,0 +1,28 @@
+{
+  "review": "static source and AST only",
+  "checks": {
+    "changed Python AST parses": true,
+    "memory __init__ unchanged": true,
+    "memory step unchanged": true,
+    "memory unroll unchanged": true,
+    "history forward uses fused LSTM": true,
+    "history forward has no Cell/detach": true,
+    "packed outputs restored to original nodes": true,
+    "no model or optimizer added": true,
+    "learner.py byte unchanged": true,
+    "models.py byte unchanged": true,
+    "collection.py byte unchanged": true,
+    "computation.py byte unchanged": true,
+    "prioritized_replay.py byte unchanged": true,
+    "prioritized_segments.py byte unchanged": true,
+    "recurrent_replay.py byte unchanged": true,
+    "checkpoint.py byte unchanged": true,
+    "train.py byte unchanged": true,
+    "training configuration unchanged": true
+  },
+  "passed": true,
+  "tests_run": false,
+  "compilation_run": false,
+  "training_run": false,
+  "runtime_numerics_and_throughput": "not validated"
+}
