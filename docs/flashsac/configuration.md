@@ -55,9 +55,15 @@ python -m pufferlib.pufferl train puffer_drive --agent flashsac \
 ```
 
 同一参数的两个CLI别名若同时提供，遵循argparse原有规则：最后一个生效。
-未传开关时，PER仍按网络选择默认值：native=False/1、drive-lstm=True/32。
+未传开关时，PER仍按网络选择默认值：native=False/1、drive-lstm或drive-lstm-shared-q=True/32。
 PER已存在的采样、IS权重、KL优先级与Actor独立均匀采样规则没有重写。
 
 `--load-mode`、`--save-replay`、`--restore-replay`等仍为原有操作参数。
 当前仍拒绝load-id；搜索/profile/export等套件属于第5步，并未因出现统一入口而自动支持。
 使用`--describe`不会运行仿真，但需要配置解析依赖。本轮没有实际执行CLI或进行运行验收。
+
+第4步默认选择`network=drive-lstm-shared-q`，区分于历史`drive-lstm`的每Q独立前端。
+该模式仍按原有循环规则处理PER和BPTT32，原生网络参数未自动修改；
+Actor保留完整官方Embedder/Block/归一化/高斯头，Q1/Q2共享一套Drive/LSTM并保留独立原生Q参数，
+target前端独立。原生裸观测基线仍可通过`--network native`选择；加载旧检查点必须选择其原network。
+当前默认循环路径自动启用PER，容量262144、batch2048、warmup100000、3-step及每recv更新2次不变。

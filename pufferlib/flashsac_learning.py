@@ -24,9 +24,10 @@ class _RecurrentNetwork(Network):
         self._actor_input = actor
         self._contexts = None
 
-    def bind(self, sample):
-        self._contexts = (sample.current, sample.next,
-                          RecurrentContext.concatenate(sample.current, sample.next))
+    def bind(self, contexts):
+        # One immutable context tuple is shared by actor/online/target wrappers.
+        # Every forward still creates its own h/c state and computation graph.
+        self._contexts = contexts
 
     def unbind(self):
         self._contexts = None
@@ -57,6 +58,7 @@ class _LearningReplay:
     def __init__(self, replay, networks, device):
         self.replay, self.networks, self.device = replay, networks, device
         self.critic_sample = None
+        self.critic_contexts = None
         self.sample_slots = self.importance_weights = None
         self.last_sample_size = 0
 
@@ -70,18 +72,22 @@ class _LearningReplay:
             sample, self.sample_slots, weights = self.replay.sample_prioritized()
             self.importance_weights = weights.to(self.device)
         self.critic_sample = sample.to(self.device)
+        self.critic_contexts = (self.critic_sample.current, self.critic_sample.next,
+                               RecurrentContext.concatenate(self.critic_sample.current, self.critic_sample.next))
         self.last_sample_size = len(self.critic_sample.batch['observation'])
         self.bind_critic_sample()
         return self.critic_sample.batch
 
     def bind_critic_sample(self):
         for network in self.networks:
-            network.bind(self.critic_sample)
+            network.bind(self.critic_contexts)
 
     def uniform_actor_batch(self):
         sample = self.replay.sample().to(self.device)
-        for network in self.networks:
-            network.bind(sample)
+        contexts = (sample.current, sample.next, RecurrentContext.concatenate(sample.current, sample.next))
+        # The target critic is not used by the actor/temperature update.
+        for network in self.networks[:2]:
+            network.bind(contexts)
         batch = sample.batch
         batch['actor_observation'] = batch['observation']
         batch['actor_next_observation'] = batch['next_observation']
@@ -161,6 +167,7 @@ class FlashSACLearner(FlashSACAgent):
             for network in self._context_networks:
                 network.unbind()
             self._replay_buffer.critic_sample = None
+            self._replay_buffer.critic_contexts = None
 
     def save_replay_buffer(self, path):
         self._replay_buffer.replay.save(path)

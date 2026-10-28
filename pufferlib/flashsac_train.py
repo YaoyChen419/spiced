@@ -109,8 +109,8 @@ def load_args(argv=None):
                                      add_help=False)
     parser.add_argument('--recipe', '--flashsac-adapter.recipe', default='isaaclab', choices=('base', 'mujoco', 'isaaclab'),
                         help='Official config source; user-selected default: isaaclab')
-    parser.add_argument('--network', '--flashsac-adapter.network', choices=('native', 'drive-lstm'), default='native',
-                        help='Native FlashSAC baseline or explicit shared Drive/LSTM comparison')
+    parser.add_argument('--network', '--flashsac-adapter.network', choices=('native', 'drive-lstm', 'drive-lstm-shared-q'), default='native',
+                        help='Project INI selects shared-Q Drive/LSTM; native and legacy drive-lstm remain selectable')
     parser.add_argument('--compile-mode', '--flashsac.compile-mode', default='default',
                         choices=('default', 'auto', 'reduce-overhead', 'max-autotune',
                                  'max-autotune-no-cudagraphs'),
@@ -154,7 +154,7 @@ def load_args(argv=None):
         raise ValueError('Replay and learning-load switches apply only to training')
     if args['restore_replay'] and not (args['load_model_path'] and args['load_mode'] == 'learning'):
         raise ValueError('--restore-replay requires --load-model-path and --load-mode learning')
-    recurrent = args['network'] == 'drive-lstm'
+    recurrent = args['network'] != 'native'
     if args['per'] is None:
         args['per'] = recurrent
     if args['per_sequence_length'] is None:
@@ -213,7 +213,8 @@ def create_models(vecenv, args):
     from pufferlib.flashsac_models import build_models
     env = getattr(vecenv, 'driver_env', vecenv)
     return build_models(env, args['policy'], args['rnn'],
-                        args.get('native_training', args['native_reference']['resolved'])['agent'], args['train']['device'])
+                        args.get('native_training', args['native_reference']['resolved'])['agent'], args['train']['device'],
+                        network=args['network'])
 
 
 def create_replay(vecenv, args):

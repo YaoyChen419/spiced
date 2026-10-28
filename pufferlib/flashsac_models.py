@@ -89,16 +89,21 @@ class RecurrentDoubleCritic(nn.Module):
         super().__init__()
         self.backbones = nn.ModuleList(backbones)
         self.head = head
-        if len(backbones) != head.num_qs:
-            raise ValueError('Each native Q needs its own shared-component instance')
+        if len(backbones) not in (1, head.num_qs):
+            raise ValueError('Use one shared backbone or one backbone per native Q')
 
     def forward(self, observations, actions, training, *, states):
         if len(states) != len(self.backbones):
-            raise ValueError('Pass one independent recurrent state per Q')
-        features = torch.stack([
-            backbone.training_features(observations, state)[0]
-            for backbone, state in zip(self.backbones, states)
-        ])
+            raise ValueError('Pass one recurrent state per registered backbone')
+        if len(self.backbones) == 1:
+            # Encode once. The official fused double-Q expands the same features
+            # and keeps all Q parameters independent along its ensemble axis.
+            features = self.backbones[0].training_features(observations, states[0])[0]
+        else:
+            features = torch.stack([
+                backbone.training_features(observations, state)[0]
+                for backbone, state in zip(self.backbones, states)
+            ])
         return self.head(features, actions.reshape(-1, actions.shape[-1]), training=training)
 
 
@@ -137,7 +142,7 @@ def build_actor(env, policy_config, rnn_config, native_config, *, network='drive
             input_dim=env.single_observation_space.shape[-1],
             hidden_dim=native_config['actor_hidden_dim'],
             action_dim=env.single_action_space.shape[-1])
-    if network != 'drive-lstm':
+    if network not in ('drive-lstm', 'drive-lstm-shared-q'):
         raise ValueError(f'Unknown FlashSAC network: {network}')
     actor_memory = SharedDriveLSTM(env, policy_config, rnn_config)
     return RecurrentActor(actor_memory, native.FlashSACActor(
@@ -145,25 +150,31 @@ def build_actor(env, policy_config, rnn_config, native_config, *, network='drive
         hidden_dim=native_config['actor_hidden_dim'], action_dim=env.single_action_space.shape[0]))
 
 
-def build_models(env, policy_config, rnn_config, native_config, device):
+def build_models(env, policy_config, rnn_config, native_config, device, *, network='drive-lstm'):
     """Build actual component paths, with optimizer/update wiring in flashsac_learning.py."""
     if env.single_action_space.shape != (3,):
         raise ValueError('The agreed continuous delta_local action interface has three components')
     native = _official_networks()
-    from pufferlib.flashsac_native_critic import FlashSACDoubleCritic
+    if network not in ('drive-lstm', 'drive-lstm-shared-q'):
+        raise ValueError(f'Unknown recurrent FlashSAC network: {network}')
+    shared_q = network == 'drive-lstm-shared-q'
+    if shared_q:
+        head_type = native.FlashSACDoubleCritic
+    else:
+        from pufferlib.flashsac_native_critic import FlashSACDoubleCritic as head_type
 
     def memory():
         return SharedDriveLSTM(env, policy_config, rnn_config)
 
-    actor = build_actor(env, policy_config, rnn_config, native_config)
+    actor = build_actor(env, policy_config, rnn_config, native_config, network=network)
 
     def critic():
-        head = FlashSACDoubleCritic(
+        head = head_type(
             num_blocks=native_config['critic_num_blocks'],
             input_dim=rnn_config['hidden_size'] + env.single_action_space.shape[0],
             hidden_dim=native_config['critic_hidden_dim'], num_bins=native_config['critic_num_bins'],
             min_v=native_config['critic_min_v'], max_v=native_config['critic_max_v'])
-        return RecurrentDoubleCritic([memory() for _ in range(head.num_qs)], head)
+        return RecurrentDoubleCritic([memory() for _ in range(1 if shared_q else head.num_qs)], head)
 
     online = critic()
     target = critic()

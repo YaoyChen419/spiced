@@ -1,7 +1,8 @@
 # FlashSAC 接入：当前入口与基线
 
-本轮完成方案第1、2步：固定 `flashSAC-manual@bcaffcd0` 基线，统一启动入口与参数来源。
-没有调整网络结构、损失、优化器、更新顺序、PER规则、终止/超时、记忆或评估语义。
+已完成方案第1、2步及第4步：固定 `flashSAC-manual@bcaffcd0` 基线，统一启动入口与参数来源，
+并接通共享双Q前端。第3步尚未执行。
+第4步调整组件架构，没有改原生损失、优化器、更新顺序、PER规则、终止/超时、记忆或评估语义。
 只做静态审查，没有运行测试、编译、仿真或训练。
 
 ## 当前使用入口
@@ -20,9 +21,9 @@ python -m pufferlib.pufferl eval puffer_drive --agent flashsac --load-model-path
 日常参数统一放在 `pufferlib/config/ocean/drive.ini`，优先级和用法见 [configuration.md](configuration.md)。
 官方固定版本的 YAML/脚本保留为配方来源，未复制或改写算法默认公式。
 
-## 冻结的事实
+## 第1、2步冻结的历史基线
 
-| 项目 | 本轮保留的实际默认值/行为 |
+| 项目 | 第1、2步基线值/行为（不是第4步的新架构选择） |
 |---|---|
 | 官方来源 | Holiday-Robot/FlashSAC@87edc9061150ae9e962dd84e6544e27a1554b3ab，31个文件哈希一致 |
 | 默认架构 | native，原始观测进入原生Actor/双Q；Drive/LSTM不启用 |
@@ -37,14 +38,36 @@ python -m pufferlib.pufferl eval puffer_drive --agent flashsac --load-model-path
 | 指标横轴 | recv mask.sum()，含初始化recv；保留原有平台字段与算法专属字段 |
 | 检查点 | format_version=1，原生状态sidecar与可选回放；恢复会重启仿真，不是无缝续跑 |
 
-部署文档中的容量131072、batch4096、PER开启是另一套**显式覆盖**，不是本轮默认值。
-本轮没有替用户在这两套配置之间重新选择，也没有套用FastDSAC的参数。
+部署文档中的容量131072、batch4096、PER开启是另一套**显式覆盖**，没有替换容量262144和batch2048。
+没有套用FastDSAC的算法参数。第4步启用循环组件后PER的默认变化见下文。
 机器可读基线、原始源码哈希和待办在 [baseline.json](baseline.json)。
+
+## 第4步组件接线（已完成静态审查）
+
+当前INI默认`network=drive-lstm-shared-q`：Actor使用独立Drive/LSTM，在线双Q共用一套Drive/LSTM，
+target双Q共用另一套独立Drive/LSTM。共享分支直接调用官方FlashSACDoubleCritic，
+每次Critic前向只提取一次前端特征，Q1/Q2仍保持独立的原生ensemble参数。
+旧`drive-lstm`继续表示每Q独立前端，`native`继续表示原生裸观测路径；
+检查点沿用原network标识校验，跨结构加载明确拒绝，不做权重平均或猜测迁移。
+
+Actor按用户确认保留完整官方网络：Drive/LSTM → Embedder → 2个Block → UnitRMSNorm → 原生高斯输出头。
+Drive对象编码宽度64、输出256，LSTM输入/记忆宽度256；Actor原生隐藏宽度128、Critic256、
+分布101bins、取值范围由原配方normalized_G_max派生（默认±5），均未套用FastDSAC的调整。
+三套前端分别属于Actor、online Critic和target Critic，无跨网络参数/状态共享。
+单次Critic前向由原来的两个前端调用减为一个；不缓存已计算特征，不跨更新复用计算图。
+
+INI的PER enabled/length仍为None，按已有循环规则自动生效为True/32；alpha=beta0=0.4不变。
+默认项目配置因此使用循环PER；`--network native`仍恢复原生裸观测架构和PER默认False/1，
+`--per False`可显式关闭循环PER。容量262144、batch2048、warmup100000、n_step3、每recv更新2次不变。
+本轮复用了原有记忆边界与32步历史重建，没有执行第3步的终止/评估语义调整。
+同一回放样本的current/next上下文只拼接一次，Actor/online/target复用只读上下文；
+各自前向仍生成独立h/c与计算图，未缓存旧特征或跨优化器步骤复用梯度图。
+静态证据见 [components-review.json](components-review.json)；运行验收仍留第6步，不宣称已通过运行或学习效果验收。
 
 ## 后续阶段边界
 
 - 第3步：环境/公共语义与统一评估协议；当前超时和评估特殊行为均保留。
-- 第4步：组件路径完善和双Q骨干共享方案；需按审核后的架构执行。
+- 第4步已完成：共享双Q前端，Actor保留完整原生网络；运行验证留第6步。
 - 第5步：公共搜索、受控实验、profile、导出、下载及远程完整恢复等套件。
 - 第6步：原生数值对照、组件与边界检查、最小运行验收。
 
