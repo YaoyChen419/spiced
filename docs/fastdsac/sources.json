@@ -161,7 +161,8 @@
     "pufferlib/fast_dsac/replay_config.py",
     "pufferlib/fast_dsac/platform_config.py",
     "pufferlib/utils.py",
-    "pufferlib/fast_dsac/experiments.py"
+    "pufferlib/fast_dsac/experiments.py",
+    "pufferlib/fast_dsac/profiling.py"
   ],
   "reviewed_baseline": {
     "action_type": "continuous",
@@ -309,17 +310,17 @@
   },
   "alignment_repairs": {
     "step": 5,
-    "scope": "sweep and controlled_exp actual parameter, budget and observation adapters",
+    "scope": "bounded profiling of actual FastDSAC training loop",
     "implementation": "wired_static_review_only",
     "native_defaults": "preserved unless explicitly overridden",
     "runtime_validation": "not_run",
     "remaining": [
-      "profile/export/autotune/sanity adapters",
+      "export/autotune/sanity adapters",
       "optional Carbs sweep interface",
       "remote load_id",
       "runtime acceptance requires separate scope confirmation"
     ],
-    "static_review": "58 source/AST comparisons matched; native learner, search algorithms and PPO paths retained",
+    "static_review": "41 source/AST comparisons matched; native learning core and ordinary train path retained",
     "checkpoint_schema": 5,
     "legacy_checkpoint_schemas": [
       1,
@@ -333,12 +334,13 @@
     "artifact_payload": "single existing atomic unified checkpoint; no reload/reserialization or duplicate trainer state",
     "artifact_final": "run_id model collection retained; final checkpoint not submitted twice",
     "artifact_runtime_validation": "not_run; no SDK imports or upload",
-    "substep": "5A",
+    "substep": "5B",
     "suite_algorithms": [
       "Random",
       "ParetoGenetic",
       "Protein"
     ],
-    "suite_parameters": "explicit platform aliases, native/PER inline overrides; ineffective/conflicting controls rejected"
+    "suite_parameters": "explicit platform aliases, native/PER inline overrides; ineffective/conflicting controls rejected",
+    "profiling": "explicit mode; at most configured vector iterations including warmup; no algorithm budget override; local trace only"
   }
 }

@@ -1685,7 +1685,10 @@ def sanity(env_name, args=None):
 
 
 def profile(args=None, env_name=None, vecenv=None, policy=None):
-    args = load_config()
+    args = args or load_config(env_name)
+    if args.get("agent", "ppo") == "fastdsac":
+        from pufferlib.fast_dsac.profiling import profile as profile_fastdsac
+        return profile_fastdsac(env_name or args["env_name"], args, vecenv=vecenv, policy=policy)
     vecenv = vecenv or load_env(env_name, args)
     policy = policy or load_policy(args, vecenv)
 
@@ -1814,6 +1817,8 @@ def load_config(env_name, config_dir=None):
     parser.add_argument("--fastdsac-config", type=str, default=None, help="Explicit native FastDSAC JSON configuration")
     parser.add_argument("--fastdsac-per-config", type=str, default=None,
                         help="Separate explicit PER JSON; new runs default off, loading inherits saved replay settings")
+    parser.add_argument("--fastdsac-profile-steps", type=int, default=10,
+                        help="Maximum complete vector iterations in FastDSAC profile mode; includes collection warmup")
     parser.add_argument("--fastdsac-experiments-config", type=str, default=None,
                         help="Explicit JSON sweep/controlled_exp spaces using the platform schema")
     parser.add_argument("--fastdsac-platform-keys", nargs="+", default=None,

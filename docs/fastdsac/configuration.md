@@ -208,3 +208,14 @@ score、uptime、agent_steps 和 vector_steps 从同一批含目标指标的最�
 本步仅静态审查，未启动搜索、网格实验、测试、编译、训练或 W&B。profile/export/autotune/sanity、Carbs 及远程 load_id 的剩余适配不在本步宣称完成。
 
 对不含 Drive 的 native_mlp，显式编码器宽度会报错；非循环网络不接受 BPTT 参数。train.batch_size 仅在循环采集或显式平台周期换算中生效，不把它当作学习 batch；需要学习 batch 时使用 fastdsac.batch_size 或已支持的 train.minibatch_size。这样不会把根本不进入当前架构的旋钮记录成有效实验。
+
+
+## profile 套件（修复 5B，2026-10-28）
+
+FastDSAC 的 profile 入口调用现有 FastDSAC train，不再构造 PPO 训练器；原 PPO profile 主体保留，只修正入口忽略传入 args/env_name 的问题。新增 --fastdsac-profile-steps，默认最多采集 10 个完整向量步，包含原配置的 warmup；达到上限或原预算结束就退出，不修改 total_timesteps、scheduler、PER beta 的原始进度分母、batch、网络、AMP 或 compile 配置。resume 仍按原接口恢复 learner 并重建空 replay，采样上限按本次进程完成的向量步计数。
+
+只有显式 profile 模式使用本地 NoLogger，关闭周期/最终 checkpoint、标准评估、WOSAC、视频与 artifact 上传；普通 train 的生命周期保持不变。仍保存本次有效配置及正常触发的本地指标，config.fastdsac_profiling 记录上限和模式语义。已有外部环境由调用者拥有，工具创建的环境按训练原有 finally 规则关闭。
+
+Torch profiler 在 learner、replay、环境及初始观测构造后启动，记录实际训练循环和环境收尾；CPU 总是采集，只有实际 CUDA 设备才加入 CUDA activity。trace.json 放在本次独立 artifacts 目录，退出时停止并导出一次；输出本次完成的向量步数和 learner 调用数。若未执行更新，明确提示增加 profile 步数以覆盖 warmup 和 replay 就绪，不能把此 trace 当作学习吞吐结果。若循环中途异常，仍执行环境退出清理和 profiler 收尾；调用数只统计已完成并通知 profiler 的迭代。
+
+此入口是性能采样工具，执行它会真实采集并更新模型；本轮仅完成 41 项源码/AST 对照，没有启动 profile、测试、编译、训练或在线日志。未保证 profiler 与所有 Torch/CUDA/compile 组合的运行兼容性，仍需后续运行验收。export/autotune/sanity、可选 Carbs 和远程 load_id 留待后续项。

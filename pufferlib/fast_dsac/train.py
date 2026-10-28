@@ -127,12 +127,17 @@ def _configuration(env_name, full_args):
     return args, config, device, checkpoint
 
 
-def train(env_name, full_args, vecenv=None, policy=None, logger=None):
+def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profiler=None):
     from pufferlib.pufferl import load_env, NoLogger, WandbLogger, NeptuneLogger, Profile
 
     if policy is not None:
         raise pufferlib.APIUsageError("The native FastDSAC baseline constructs its own actor and critics")
     args, config, device, checkpoint = _configuration(env_name, full_args)
+    if _profiler is not None:
+        config["fastdsac_profiling"] = {"max_vector_steps": _profiler.limit,
+                                        "includes_collection_warmup": True,
+                                        "checkpoint_and_evaluation": False,
+                                        "algorithm_configuration": "unchanged"}
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -254,6 +259,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
         start_time = last_log_time = time.time()
         last_log_step = agent_steps
         last_log_received, last_log_valid = received, valid_received
+        if _profiler is not None:
+            _profiler.start(device, directory, q_updates)
         for collection_step, global_step in enumerate(range(start_step, args.total_timesteps)):
             mark_step()
             profile("eval", global_step)
@@ -335,9 +342,9 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
                             current_tokens=current_tokens, successor_tokens=successor_tokens,
                             empty_batches=empty_batches)
             done = next_step == args.total_timesteps
-            due = lambda interval: interval > 0 and (next_step % interval == 0 or done)
+            due = lambda interval: _profiler is None and interval > 0 and (next_step % interval == 0 or done)
             evaluate_due, render_due = due(args.eval_interval), due(args.render_interval)
-            checkpoint_due = due(args.save_interval) or done
+            checkpoint_due = _profiler is None and (due(args.save_interval) or done)
             wosac_due = checkpoint_due and config["eval"]["wosac_realism_eval"]
             evaluation_logs = {}
             if checkpoint_due or evaluate_due or render_due:
@@ -442,6 +449,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None):
                 last_log_step = agent_steps
                 last_log_received, last_log_valid = received, valid_received
                 profile.clear()
+            if _profiler is not None and _profiler.step(q_updates):
+                break
         completed = True
         return all_logs
     finally:
