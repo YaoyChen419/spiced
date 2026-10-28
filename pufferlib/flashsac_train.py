@@ -13,11 +13,24 @@ from pufferlib.training_runtime import load_config
 UPSTREAM = Path(__file__).resolve().parents[1] / 'third_party/flashsac'
 TRAIN_KEYS = {'seed', 'torch_deterministic', 'total_timesteps', 'batch_size',
               'rollout_horizon', 'data_dir', 'device', 'checkpoint_interval'}
+SECTION_ALIASES = {
+    'flashsac_adapter.recipe': 'recipe',
+    'flashsac_adapter.network': 'network',
+    'flashsac_adapter.updates_per_receive': 'updates_per_receive',
+    'flashsac.buffer_max_length': 'buffer_max_transitions',
+    'flashsac.sample_batch_size': 'sample_batch_size',
+    'flashsac.compile_mode': 'compile_mode',
+    'flashsac_per.enabled': 'per',
+    'flashsac_per.length': 'per_sequence_length',
+    'flashsac_per.alpha': 'per_alpha',
+    'flashsac_per.beta0': 'per_beta0',
+    'flashsac_per.epsilon': 'per_eps',
+}
 
 
 def load_native_recipe(name, seed, total_steps, *, receive_size=None,
                        updates_per_receive=None, device=None, buffer_max_transitions=262144,
-                       compile_mode='default', sample_batch_size=None):
+                       compile_mode='default', sample_batch_size=None, native_overrides=None):
     """Compose untouched upstream YAML with the chosen official script overrides."""
     from hydra import compose, initialize_config_dir
     from omegaconf import OmegaConf
@@ -41,6 +54,19 @@ def load_native_recipe(name, seed, total_steps, *, receive_size=None,
                       f'agent.compile_mode={compile_mode}'))
     if sample_batch_size is not None:
         overrides.append(f'agent.sample_batch_size={sample_batch_size}')
+    # Sparse project overrides are applied before resolving the official formulas.
+    # Seed/device/capacity/batch/compile mode have one platform-owned input each.
+    native_overrides = {key: value for key, value in (native_overrides or {}).items()
+                        if value is not None}
+    owned = {'seed', 'device_type', 'buffer_max_length', 'sample_batch_size',
+             'compile_mode', 'temp_target_entropy', 'learning_rate_warmup_step',
+             'learning_rate_decay_step', 'asymmetric_observation'}
+    if owned & native_overrides.keys():
+        raise ValueError(f'Derived or separately configured FlashSAC fields: {sorted(owned & native_overrides.keys())}')
+    for key, value in native_overrides.items():
+        native_key = 'normalized_G_max' if key == 'normalized_g_max' else key
+        target = key if key in ('gamma', 'n_step') else f'agent.{native_key}'
+        overrides.append(f'{target}={json.dumps(value)}')
     if receive_size is not None:
         overrides.extend((f'num_train_envs={receive_size}',
                           f'updates_per_interaction_step={updates_per_receive}',
@@ -81,25 +107,25 @@ def load_args(argv=None):
                          '[--recipe {base,mujoco,isaaclab}] [--describe] [platform options]')
     parser = argparse.ArgumentParser(description='SPiCED FlashSAC: shared PufferLib platform',
                                      add_help=False)
-    parser.add_argument('--recipe', default='isaaclab', choices=('base', 'mujoco', 'isaaclab'),
+    parser.add_argument('--recipe', '--flashsac-adapter.recipe', default='isaaclab', choices=('base', 'mujoco', 'isaaclab'),
                         help='Official config source; user-selected default: isaaclab')
-    parser.add_argument('--network', choices=('native', 'drive-lstm'), default='native',
+    parser.add_argument('--network', '--flashsac-adapter.network', choices=('native', 'drive-lstm'), default='native',
                         help='Native FlashSAC baseline or explicit shared Drive/LSTM comparison')
-    parser.add_argument('--compile-mode', default='default',
+    parser.add_argument('--compile-mode', '--flashsac.compile-mode', default='default',
                         choices=('default', 'auto', 'reduce-overhead', 'max-autotune',
                                  'max-autotune-no-cudagraphs'),
                         help='Execution mode: default avoids CUDA Graph pools for variable PER/LSTM shapes')
-    parser.add_argument('--buffer-max-transitions', type=int, default=262144,
+    parser.add_argument('--buffer-max-transitions', '--flashsac.buffer-max-length', type=int, default=262144,
                         help='Project replay capacity; native warmup stays unchanged')
-    parser.add_argument('--sample-batch-size', type=int, default=None,
+    parser.add_argument('--sample-batch-size', '--flashsac.sample-batch-size', type=int, default=None,
                         help='Learning replay batch; omit to retain the official recipe default')
-    parser.add_argument('--per', type=_boolean, default=None)
-    parser.add_argument('--per-sequence-length', type=int, default=None,
+    parser.add_argument('--per', '--flashsac-per.enabled', type=_boolean, default=None)
+    parser.add_argument('--per-sequence-length', '--flashsac-per.length', type=int, default=None,
                         help='Native PER uses 1; Drive/LSTM segment PER uses 32')
-    parser.add_argument('--per-alpha', type=float, default=0.4)
-    parser.add_argument('--per-beta0', type=float, default=0.4)
-    parser.add_argument('--per-eps', type=float, default=1e-6)
-    parser.add_argument('--updates-per-receive', type=float, default=None,
+    parser.add_argument('--per-alpha', '--flashsac-per.alpha', type=float, default=0.4)
+    parser.add_argument('--per-beta0', '--flashsac-per.beta0', type=float, default=0.4)
+    parser.add_argument('--per-eps', '--flashsac-per.epsilon', type=float, default=1e-6)
+    parser.add_argument('--updates-per-receive', '--flashsac-adapter.updates-per-receive', type=float, default=None,
                         help='Update credit per vector recv; defaults to the selected official recipe')
     parser.add_argument('--load-mode', choices=('policy', 'learning'), default=None,
                         help='Explicit training load: actor-only or native learning-state restore')
@@ -108,8 +134,13 @@ def load_args(argv=None):
     parser.add_argument('--describe', action='store_true',
                         help='Show resolved platform/reference configs without starting a simulator')
     args = load_config('puffer_drive', argv=argv[2:], parser=parser,
-                       sections=('base', 'vec', 'env', 'policy', 'rnn', 'train', 'eval'),
-                       train_keys=TRAIN_KEYS)
+                       sections=('base', 'vec', 'env', 'policy', 'rnn', 'train', 'eval',
+                                 'flashsac', 'flashsac_adapter', 'flashsac_per'),
+                       train_keys=TRAIN_KEYS, section_aliases=SECTION_ALIASES)
+    for action in parser._actions:
+        value = args.get(action.dest)
+        if action.choices is not None and value is not None and value not in action.choices:
+            raise ValueError(f'Invalid configured {action.dest}: {value!r}')
     args['mode'] = argv[0]
     if args['load_id']:
         raise ValueError('Use a local platform checkpoint path; load-id transport is not supported')
@@ -159,7 +190,12 @@ def load_args(argv=None):
     args['native_reference'] = load_native_recipe(
         args['recipe'], args['train']['seed'], args['train']['total_timesteps'],
         buffer_max_transitions=args['buffer_max_transitions'],
-        compile_mode=args['compile_mode'], sample_batch_size=args['sample_batch_size'])
+        compile_mode=args['compile_mode'], sample_batch_size=args['sample_batch_size'],
+        native_overrides=args.get('flashsac'))
+    args['configuration_source'] = dict(platform='pufferlib/config/ocean/drive.ini',
+                                        native='pinned official recipe + project INI + explicit CLI',
+                                        native_overrides={key: value for key, value in args.get('flashsac', {}).items()
+                                                          if value is not None})
     if args['updates_per_receive'] is None:
         args['updates_per_receive'] = args['native_reference']['resolved']['updates_per_interaction_step']
         args['update_frequency_source'] = 'selected official recipe'

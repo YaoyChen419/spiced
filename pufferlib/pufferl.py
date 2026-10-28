@@ -5,8 +5,6 @@
 import contextlib
 import warnings
 
-warnings.filterwarnings("error", category=RuntimeWarning)
-
 import os
 import sys
 import glob
@@ -31,23 +29,14 @@ from torch.distributed.elastic.multiprocessing.errors import record
 import torch.utils.cpp_extension
 
 import pufferlib
-import pufferlib.sweep
 import pufferlib.vector
 import pufferlib.pytorch
 import pufferlib.utils
 
-from pufferlib.ocean.benchmark.evaluator import Evaluator
 from pufferlib.training_runtime import (
     TrainingDashboard, Profile, Utilization, abbreviate, duration, fmt_perf,
     dist_sum, dist_mean, load_env, load_config,
 )
-
-try:
-    from pufferlib import _C
-except ImportError:
-    raise ImportError(
-        "Failed to import C/CUDA advantage kernel. If you have non-default PyTorch, try installing with --no-build-isolation"
-    )
 
 import rich
 import rich.traceback
@@ -57,10 +46,6 @@ from rich_argparse import RichHelpFormatter
 
 rich.traceback.install(show_locals=False)
 
-import signal  # Aggressively exit on ctrl+c
-
-signal.signal(signal.SIGINT, lambda sig, frame: os._exit(0))
-
 # Assume advantage kernel has been built if CUDA compiler is available
 ADVANTAGE_CUDA = shutil.which("nvcc") is not None
 
@@ -68,8 +53,25 @@ ADVANTAGE_CUDA = shutil.which("nvcc") is not None
 from pufferlib.training_logging import NoLogger, NeptuneLogger, WandbLogger
 
 
+_C = None
+
+
+def _load_ppo_kernel():
+    global _C
+    if _C is None:
+        warnings.filterwarnings("error", category=RuntimeWarning)
+        try:
+            from pufferlib import _C
+        except ImportError:
+            raise ImportError(
+                "Failed to import C/CUDA advantage kernel. If you have non-default PyTorch, try installing with --no-build-isolation"
+            )
+
+
 class PuffeRL(TrainingDashboard):
     def __init__(self, config, vecenv, policy, logger=None, full_args=None):
+        # Register PPO's advantage operators only when constructing its learner.
+        _load_ppo_kernel()
         self.full_args = full_args
         # Backend perf optimization
         torch.set_float32_matmul_precision("high")
@@ -681,6 +683,7 @@ class PuffeRL(TrainingDashboard):
             human_replay_eval = self.config["eval"]["human_replay_eval"]
             self_play_eval = self.config["eval"]["self_play_eval"]
 
+            from pufferlib.ocean.benchmark.evaluator import Evaluator
             self.evaluator = Evaluator(self.full_args, self.logger)
 
             if human_replay_eval:
@@ -884,6 +887,7 @@ def compute_puff_advantage(
     nvcc (in cuda-dev-tools or in a cuda-dev docker base) for PufferLib to
     compile the fast version."""
 
+    _load_ppo_kernel()
     device = values.device
     if not ADVANTAGE_CUDA:
         values = values.cpu()
@@ -942,6 +946,11 @@ def downsample(arr, m):
 
 def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     args = args or load_config(env_name)
+    if args.get('algorithm') == 'FlashSAC':
+        if env_name != 'puffer_drive' or any(value is not None for value in (vecenv, policy, logger)):
+            raise pufferlib.APIUsageError('FlashSAC currently owns its Drive environment, models and logger')
+        from pufferlib.flashsac_loop import run_training
+        return run_training(args)
 
     # Assume TorchRun DDP is used if LOCAL_RANK is set
     if "LOCAL_RANK" in os.environ:
@@ -1020,6 +1029,11 @@ def eval(env_name, args=None, vecenv=None, policy=None):
     """Evaluate a policy."""
 
     args = args or load_config(env_name)
+    if args.get('algorithm') == 'FlashSAC':
+        if env_name != 'puffer_drive' or vecenv is not None or policy is not None:
+            raise pufferlib.APIUsageError('FlashSAC evaluation constructs an isolated Drive environment and saved policy')
+        from pufferlib.flashsac_checkpoint import run_evaluation
+        return run_evaluation(args)
     args["env"]["termination_mode"] = 0
 
     wosac_enabled = args["eval"]["wosac_realism_eval"]
@@ -1210,6 +1224,7 @@ def verify(env_name, args=None, vecenv=None):
 
 
 def sweep(args=None, env_name=None):
+    import pufferlib.sweep
     args = args or load_config(env_name)
     if not args["wandb"] and not args["neptune"]:
         raise pufferlib.APIUsageError("Sweeps require either wandb or neptune")
@@ -1487,6 +1502,19 @@ def load_policy(args, vecenv, env_name=""):
 
 
 def main():
+    selector = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    selector.add_argument('--agent', choices=('ppo', 'flashsac'), default='ppo')
+    selected, remaining = selector.parse_known_args(sys.argv[1:])
+    if selected.agent == 'flashsac':
+        # The same parser/configuration path serves both public and legacy entry.
+        # Unsupported suite modes are rejected there instead of falling into PPO.
+        from pufferlib.flashsac_train import main as flashsac_main
+        return flashsac_main(remaining)
+    # Keep PPO CLI policy out of the independent FlashSAC runtime.
+    import signal
+    warnings.filterwarnings("error", category=RuntimeWarning)
+    signal.signal(signal.SIGINT, lambda sig, frame: os._exit(0))
+    sys.argv[1:] = remaining
     err = "Usage: puffer [train, eval, sweep, controlled_exp, autotune, profile, export, sanity] [env_name] [optional args]. --help for more info"
     if len(sys.argv) < 3:
         raise pufferlib.APIUsageError(err)

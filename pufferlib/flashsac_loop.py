@@ -231,7 +231,8 @@ def run_training(args):
             device=args['train']['device'],
             buffer_max_transitions=args['buffer_max_transitions'],
             compile_mode=args['compile_mode'],
-            sample_batch_size=args['sample_batch_size'])['resolved']
+            sample_batch_size=args['sample_batch_size'],
+            native_overrides=args.get('flashsac'))['resolved']
         config = args['native_training']['agent']
         print(f"[FlashSAC] network={args['network']} agents={vecenv.num_agents} "
               f"recv={vecenv.agents_per_batch} batch={config['sample_batch_size']} "

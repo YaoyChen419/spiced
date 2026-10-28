@@ -156,7 +156,8 @@ def load_env(env_name, args):
     return pufferlib.vector.make(make_env, env_kwargs=args["env"], **args["vec"])
 
 
-def load_config(env_name, config_dir=None, *, argv=None, parser=None, sections=None, train_keys=None):
+def load_config(env_name, config_dir=None, *, argv=None, parser=None, sections=None, train_keys=None,
+                section_aliases=None):
     if parser is None:
         parser = argparse.ArgumentParser(
             description=f":blowfish: PufferLib [bright_cyan]{pufferlib.__version__}[/]"
@@ -206,6 +207,11 @@ def load_config(env_name, config_dir=None, *, argv=None, parser=None, sections=N
         else:
             raise pufferlib.APIUsageError("No config for env_name {}".format(env_name))
 
+    # Algorithm defaults are opt-in; the PPO parser must not absorb these fields.
+    for section in ('flashsac', 'flashsac_adapter', 'flashsac_per'):
+        if p.has_section(section) and (sections is None or section not in sections):
+            p.remove_section(section)
+
     # Optional section/key selection for algorithms with their own training parameters.
     if sections is not None:
         for section in list(p.sections()):
@@ -225,6 +231,12 @@ def load_config(env_name, config_dir=None, *, argv=None, parser=None, sections=N
 
     for section in p.sections():
         for key in p[section]:
+            alias = (section_aliases or {}).get(f'{section}.{key}')
+            if alias is not None:
+                # Canonical INI values feed the existing CLI action. Both CLI
+                # spellings share that action, so explicit flags still win.
+                parser.set_defaults(**{alias: puffer_type(p[section][key])})
+                continue
             fmt = f"--{key}" if section == "base" else f"--{section}.{key}"
             parser.add_argument(fmt.replace("_", "-"), default=puffer_type(p[section][key]), type=puffer_type)
 
