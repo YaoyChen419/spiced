@@ -328,7 +328,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                         history_rejected += replay.last_history_rejected
                         current_tokens += replay.last_current_tokens
                         successor_tokens += replay.last_successor_tokens
-                    if batch.numel() == 0:
+                    learned_positions = batch.numel() if recurrent or use_per else batch.batch_size[0]
+                    if learned_positions == 0:
                         empty_batches += 1
                         continue
                     if use_per:
@@ -336,11 +337,11 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                                                  priority_feedback=replay.update_priorities)
                     else:
                         metrics = learner.update(batch, global_step, update_index, metrics)
-                    trained += batch.numel()
+                    trained += learned_positions
                     q_updates += 1
                     if update_actor:
                         actor_updates += 1
-                        actor_samples += batch.numel()
+                        actor_samples += learned_positions
             learner.step_schedulers()
             if global_step % profile.frequency == 0:
                 profile.end()

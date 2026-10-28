@@ -71,11 +71,15 @@ class DriveReplay(SimpleReplayBuffer):
         expected = workers[:, None] * width + np.arange(width)
         if (not np.array_equal(groups, expected) or np.unique(workers).size != workers.size
                 or np.any((workers < 0) | (workers >= len(self.worker_views)))
-                or data.numel() != len(ids) or valid.shape != (len(ids),)):
+                or data.batch_size != torch.Size([len(ids)]) or valid.shape != (len(ids),)):
             raise ValueError("Replay writes require complete unique stable-ID worker groups")
         membership_changed = False
         if metadata is not None and (not isinstance(metadata, dict) or set(metadata) != set(workers)):
             raise ValueError("CPU clock metadata must describe exactly the arriving workers")
+        if len(ids) == 0:
+            # Other workers can first return reset observations, with no pending
+            # action. This is an empty write, not a replay step or a placeholder.
+            return
         for row, worker in enumerate(workers):
             view = self.worker_views[int(worker)]
             region = slice(row * width, (row + 1) * width)
@@ -135,7 +139,7 @@ class DriveReplay(SimpleReplayBuffer):
                 "effective_n_steps": effective_n_steps,
             },
         }, batch_size=[self.n_env * batch_size], device=self.device)
-        self.last_sampled = data.numel()
+        self.last_sampled = data.batch_size[0]
         valid = torch.gather(self.valid, 1, indices).reshape(self.n_env * batch_size)
         # No rejection-resampling, priorities, padding loss, or fixed-size refill.
         data = data[valid]

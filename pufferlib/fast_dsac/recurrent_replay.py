@@ -25,7 +25,7 @@ class RecurrentBatch:
 
     def numel(self):
         """Count learning positions, excluding all context-only tokens."""
-        return self.data.numel()
+        return self.data.batch_size[0]
 
 
 class RecurrentReplay(DriveReplay):
@@ -138,9 +138,9 @@ class RecurrentReplay(DriveReplay):
             raise pufferlib.APIUsageError("Collect transitions before sampling recurrent replay")
         # One native proposal draw. Locations undergo the exact same validity filter.
         data, locations = super().sample(batch_size, return_locations=True)
-        self.last_valid_draws = data.numel()
+        self.last_valid_draws = data.batch_size[0]
         self.last_history_rejected = 0
-        if data.numel() == 0:
+        if data.batch_size[0] == 0:
             return self._empty(data)
         agents, slots = locations.unbind(1)
         steps = self.clock_at("collection_steps", agents, slots)
@@ -159,8 +159,8 @@ class RecurrentReplay(DriveReplay):
         data = data[complete]
         agents, slots, lengths = agents[complete], slots[complete], lengths[complete]
         history_slots = history_slots[complete]
-        self.last_history_rejected = self.last_valid_draws - data.numel()
-        if data.numel() == 0:
+        self.last_history_rejected = self.last_valid_draws - data.batch_size[0]
+        if data.batch_size[0] == 0:
             return self._empty(data)
         dones = data["next"]["dones"].bool()
         timeouts = data["next"]["truncations"].bool()

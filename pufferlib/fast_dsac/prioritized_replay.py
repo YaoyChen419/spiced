@@ -91,7 +91,7 @@ class _PrioritizedSampling:
         self.last_sampled = learning_positions
         self.last_unique_segments, self.last_unique_positions = ids.numel(), rows.numel()
         data = unique_data[learning_inverse]
-        self.last_valid_draws = data.numel()
+        self.last_valid_draws = data.batch_size[0]
         return PrioritizedBatch(
             data=data, current_history=current,
             current_indices=None if current_indices is None else current_indices[learning_inverse],
