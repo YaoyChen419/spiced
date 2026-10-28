@@ -163,18 +163,22 @@ class PrioritizedSegments:
                              self.segment_lengths.flatten()[indices], probabilities, weights, self.source)
 
     def _check_sample(self, sample):
+        """Validate structure on CPU and return device checks for one combined read."""
         if not isinstance(sample, SegmentSample) or sample.source is not self.source:
             raise pufferlib.APIUsageError("PER feedback must refer to a sample from this replay session")
         indices, generations = sample.segment_ids, sample.generations
         if (indices.ndim != 1 or indices.numel() == 0 or indices.dtype != torch.long
                 or generations.shape != indices.shape or generations.dtype != torch.long
                 or indices.device != self.device or generations.device != self.device
-                or ((indices < 0) | (indices >= self.mass.numel())).any().item()):
+                or sample.lengths.shape != indices.shape or sample.lengths.dtype != torch.long
+                or sample.lengths.device != self.device):
             raise pufferlib.APIUsageError("Invalid PER segment IDs or generations")
-        alive = self.ready.flatten()[indices] & (self.generations.flatten()[indices] == generations)
-        if not alive.all().item():
-            self.stale_feedback += int((~alive).sum().item())
-            raise pufferlib.APIUsageError("PER segment data was overwritten; stale priority feedback rejected")
+        invalid = (indices < 0) | (indices >= self.mass.numel())
+        # Clamp only the validation gather, so malformed IDs can be reported
+        # without a device-side indexing failure before the combined CPU read.
+        safe = indices.clamp(0, self.mass.numel() - 1)
+        alive = self.ready.flatten()[safe] & (self.generations.flatten()[safe] == generations)
+        return invalid.any().long(), (~alive).sum()
 
     @torch.no_grad()
     def update(self, sample, errors, mask):
@@ -183,18 +187,27 @@ class PrioritizedSegments:
         Duplicate draws use the maximum NEW mass, not max(old mass,new mass).
         Invalid/padded errors are selected out before aggregation, including NaNs.
         """
-        self._check_sample(sample)
+        invalid_ids, stale = self._check_sample(sample)
         shape = (sample.segment_ids.numel(), self.length)
         if (errors.shape != shape or mask.shape != shape or not errors.is_floating_point()
                 or mask.dtype != torch.bool or errors.device != self.device or mask.device != self.device):
             raise pufferlib.APIUsageError("PER feedback requires matching floating errors and boolean [segments,L] masks")
         positions = torch.arange(self.length, device=self.device)[None, :]
-        if (mask & (positions >= sample.lengths[:, None])).any().item() or not mask.any(dim=1).all().item():
-            raise pufferlib.APIUsageError("Every sampled segment needs valid feedback within its real length")
+        invalid_mask = (mask & (positions >= sample.lengths[:, None])).any() | ~mask.any(dim=1).all()
         priorities = torch.where(mask, errors.float(), 0).sum(dim=1)
         mass = (priorities.clamp_min(0) + self.eps).pow(self.alpha)
         finite = torch.isfinite(mass)
-        self.nonfinite_updates += int((~finite).sum().item())
+        invalid_ids, stale, invalid_mask, nonfinite = torch.stack(
+            (invalid_ids, stale, invalid_mask.long(), (~finite).sum())).cpu().tolist()
+        # Preserve checks and error precedence before any priority-state mutation.
+        if invalid_ids:
+            raise pufferlib.APIUsageError("Invalid PER segment IDs or generations")
+        if stale:
+            self.stale_feedback += stale
+            raise pufferlib.APIUsageError("PER segment data was overwritten; stale priority feedback rejected")
+        if invalid_mask:
+            raise pufferlib.APIUsageError("Every sampled segment needs valid feedback within its real length")
+        self.nonfinite_updates += nonfinite
         mass = torch.where(finite, mass, self.max_mass)
         self.max_mass.copy_(torch.maximum(self.max_mass, mass.max()))
         self.mass.flatten().scatter_reduce_(0, sample.segment_ids, mass, reduce="amax", include_self=False)

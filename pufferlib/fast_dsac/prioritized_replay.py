@@ -224,6 +224,6 @@ class PrioritizedRecurrentReplay(_PrioritizedSampling, RecurrentReplay):
         self._segments(alpha, eps, length, True)
 
     @torch.no_grad()
-    def extend(self, data, valid):
-        super().extend(data, valid)
+    def extend(self, data, valid, *, metadata=None):
+        super().extend(data, valid, metadata=metadata)
         self.segments.record(self.ptr - 1, valid, data["next"]["dones"].bool(), memory_end=self._previous[2])

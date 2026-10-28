@@ -39,7 +39,7 @@ class RecurrentReplay(DriveReplay):
         self.device = self.observations.device
         self.sequence_length = sequence_length
         self.timeout_bootstrap = timeout_bootstrap
-        # Collection is full-vector: clocks and boundaries are shared across IDs.
+        # Worker-local clocks; GPU copies are used only for sampled history queries.
         self.collection_steps = torch.full((buffer_size,), -1, dtype=torch.long, device=self.device)
         self.memory_windows = torch.full_like(self.collection_steps, -1)
         self.memory_positions = torch.full_like(self.collection_steps, -1)
@@ -49,21 +49,29 @@ class RecurrentReplay(DriveReplay):
         self.last_current_tokens = self.last_successor_tokens = 0
 
     @torch.no_grad()
-    def extend(self, data, valid):
+    def extend(self, data, valid, *, metadata=None):
         if data.batch_size != torch.Size([self.n_env]) or valid.shape != (self.n_env,) or valid.dtype != torch.bool:
             raise pufferlib.APIUsageError("Recurrent replay requires a complete stable-ID vector and boolean validity")
-        fields = ("_collection_step", "_memory_window", "_memory_position", "_memory_end", "_timeout_bootstrap")
-        values = []
-        for name in fields:
-            value = data[name]
-            expected_dtype = torch.bool if name == "_memory_end" else torch.long
-            if value.shape != (self.n_env,) or value.dtype != expected_dtype:
-                raise pufferlib.APIUsageError("Recurrent collection metadata shape/dtype differs")
-            values.append(value.long())
-        metadata = torch.stack(values, dim=1)
-        if not torch.all(metadata == metadata[0]).item():
-            raise pufferlib.APIUsageError("Recurrent replay currently requires shared full-vector clocks")
-        step, window, position, ends, mode = metadata[0].cpu().tolist()
+        if metadata is None:
+            # Compatibility for callers using the original tensor-based interface.
+            fields = ("_collection_step", "_memory_window", "_memory_position", "_memory_end", "_timeout_bootstrap")
+            values = []
+            for name in fields:
+                value = data[name]
+                expected_dtype = torch.bool if name == "_memory_end" else torch.long
+                if value.shape != (self.n_env,) or value.dtype != expected_dtype:
+                    raise pufferlib.APIUsageError("Recurrent collection metadata shape/dtype differs")
+                values.append(value.long())
+            values = torch.stack(values, dim=1)
+            if not torch.all(values == values[0]).item():
+                raise pufferlib.APIUsageError("Recurrent replay requires shared worker clocks")
+            step, window, position, ends, mode = values[0].cpu().tolist()
+        else:
+            if (not isinstance(metadata, tuple) or len(metadata) != 5
+                    or any(type(metadata[index]) is not int or metadata[index] < 0 for index in (0, 1, 2))
+                    or type(metadata[3]) is not bool or type(metadata[4]) is not int or metadata[4] not in (0, 1)):
+                raise pufferlib.APIUsageError("CPU worker metadata requires (step, window, position, end, timeout_mode)")
+            step, window, position, ends, mode = metadata
         if mode != int(self.timeout_bootstrap == "final_observation"):
             raise pufferlib.APIUsageError("Collector and replay timeout bootstrap modes differ")
         expected_window, expected_position = ((window if self.is_worker_view else 0), 0) if self._previous is None else (

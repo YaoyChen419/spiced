@@ -61,7 +61,7 @@ class DriveReplay(SimpleReplayBuffer):
             self.worker_views.append(view)
 
     @torch.no_grad()
-    def extend_workers(self, data, valid, ids):
+    def extend_workers(self, data, valid, ids, *, metadata=None):
         """Write only arrived worker transitions; never synthesize missing rows."""
         if self.worker_views is None:
             raise ValueError("Worker replay views must be initialized before partial writes")
@@ -74,12 +74,17 @@ class DriveReplay(SimpleReplayBuffer):
                 or data.numel() != len(ids) or valid.shape != (len(ids),)):
             raise ValueError("Replay writes require complete unique stable-ID worker groups")
         membership_changed = False
+        if metadata is not None and (not isinstance(metadata, dict) or set(metadata) != set(workers)):
+            raise ValueError("CPU clock metadata must describe exactly the arriving workers")
         for row, worker in enumerate(workers):
             view = self.worker_views[int(worker)]
             region = slice(row * width, (row + 1) * width)
             before = ((view.segments.num_ready, view.segments.expired_segments)
                       if hasattr(self, "segments") else None)
-            view.extend(data[region], valid[region])
+            if metadata is None:
+                view.extend(data[region], valid[region])
+            else:
+                view.extend(data[region], valid[region], metadata=metadata[int(worker)])
             if before is not None:
                 membership_changed |= before != (view.segments.num_ready, view.segments.expired_segments)
         self.ptr = max(view.ptr for view in self.worker_views)

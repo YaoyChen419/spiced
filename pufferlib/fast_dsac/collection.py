@@ -150,6 +150,7 @@ class DriveTransitions:
         self.pending[ids] = False
         self.last_environment_infos = environment_infos
         self.last_raw_rewards = rewards
+        self.last_valid_count = int(np.count_nonzero(valid[order]))
         return data, torch.as_tensor(valid[order], device=self.device)
 
 
@@ -243,14 +244,14 @@ class RecurrentCollector:
             self.window_steps = self.window_slots = 0
         # A late worker's outstanding transition still belongs to its old window.
         # Close it on arrival, before that worker's next action uses zero memory.
-        transition_workers = self.transitions.transition_ids // width
-        for name, values in (("_collection_step", self.pending_steps),
-                             ("_memory_window", self.pending_windows),
-                             ("_memory_position", self.pending_positions)):
-            data[name] = torch.as_tensor(values[transition_workers].copy(), device=self.device)
-        data["_timeout_bootstrap"] = torch.full((data.numel(),),
-            int(self.timeout_bootstrap == "final_observation"), dtype=torch.long, device=self.device)
-        data["_memory_end"] = torch.as_tensor(self.reset_pending[transition_workers].copy(), device=self.device)
+        transition_workers = self.transitions.transition_ids[::width] // width
+        # Control metadata stays on CPU, once per worker rather than per agent.
+        # Snapshot before clearing reset_pending for the newly received workers.
+        self.last_worker_metadata = {
+            int(worker): (int(self.pending_steps[worker]), int(self.pending_windows[worker]),
+                          int(self.pending_positions[worker]), bool(self.reset_pending[worker]),
+                          int(self.timeout_bootstrap == "final_observation"))
+            for worker in transition_workers}
         returned_workers = self.transitions.ids[::width] // width
         reset_workers = returned_workers[self.reset_pending[returned_workers]]
         self.worker_windows[reset_workers] += 1

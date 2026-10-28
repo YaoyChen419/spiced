@@ -291,13 +291,14 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                         timeout = data["next"]["truncations"].bool()
                         data["next"]["observations"] = torch.where(
                             timeout[:, None], data["observations"], data["next"]["observations"])
-                replay.extend_workers(data, valid, transitions.transition_ids)
+                replay.extend_workers(data, valid, transitions.transition_ids,
+                                      metadata=collector.last_worker_metadata if recurrent else None)
                 observations = transitions.observations
                 if config["fastdsac_platform_projection"]["requires_full_masks"] and not transitions.masks.all():
                     raise pufferlib.APIUsageError("Platform agent-unit budget/period projection requires every received mask to be valid")
                 agent_steps += int(transitions.masks.sum())
                 received += transitions.receive_agents
-                valid_received += int(valid.sum().item())
+                valid_received += transitions.last_valid_count
                 for info in transitions.last_environment_infos:
                     for key, value in pufferlib.unroll_nested_dict(info):
                         if isinstance(value, (list, tuple, np.ndarray)):
