@@ -358,5 +358,20 @@
     "kl_regularization": "intentionally excluded",
     "C_browser_binary": "explicitly unsupported; use .pt and Python native evaluator/renderer",
     "input_data": "must be current native converter format; legacy 8-array files incompatible with 13-array delta_local loader"
+  },
+  "computation_optimization": {
+    "baseline": "6b82ee64",
+    "date": "2026-10-28",
+    "report": "computation-review.md",
+    "evidence": "computation-evidence.json",
+    "native_defaults": "unchanged",
+    "native_network_bytes": "unchanged",
+    "math_rng_and_update_schedule": "preserved; CPU native oracle exact; recurrent roundoff recorded",
+    "checkpoint_schema": 5,
+    "unit_tests": 8,
+    "source_comparisons": 21,
+    "cpu_architecture_matrix": 6,
+    "cuda_amp_compile": "uniform and PER passed",
+    "long_training": "not_run"
   }
 }

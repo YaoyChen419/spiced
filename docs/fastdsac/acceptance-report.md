@@ -58,3 +58,8 @@ CPU 的 18 项数值/梯度检查、5 项回归测试通过；最终 25 项源�
 5. 本轮为短程正确性验收，没有检验长期收敛、最终能力、大规模内存/吞吐或其他硬件/依赖版本。单设备、完整稳定 ID 向量、零观测噪声等既定接口限制继续保留。
 
 可复查的机器证据及源码 SHA256 见 [acceptance-evidence.json](acceptance-evidence.json)。最小 CPU 回归入口：`python -m unittest tests.test_fastdsac_acceptance -v`。本地详细运行脚本和原始产物保存在工作区的 `work/fastdsac_plan_20261026/`、`work/fastdsac_acceptance_20261028/`；二进制、地图副本、编译缓存和训练产物不提交 Git。
+
+
+## 后续去冗余复核
+
+本报告及 acceptance-evidence.json 对应基准提交 6b82ee64，源码哈希保留为该次验收快照。之后对学习公共目标、无用 Q 标准差/梯度及普通 LSTM 历史进行了等价计算优化，当前结果见 computation-review.md 与 computation-evidence.json；不把历史“learner 字节未变”的陈述套用到后续重构版本。

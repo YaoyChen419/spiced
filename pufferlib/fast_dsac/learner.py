@@ -15,7 +15,8 @@ from .architecture import model_spec, memory_from_spec
 from .config import BaseArgs
 from .networks import Actor, Critic
 from .per_computation import (per_inputs, prepare_actor, sample_actor, current_q,
-                              successor_q, policy_q, replay_mean, target_bounds)
+                              successor_q, policy_q, replay_mean, target_bounds,
+                              critic_means, prepare_history_actor)
 from .utils import EmpiricalNormalization, RewardNormalizer
 
 
@@ -156,21 +157,6 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         return (mean, std, q_value)
 
 
-    def compute_target_q(
-        r, done, bootstrap, discount, q, q_std, q_next, q_next_sample, next_log_prob
-    ):
-        done = done.float()
-        alpha = log_alpha.exp().detach()
-        target_q = r + bootstrap * discount * (q_next - alpha * next_log_prob)
-        target_q_sample = r + bootstrap * discount * (
-            q_next_sample - alpha * next_log_prob
-        )
-        td_bound = 3 * q_std
-        difference = torch.clamp(target_q_sample - q, -td_bound, td_bound)
-        target_q_bound = q + difference
-        return (target_q.detach(), target_q_bound.detach())
-
-
     @torch.no_grad()
     @torch._dynamo.disable
     def ema_update_tensor(
@@ -209,9 +195,10 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             discount = args.gamma ** data["next"]["effective_n_steps"]
             per_weights = None if inputs is None else inputs.weights
             with torch.no_grad():
-                if inputs is not None:
+                if prepared is not None:
                     next_state_actions, next_log_prob = sample_actor(
-                        actor, prepared.successor, inputs.successor_inverse, clip=policy_noise)
+                        actor, prepared.successor,
+                        None if inputs is None else inputs.successor_inverse, clip=policy_noise)
                 elif history is None:
                     next_state_actions, next_log_prob = actor(
                         next_observations, clip=policy_noise
@@ -270,59 +257,12 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 )
                 meanstd["mean_std1"] = mean_std1.detach()
                 meanstd["mean_std2"] = mean_std2.detach()
-                if inputs is not None:
-                    target_q1, target_q1_bound, target_q2_bound = target_bounds(
-                        rewards, bootstrap, discount, qf1.detach(), qf2.detach(),
-                        mean_std1.detach(), mean_std2.detach(),
-                        qf_target_next_value.detach(), qf_target_next_value_sample.detach(),
-                        next_log_prob.detach(), log_alpha)
-                    target_q2 = target_q1
-                elif args.use_cdq:
-                    target_q1, target_q1_bound = compute_target_q(
-                        rewards,
-                        dones,
-                        bootstrap,
-                        discount,
-                        qf1.detach(),
-                        mean_std1.detach(),
-                        qf_target_next_value.detach(),
-                        qf_target_next_value_sample.detach(),
-                        next_log_prob.detach(),
-                    )
-                    target_q2, target_q2_bound = compute_target_q(
-                        rewards,
-                        dones,
-                        bootstrap,
-                        discount,
-                        qf2.detach(),
-                        mean_std2.detach(),
-                        qf_target_next_value.detach(),
-                        qf_target_next_value_sample.detach(),
-                        next_log_prob.detach(),
-                    )
-                else:
-                    target_q1, target_q1_bound = compute_target_q(
-                        rewards,
-                        dones,
-                        bootstrap,
-                        discount,
-                        qf1.detach(),
-                        mean_std1.detach(),
-                        qf_target_next_value.detach(),
-                        qf_target_next_value_sample.detach(),
-                        next_log_prob.detach(),
-                    )
-                    target_q2, target_q2_bound = compute_target_q(
-                        rewards,
-                        dones,
-                        bootstrap,
-                        discount,
-                        qf2.detach(),
-                        mean_std2.detach(),
-                        qf_target_next_value.detach(),
-                        qf_target_next_value_sample.detach(),
-                        next_log_prob.detach(),
-                    )
+                target_q1, target_q1_bound, target_q2_bound = target_bounds(
+                    rewards, bootstrap, discount, qf1.detach(), qf2.detach(),
+                    mean_std1.detach(), mean_std2.detach(),
+                    qf_target_next_value.detach(), qf_target_next_value_sample.detach(),
+                    next_log_prob.detach(), log_alpha)
+                target_q2 = target_q1
                 qf1_std_detach = torch.clamp(qf1_std, min=0.0).detach()
                 qf2_std_detach = torch.clamp(qf2_std, min=0.0).detach()
                 bias = args.bias
@@ -382,9 +322,9 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 else data["observations"]
             )
             per_weights = None if inputs is None else inputs.weights
-            if inputs is not None:
+            if prepared is not None:
                 new_actions, new_log_prob = sample_actor(
-                    actor, prepared.current, inputs.batch.learning_inverse)
+                    actor, prepared.current, None if inputs is None else inputs.batch.learning_inverse)
             elif history is None:
                 new_actions, new_log_prob = actor(data["observations"])
             else:
@@ -394,9 +334,10 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             if inputs is not None:
                 qf1_value, qf2_value = policy_q(qnet, inputs, new_actions)
             else:
-                (qf1_value, qf1_std), (qf2_value, qf2_std) = (
-                    qnet(critic_observations, new_actions) if history is None else
-                    qnet.sequence_values(history.current_history, history.current_indices, new_actions))
+                qf1_value, qf2_value = critic_means(
+                    qnet, critic_observations, new_actions,
+                    None if history is None else history.current_history,
+                    None if history is None else history.current_indices)
             if args.use_cdq:
                 qf_value = torch.minimum(qf1_value, qf2_value)
             else:
@@ -513,27 +454,27 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
             ):
                 prepared = prepare_actor(actor, inputs, update_actor, args.obs_normalization)
+        elif recurrent and history.actor_plan is not None:
+            with torch.set_grad_enabled(update_actor), autocast(
+                device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
+            ):
+                prepared = prepare_history_actor(actor, history, update_actor)
         logs_dict = update_main(data, meanstd, logs_dict, history, prioritized is not None, inputs, prepared)
         if prioritized is not None:
             # Consume graph-owned errors before another compiled update can reuse
             # their buffers. The callback owns only metadata and detached scores.
             priority_feedback(prioritized, logs_dict.pop("_per_td_errors"))
         if update_actor:
-            if prioritized is None:
-                logs_dict = update_pol(data, logs_dict, history)
-            else:
-                # Only dQ/da is needed by the Actor; Q weights were already stepped.
-                # Keep action gradients, avoid unused Q-parameter backward work,
-                # and restore every original flag even when the update raises.
-                parameters = list(qnet.parameters())
-                requires_grad = [parameter.requires_grad for parameter in parameters]
-                try:
-                    for parameter in parameters:
-                        parameter.requires_grad_(False)
-                    logs_dict = update_pol(data, logs_dict, history, inputs, prepared)
-                finally:
-                    for parameter, enabled in zip(parameters, requires_grad):
-                        parameter.requires_grad_(enabled)
+            # Q has already stepped. Keep dQ/da, without unused Q-parameter grads.
+            parameters = list(qnet.parameters())
+            requires_grad = [parameter.requires_grad for parameter in parameters]
+            try:
+                for parameter in parameters:
+                    parameter.requires_grad_(False)
+                logs_dict = update_pol(data, logs_dict, history, inputs, prepared)
+            finally:
+                for parameter, enabled in zip(parameters, requires_grad):
+                    parameter.requires_grad_(enabled)
         soft_update(qnet, qnet_target, args.tau)
         return logs_dict
 

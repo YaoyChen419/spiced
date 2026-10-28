@@ -1,4 +1,4 @@
-"""PER-only computation adapters; native network modules and parameters are reused.
+"""Replay computation adapters; native network modules and parameters are reused.
 
 Plans contain only current-update data. Deterministic representations/heads are
 shared; Gaussian samples retain one independent draw per learning occurrence.
@@ -117,9 +117,31 @@ def prepare_actor(actor, inputs, update_actor, obs_normalization):
     return PreparedActor(current, successor)
 
 
-def sample_actor(actor, parameters, inverse, clip=None):
+def prepare_history_actor(actor, batch, update_actor):
+    """Share uniform-replay Actor prefixes, retaining one draw per loss position."""
+    if update_actor:
+        history, current, successor = batch.actor_plan
+        requests = torch.cat((current, successor))
+    else:
+        history = batch.successor_history
+        requests = batch.successor_indices
+    unique, inverse = torch.unique(requests, sorted=True, return_inverse=True)
+    states = actor.memory.sequence(history)
+    mu, std = _actor_parameters(actor, states[unique])
+    if update_actor:
+        count = batch.numel()
+        current = mu[inverse[:count]], std[inverse[:count]]
+        inverse = inverse[count:]
+    else:
+        current = None
+    return PreparedActor(current, (mu[inverse].detach(), std[inverse].detach()))
+
+
+def sample_actor(actor, parameters, inverse=None, clip=None):
     mu, std = parameters
-    dist = GaussDistribution(mu[inverse], std[inverse], actor.device)
+    if inverse is not None:
+        mu, std = mu[inverse], std[inverse]
+    dist = GaussDistribution(mu, std, actor.device)
     return dist.rsample() if clip is None else dist.rsample_target(clip)
 
 
@@ -158,6 +180,15 @@ def current_q(critic, inputs):
 def successor_q(critic, inputs, actions):
     features = _critic_features(critic, inputs, successor=True)[inputs.successor_inverse]
     return _critic_heads(critic, features, actions)
+
+
+def critic_means(critic, observations, actions, history=None, indices=None):
+    """Native Q means only; the Actor loss never consumes Q standard deviations."""
+    if history is not None:
+        features = critic.memory.sequence(history)[indices]
+    else:
+        features = critic.encoder(observations) if hasattr(critic, "encoder") else observations
+    return _critic_heads(critic, features, actions, mean_only=True)
 
 
 def policy_q(critic, inputs, actions):

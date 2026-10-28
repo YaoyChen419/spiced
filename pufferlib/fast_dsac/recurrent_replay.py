@@ -3,14 +3,14 @@
 Histories are raw observations. Only selected valid anchors carry losses; packed
 context rows never turn into additional learning samples or n-step returns.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
-from torch.nn.utils.rnn import PackedSequence, pack_padded_sequence
+from torch.nn.utils.rnn import PackedSequence
 from tensordict import TensorDict
 
 import pufferlib
-from pufferlib.observation_history import ObservationHistory
+from pufferlib.observation_history import ObservationHistory, observation_history, history_view
 from .replay_adapter import DriveReplay
 
 
@@ -21,6 +21,7 @@ class RecurrentBatch:
     current_indices: torch.Tensor
     successor_history: PackedSequence | ObservationHistory | None
     successor_indices: torch.Tensor
+    actor_plan: tuple | None = field(default=None, kw_only=True)
 
     def numel(self):
         """Count learning positions, excluding all context-only tokens."""
@@ -84,26 +85,42 @@ class RecurrentReplay(DriveReplay):
         indices = torch.empty(0, dtype=torch.long, device=self.device)
         return RecurrentBatch(data, None, indices, None, indices)
 
-    def _pack(self, agents, history_slots, prefix_lengths, output_lengths, *, tail=None, reset=None):
-        # Pack integer topology first, gathering only real observation tokens.
+    def _shared_histories(self, data, agents, slots, history_slots, lengths,
+                          successor_lengths, same_prefix):
         count = agents.numel()
-        width = self.sequence_length + 1
-        positions = torch.arange(count * width, dtype=torch.long).reshape(count, width)
-        topology = pack_padded_sequence(positions, output_lengths.cpu(), batch_first=True,
-                                        enforce_sorted=False).to(self.device)
-        rows = topology.data // width
-        offsets = topology.data % width
-        slots = history_slots[rows, offsets.clamp_max(self.sequence_length - 1)]
-        observations = self.observations[agents[rows], slots]
-        if tail is not None:
-            use_tail = offsets >= prefix_lengths[rows]
-            if reset is not None:
-                use_tail = use_tail | reset[rows]
-            observations[use_tail] = tail[rows[use_tail]]
-        inverse = torch.empty(count * width, dtype=torch.long, device=self.device)
-        inverse[topology.data] = torch.arange(topology.data.numel(), device=self.device)
-        selected = inverse[torch.arange(count, device=self.device) * width + output_lengths - 1]
-        return topology._replace(data=observations), selected
+        offsets = torch.arange(self.sequence_length, device=self.device)[None, :]
+        rows, times = (offsets < lengths[:, None]).nonzero(as_tuple=True)
+        keys = torch.stack((agents[rows], self.collection_steps[history_slots[rows, times]],
+                            torch.zeros_like(rows)), dim=1)
+        tail_rows = (~same_prefix).nonzero().flatten()
+        final = data["next"]["truncations"][tail_rows].bool()
+        tail_keys = torch.stack((agents[tail_rows], self.collection_steps[slots[tail_rows]] + 1,
+                                final.long()), dim=1)
+        # Deduplicate identities before reading the raw replay; final observations
+        # remain distinct from the next scene's reset observations.
+        unique, inverse = torch.unique(torch.cat((keys, tail_keys)), dim=0,
+                                       sorted=True, return_inverse=True)
+        first = torch.empty(unique.shape[0], dtype=torch.long, device=self.device)
+        first.scatter_reduce_(0, inverse, torch.arange(inverse.numel(), device=self.device),
+                              reduce="amin", include_self=False)
+        observations = torch.empty((unique.shape[0], self.n_obs),
+                                   dtype=self.observations.dtype, device=self.device)
+        prefix = first < rows.numel()
+        selected = first[prefix]
+        observations[prefix] = self.observations[agents[rows[selected]], history_slots[rows[selected], times[selected]]]
+        observations[~prefix] = data["next"]["observations"][tail_rows[first[~prefix] - rows.numel()]]
+        paths = torch.full((count, self.sequence_length + 1), -1, dtype=torch.long, device=self.device)
+        paths[rows, times] = inverse[:rows.numel()]
+        successors = paths.clone()
+        successors[tail_rows, successor_lengths[tail_rows] - 1] = inverse[rows.numel():]
+        queries = torch.arange(count, device=self.device)
+        joint, selected = observation_history(
+            observations, torch.cat((paths, successors)), torch.cat((queries, count + queries)),
+            torch.cat((lengths - 1, successor_lengths - 1)))
+        current_ids, successor_ids = selected[:count], selected[count:]
+        current, current_indices = history_view(joint, current_ids)
+        successor, successor_indices = history_view(joint, successor_ids)
+        return current, current_indices, successor, successor_indices, (joint, current_ids, successor_ids)
 
     @torch.no_grad()
     def sample(self, batch_size):
@@ -135,7 +152,6 @@ class RecurrentReplay(DriveReplay):
         self.last_history_rejected = self.last_valid_draws - data.numel()
         if data.numel() == 0:
             return self._empty(data)
-        current, current_indices = self._pack(agents, history_slots, lengths, lengths)
         dones = data["next"]["dones"].bool()
         timeouts = data["next"]["truncations"].bool()
         terminal = dones & ~timeouts
@@ -146,9 +162,8 @@ class RecurrentReplay(DriveReplay):
         reset = self.memory_ends[slots] & ~dones
         successor_lengths = torch.where(same_prefix, lengths,
                                          torch.where(reset, torch.ones_like(lengths), lengths + 1))
-        successor, successor_indices = self._pack(
-            agents, history_slots, lengths, successor_lengths,
-            tail=data["next"]["observations"], reset=reset)
-        self.last_current_tokens = current.data.shape[0]
-        self.last_successor_tokens = successor.data.shape[0]
-        return RecurrentBatch(data, current, current_indices, successor, successor_indices)
+        current, current_indices, successor, successor_indices, actor_plan = self._shared_histories(
+            data, agents, slots, history_slots, lengths, successor_lengths, same_prefix)
+        self.last_current_tokens = current.num_nodes
+        self.last_successor_tokens = successor.num_nodes
+        return RecurrentBatch(data, current, current_indices, successor, successor_indices, actor_plan=actor_plan)

@@ -59,3 +59,8 @@ WOSAC 随周期/最终保存触发；标准评估临时快照不触发。重合�
 周期保存不再只留本地文件：原子保存后提交原生 checkpoint 类型的 artifact，metadata 使用保存时的 mask global_step 和向量步骤。最终保留 run_id:model 入口；统一检查点已包含完整训练状态，单份文件提交，不重复生成 trainer_state 或在 close 时重复上报。
 
 上传路径在 SDK 调用前登记，失败不在 finally 自动重试；未提交的中断快照仅使用其保存时计数提交一次，失败运行明确标记退出码。PPO 的 WandbLogger、保存和下载实现未改；FastDSAC 新接线未在线执行或验收。
+
+
+### 普通循环回放去重后的历史计数（2026-10-28）
+
+replay/current_history_tokens 与 replay/successor_history_tokens 在普通循环回放中现记录对应角色实际展开的唯一状态节点数，与已采用树结构的 PER 路径一致。此前普通回放记录 packed 展开中的重复节点出现次数，因此该两条资源计数不能跨此次重构当作相同开销口径比较。采样位置数、有效损失位置数、agent_steps、更新次数及所有环境/评估指标定义未改。计数减少不表示少计算了学习样本。
