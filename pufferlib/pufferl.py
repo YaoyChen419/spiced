@@ -1193,10 +1193,11 @@ class NeptuneLogger:
 class WandbLogger:
     def __init__(self, args, load_id=None, resume="allow"):
         import wandb
+        from uuid import uuid4
 
         run_name = args.get("wandb_run_name", None)
         wandb.init(
-            id=load_id or wandb.util.generate_id(),
+            id=load_id or uuid4().hex[:8],
             name=run_name,
             project=args["wandb_project"],
             group=args["wandb_group"],
