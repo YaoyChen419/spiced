@@ -58,8 +58,9 @@ class PrioritizedSegments:
         self.learning_counts = torch.zeros_like(self.starts)
         self.agents = torch.arange(num_agents, device=self.device)
         self.max_mass = torch.ones((), device=self.device)
-        self.cumulative = (torch.empty(self.mass.numel(), dtype=torch.float64, device=self.device)
-                           if alpha > 0 else None)
+        # Cache IDs only while candidate membership is unchanged. Priority
+        # feedback changes masses, so gather those afresh on every draw.
+        self.candidates = self.cumulative = None
         self.num_ready = self.next_step = 0
         self.expired_segments = self.stale_feedback = self.nonfinite_updates = 0
         self.source = object()
@@ -74,6 +75,8 @@ class PrioritizedSegments:
         self.mass[agents, slots] = 0
         self.num_ready -= count
         self.expired_segments += count
+        if count:
+            self.candidates = None
 
     def _finish(self, selected):
         agents = self.agents[selected & (self.lengths > 0)]
@@ -83,6 +86,8 @@ class PrioritizedSegments:
         self.segment_lengths[learned, slots] = self.lengths[learned]
         self.mass[learned, slots] = self.max_mass
         self.num_ready += learned.numel()
+        if learned.numel():
+            self.candidates = None
         self.starts[agents] = -1
         self.lengths[agents] = self.learning_counts[agents] = 0
 
@@ -131,16 +136,23 @@ class PrioritizedSegments:
         if self.num_ready == 0:
             raise pufferlib.APIUsageError("No completed valid PER segments; collect before sampling")
         count = learning_positions // self.length
-        mass = self.mass.flatten()
+        if self.candidates is None:
+            self.candidates = self.ready.flatten().nonzero().flatten()
+            if self.alpha > 0:
+                self.cumulative = torch.empty(self.candidates.numel(), dtype=torch.float64, device=self.device)
+        candidates = self.candidates
         if self.alpha > 0:
+            # Same ordered FP64 inverse-CDF draw as FastTD3, excluding zero-mass
+            # noncandidates instead of scanning every raw replay slot.
+            mass = self.mass.flatten()[candidates]
             torch.cumsum(mass, 0, dtype=torch.float64, out=self.cumulative)
             total = self.cumulative[-1]
             draws = torch.rand(count, device=self.device, dtype=torch.float64) * total
             draws.clamp_(max=torch.nextafter(total, torch.zeros_like(total)))
-            indices = torch.searchsorted(self.cumulative, draws, right=True)
-            probabilities = mass[indices].double() / total
+            selected = torch.searchsorted(self.cumulative, draws, right=True)
+            indices = candidates[selected]
+            probabilities = mass[selected].double() / total
         else:
-            candidates = self.ready.flatten().nonzero().flatten()
             indices = candidates[torch.randint(candidates.numel(), (count,), device=self.device)]
             probabilities = torch.full((count,), 1 / self.num_ready, dtype=torch.float64, device=self.device)
         weights = None if beta is None else (self.num_ready * probabilities).pow(-beta).float()

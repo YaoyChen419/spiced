@@ -93,7 +93,7 @@ class ObservationHistory:
 
 
 @torch.no_grad()
-def observation_history(observations, paths, query_paths, query_offsets):
+def observation_history(observations, paths, query_paths, query_offsets, *, build_sequence_plan=True):
     """Prune to requested prefixes, encode unique tokens, and merge equal states.
 
     paths contains indices into one raw-observation pool; -1 marks absent tails.
@@ -121,7 +121,9 @@ def observation_history(observations, paths, query_paths, query_offsets):
         node_ids[active, depth] = count + inverse
         previous[active] = inverse
         count += unique.shape[0]
-    history = ObservationHistory(observations, tokens, tuple(levels), history_sequence_plan(levels))
+    # A topology used only to derive role views need not pack an unused union.
+    plan = history_sequence_plan(levels) if build_sequence_plan else None
+    history = ObservationHistory(observations, tokens, tuple(levels), plan)
     return history, node_ids[query_paths, query_offsets]
 
 

@@ -177,7 +177,10 @@ class _PrioritizedSampling:
         # One tree for the unchanged Actor's current+target features; Q roles
         # prune views of this topology without redoing prefix deduplication.
         actor_history, actor_indices = observation_history(
-            observations, paths, torch.cat((rows, successor_rows)), torch.cat((times, successor_times)))
+            observations, paths, torch.cat((rows, successor_rows)), torch.cat((times, successor_times)),
+            build_sequence_plan=False)
+        # Q views pack their own pruned sequences below. The union Actor plan
+        # is packed lazily by memory.sequence only on an actual Actor update.
         actor_current_indices, actor_successor_indices = actor_indices.split(rows.numel())
         current, current_indices = history_view(actor_history, actor_current_indices)
         successor, successor_indices = history_view(actor_history, actor_successor_indices)
