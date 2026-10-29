@@ -31,6 +31,8 @@ class ObservationMemory(nn.Module):
     inputs or [tokens,H] in PackedSequence.data order for packed inputs.
     ObservationHistory returns [unique_nodes,H]; query indices retain loss order.
     The caller packs only real context, including any required successor tail.
+    Encoder AMP follows the caller; recurrent computation/state stay FP32.
+    Torch 2.6 otherwise rejects BF16 inputs for the fused cuDNN LSTM path.
     """
     def __init__(self, encoder, device, *, hidden_size=None):
         super().__init__()
@@ -49,7 +51,10 @@ class ObservationMemory(nn.Module):
 
     def step(self, observations, state=None):
         """Use zero state when None; otherwise carry caller state without resets/detach."""
-        return self.cell(self.encoder(observations), state)
+        embedded = self.encoder(observations)
+        with torch.autocast(device_type=embedded.device.type, enabled=False):
+            state = None if state is None else tuple(value.float() for value in state)
+            return self.cell(embedded.float(), state)
 
     def sequence(self, observations):
         """Unroll raw observation histories from zero; never encode padded packed rows."""
@@ -69,9 +74,11 @@ class ObservationMemory(nn.Module):
     def unroll(self, embedded, packed=None):
         # Same primitive as LSTMWrapper; batch_first only changes the layout.
         # Keep the fused recurrent call outside Dynamo, as in the reference branch.
-        inputs = embedded if packed is None else packed._replace(data=embedded)
-        output, _ = self.lstm(inputs)
-        return output if packed is None else output.data
+        with torch.autocast(device_type=embedded.device.type, enabled=False):
+            embedded = embedded.float()
+            inputs = embedded if packed is None else packed._replace(data=embedded)
+            output, _ = self.lstm(inputs)
+            return output if packed is None else output.data
 
     @torch.compiler.disable
     def unroll_history(self, embedded, plan):
@@ -80,20 +87,22 @@ class ObservationMemory(nn.Module):
         Carry final h/c across forks without detaching, so a shared prefix
         receives the sum of its descendants' gradients exactly once.
         """
-        outputs, hidden, cells = [], [], []
-        for chunk in plan.chunks:
-            state = None if chunk.parents is None else (
-                torch.cat(hidden, dim=1).index_select(1, chunk.parents),
-                torch.cat(cells, dim=1).index_select(1, chunk.parents))
-            if isinstance(chunk.packed, PackedSequence):
-                inputs = chunk.packed._replace(data=embedded[chunk.packed.data])
-                output, (h, c) = self.lstm(inputs, state)
-                outputs.append(output.data)
-            else:
-                output, (h, c) = self.lstm(embedded[chunk.packed], state)
-                outputs.append(output.flatten(0, 1))
-            hidden.append(h)
-            cells.append(c)
-        if plan.restore is None:
-            return outputs[0]
-        return torch.cat(outputs, dim=0)[plan.restore]
+        with torch.autocast(device_type=embedded.device.type, enabled=False):
+            embedded = embedded.float()
+            outputs, hidden, cells = [], [], []
+            for chunk in plan.chunks:
+                state = None if chunk.parents is None else (
+                    torch.cat(hidden, dim=1).index_select(1, chunk.parents),
+                    torch.cat(cells, dim=1).index_select(1, chunk.parents))
+                if isinstance(chunk.packed, PackedSequence):
+                    inputs = chunk.packed._replace(data=embedded[chunk.packed.data])
+                    output, (h, c) = self.lstm(inputs, state)
+                    outputs.append(output.data)
+                else:
+                    output, (h, c) = self.lstm(embedded[chunk.packed], state)
+                    outputs.append(output.flatten(0, 1))
+                hidden.append(h)
+                cells.append(c)
+            if plan.restore is None:
+                return outputs[0]
+            return torch.cat(outputs, dim=0)[plan.restore]

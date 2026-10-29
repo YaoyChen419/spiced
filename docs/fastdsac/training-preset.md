@@ -2,6 +2,8 @@
 
 参数已统一到 `pufferlib/config/ocean/drive.ini`，无需修改算法源码或启动脚本。
 
+循环执行精度：Drive 编码器和 Actor/Q 输出头沿用配置的 AMP；LSTM/Cell 与 h/c 状态统一 FP32，并在循环算子内部关闭 autocast。Torch 2.6 下 BF16 输入会绕过融合 cuDNN LSTM；仅提升输入但保持 autocast 还可能进入 FP16，因此采集、dense/packed 序列与分叉历史均显式采用同一 FP32 约定。该调整保留参数共享、历史拓扑和梯度连接，但会改变浮点执行路径，不保证与旧 BF16 运行逐位一致。无需修改启动参数或重编译 C。
+
 | 参数 | 值与配置区 |
 |---|---|
 | seed / 总预算 | train：42 / 200亿 agentstep |
