@@ -70,6 +70,10 @@ def _configuration(env_name, full_args):
         raise pufferlib.APIUsageError("This baseline supports native reward_normalization=False; masked reward statistics need a separate contract")
     if "LOCAL_RANK" in os.environ:
         raise pufferlib.APIUsageError("FastDSAC currently supports single-device training")
+    # Explicit platform backend selection supersedes the native W&B default.
+    # An explicit --wandb together with --swanlab still fails the mutual guard.
+    if full_args.get("swanlab") and not full_args.get("wandb"):
+        args.use_wandb = False
     if sum(map(bool, (full_args.get("wandb") or args.use_wandb,
                       full_args.get("neptune"), full_args.get("swanlab")))) > 1:
         raise pufferlib.APIUsageError("Select only one external logger")
