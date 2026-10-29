@@ -45,16 +45,19 @@ class _PrioritizedSampling:
         self.last_actor_tokens = self.last_actor_observations = 0
 
     def _data(self, agents, slots):
-        # Read each unique learning transition once. Current observations are
-        # attached from the history pool in recurrent mode, avoiding a second read.
+        # Recurrent observations are owned only by the history pool. Ordinary
+        # successors reuse its interior tokens; gather replay successors only
+        # for tails/forks in _histories, not for every learning position here.
         dones = self.dones[agents, slots]
-        return TensorDict({
+        data = TensorDict({
             "actions": self.actions[agents, slots],
-            "next": {"observations": self.next_observations[agents, slots],
-                     "rewards": self.rewards[agents, slots], "dones": dones,
+            "next": {"rewards": self.rewards[agents, slots], "dones": dones,
                      "truncations": self.truncations[agents, slots],
                      "effective_n_steps": torch.ones_like(dones)},
         }, batch_size=[agents.numel()], device=self.device)
+        if not isinstance(self, RecurrentReplay):
+            data["next", "observations"] = self.next_observations[agents, slots]
+        return data
 
     @torch.no_grad()
     def sample(self, learning_positions, beta=None, *, include_actor=True):
@@ -92,9 +95,7 @@ class _PrioritizedSampling:
         self.last_unique_segments, self.last_unique_positions = ids.numel(), rows.numel()
         # Recurrent PER consumes observations through unique history pools.
         # Expand only per-loss fields, never two draw-sized raw observation arrays.
-        loss_data = (unique_data.exclude("observations", ("next", "observations"))
-                     if isinstance(self, RecurrentReplay) else unique_data)
-        data = loss_data[learning_inverse]
+        data = unique_data[learning_inverse]
         self.last_valid_draws = data.batch_size[0]
         return PrioritizedBatch(
             data=data, current_history=current,
@@ -153,7 +154,8 @@ class _PrioritizedSampling:
         values[~tail] = self.observations[
             agents[base_rows[~tail]], (starts[base_rows[~tail]] + base_times[~tail]).remainder(self.buffer_size)]
         # A needed tail always belongs to a valid ordinary last learning position.
-        values[tail] = data["next"]["observations"][lookup[base_rows[tail], length - 1]]
+        tail_rows = base_rows[tail]
+        values[tail] = self.next_observations[agents[tail_rows], slots[tail_rows, length - 1]]
         base_keys = torch.stack((agents[base_rows], starts[base_rows] + base_times,
                                 torch.zeros_like(base_rows)), dim=1)
         fork_indices = fork.nonzero().flatten()
@@ -166,7 +168,9 @@ class _PrioritizedSampling:
         first = torch.empty(keys.shape[0], dtype=torch.long, device=self.device)
         first.scatter_reduce_(0, inverse, torch.arange(inverse.numel(), device=self.device),
                               reduce="amin", include_self=False)
-        observations = torch.cat((values, data["next"]["observations"][fork]))[first]
+        fork_rows, fork_times = rows[fork_indices], times[fork_indices]
+        fork_values = self.next_observations[agents[fork_rows], slots[fork_rows, fork_times]]
+        observations = torch.cat((values, fork_values))[first]
         base_paths = torch.full((agents.numel(), length + 1), -1, dtype=torch.long, device=self.device)
         base_paths[base_rows, base_times] = inverse[:base_rows.numel()]
         fork_lengths = torch.where(reset[fork], torch.ones_like(times[fork]), times[fork] + 2)
@@ -177,7 +181,6 @@ class _PrioritizedSampling:
         successor_rows[fork] = agents.numel() + torch.arange(fork_indices.numel(), device=self.device)
         successor_times = torch.where(terminal | proxy, times, times + 1)
         successor_times[reset] = 0
-        data["observations"] = observations[base_paths[rows, times]]
         if self.timeout_bootstrap == "ppo_proxy" or not final.any().item():
             result = segment_histories(observations, paths, torch.cat((base_lengths, fork_lengths)),
                 rows, times, successor_rows, successor_times, include_actor=include_actor)

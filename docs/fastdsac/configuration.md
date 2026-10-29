@@ -68,6 +68,9 @@ PER 反馈的索引范围、代次、有效位置及非有限值计数合并为�
 ### PER 数据搬运与采集元数据整改
 
 循环 PER 的 loss batch 仅展开动作、奖励、终止及步长等字段，原始观测仍由唯一历史池提供。
+唯一学习位置的中间数据也不再保存当前观测或整批后继观测；历史尾部及 reset/final 分支
+直接按同一 agent/slot 从 replay.next_observations 读取，普通内部后继继续使用历史池中的
+下一实际采集观测。非循环 PER 仍提供原有 current/next observations 输入。
 该路径要求原有 Drive/LSTM 的 obs_normalization=False；均匀回放及非循环网络保留原输入方式。
 PER 的 owners、starts、lengths、learning_counts、ready/generation 控制副本保留在 CPU，
 直接接收采集时已有的 CPU valid/end 标记。仅实际新增、完成、过期的段更新 GPU 元数据和 mass；
