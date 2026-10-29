@@ -176,8 +176,9 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
         ):
-            observations = data["observations"]
-            next_observations = data["next"]["observations"]
+            compact_history = inputs is not None and history is not None
+            observations = None if compact_history else data["observations"]
+            next_observations = None if compact_history else data["next"]["observations"]
             if envs.asymmetric_obs:
                 critic_observations = data["critic_observations"]
                 next_critic_observations = data["next"]["critic_observations"]
@@ -319,7 +320,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             critic_observations = (
                 data["critic_observations"]
                 if envs.asymmetric_obs
-                else data["observations"]
+                else (None if inputs is not None and history is not None else data["observations"])
             )
             per_weights = None if inputs is None else inputs.weights
             if prepared is not None:
@@ -432,10 +433,11 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             data = prioritized.data
         if logs_dict is None:
             logs_dict = TensorDict()
-        data["observations"] = normalize_obs(data["observations"])
-        data["next"]["observations"] = normalize_obs(
-            data["next"]["observations"]
-        )
+        if prioritized is None or not recurrent:
+            data["observations"] = normalize_obs(data["observations"])
+            data["next"]["observations"] = normalize_obs(
+                data["next"]["observations"]
+            )
         if envs.asymmetric_obs:
             data["critic_observations"] = normalize_critic_obs(
                 data["critic_observations"]

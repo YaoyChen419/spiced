@@ -151,6 +151,8 @@ class DriveTransitions:
         self.last_environment_infos = environment_infos
         self.last_raw_rewards = rewards
         self.last_valid_count = int(np.count_nonzero(valid[order]))
+        self.last_cpu_events = (torch.from_numpy(valid[order]),
+                                torch.from_numpy((terminated | truncated)[order]))
         return data, torch.as_tensor(valid[order], device=self.device)
 
 

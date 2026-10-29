@@ -90,7 +90,11 @@ class _PrioritizedSampling:
             actor_history = actor_current_indices = actor_successor_indices = None
         self.last_sampled = learning_positions
         self.last_unique_segments, self.last_unique_positions = ids.numel(), rows.numel()
-        data = unique_data[learning_inverse]
+        # Recurrent PER consumes observations through unique history pools.
+        # Expand only per-loss fields, never two draw-sized raw observation arrays.
+        loss_data = (unique_data.exclude("observations", ("next", "observations"))
+                     if isinstance(self, RecurrentReplay) else unique_data)
+        data = loss_data[learning_inverse]
         self.last_valid_draws = data.batch_size[0]
         return PrioritizedBatch(
             data=data, current_history=current,
@@ -217,12 +221,12 @@ class PrioritizedDriveReplay(_PrioritizedSampling, DriveReplay):
         self._segments(alpha, eps, length, False)
 
     @torch.no_grad()
-    def extend(self, data, valid):
+    def extend(self, data, valid, *, cpu_events=None):
         if (data.batch_size != torch.Size([self.n_env]) or valid.shape != (self.n_env,)
                 or valid.dtype != torch.bool or valid.device != self.device):
             raise pufferlib.APIUsageError("PER requires a complete stable-ID vector and boolean validity")
         super().extend(data, valid)
-        self.segments.record(self.ptr - 1, valid, data["next"]["dones"].bool())
+        self.segments.record(self.ptr - 1, valid, data["next"]["dones"].bool(), cpu_events=cpu_events)
 
 
 class PrioritizedRecurrentReplay(_PrioritizedSampling, RecurrentReplay):
@@ -236,6 +240,7 @@ class PrioritizedRecurrentReplay(_PrioritizedSampling, RecurrentReplay):
         self._segments(alpha, eps, length, True)
 
     @torch.no_grad()
-    def extend(self, data, valid, *, metadata=None):
+    def extend(self, data, valid, *, metadata=None, cpu_events=None):
         super().extend(data, valid, metadata=metadata)
-        self.segments.record(self.ptr - 1, valid, data["next"]["dones"].bool(), memory_end=self._previous[2])
+        self.segments.record(self.ptr - 1, valid, data["next"]["dones"].bool(),
+                             memory_end=self._previous[2], cpu_events=cpu_events)

@@ -48,15 +48,17 @@ class PrioritizedSegments:
         self.mass = torch.zeros((num_agents, capacity), dtype=torch.float32, device=device)
         self.device = self.mass.device
         self.ready = torch.zeros_like(self.mass, dtype=torch.bool)
+        self.ready_cpu = torch.zeros((num_agents, capacity), dtype=torch.bool, device="cpu")
         self.segment_lengths = torch.zeros_like(self.mass, dtype=torch.long)
         self.generations = torch.full_like(self.segment_lengths, -1)
+        self.generations_cpu = torch.full((num_agents, capacity), -1, dtype=torch.long, device="cpu")
         # Every raw slot names the absolute start of its owner segment. Expiring
         # any required slot invalidates that candidate, not just its start slot.
-        self.owners = torch.full_like(self.generations, -1)
-        self.starts = torch.full((num_agents,), -1, dtype=torch.long, device=self.device)
+        self.owners = torch.full_like(self.generations_cpu, -1)
+        self.starts = torch.full((num_agents,), -1, dtype=torch.long, device="cpu")
         self.lengths = torch.zeros_like(self.starts)
         self.learning_counts = torch.zeros_like(self.starts)
-        self.agents = torch.arange(num_agents, device=self.device)
+        self.agents = torch.arange(num_agents, device="cpu")
         self.max_mass = torch.ones((), device=self.device)
         # Cache IDs only while candidate membership is unchanged. Priority
         # feedback changes masses, so gather those afresh on every draw.
@@ -67,12 +69,15 @@ class PrioritizedSegments:
 
     def _expire(self, agents, starts):
         slots = starts.remainder(self.capacity)
-        live = ((starts >= 0) & (self.generations[agents, slots] == starts)
-                & self.ready[agents, slots])
+        live = ((starts >= 0) & (self.generations_cpu[agents, slots] == starts)
+                & self.ready_cpu[agents, slots])
         agents, slots = agents[live], slots[live]
         count = agents.numel()
-        self.ready[agents, slots] = False
-        self.mass[agents, slots] = 0
+        self.ready_cpu[agents, slots] = False
+        if count:
+            gpu_agents, gpu_slots = agents.to(self.device), slots.to(self.device)
+            self.ready[gpu_agents, gpu_slots] = False
+            self.mass[gpu_agents, gpu_slots] = 0
         self.num_ready -= count
         self.expired_segments += count
         if count:
@@ -82,9 +87,12 @@ class PrioritizedSegments:
         agents = self.agents[selected & (self.lengths > 0)]
         learned = agents[self.learning_counts[agents] > 0]
         slots = self.starts[learned].remainder(self.capacity)
-        self.ready[learned, slots] = True
-        self.segment_lengths[learned, slots] = self.lengths[learned]
-        self.mass[learned, slots] = self.max_mass
+        self.ready_cpu[learned, slots] = True
+        if learned.numel():
+            gpu_agents, gpu_slots = learned.to(self.device), slots.to(self.device)
+            self.ready[gpu_agents, gpu_slots] = True
+            self.segment_lengths[gpu_agents, gpu_slots] = self.lengths[learned].to(self.device)
+            self.mass[gpu_agents, gpu_slots] = self.max_mass
         self.num_ready += learned.numel()
         if learned.numel():
             self.candidates = None
@@ -92,7 +100,7 @@ class PrioritizedSegments:
         self.lengths[agents] = self.learning_counts[agents] = 0
 
     @torch.no_grad()
-    def record(self, step, valid, ends, *, memory_end=False):
+    def record(self, step, valid, ends, *, memory_end=False, cpu_events=None):
         """Record one complete vector after storing its raw transition at step % C.
 
         valid is loss eligibility; ends is true terminal OR timeout. Recurrent
@@ -106,6 +114,14 @@ class PrioritizedSegments:
             raise pufferlib.APIUsageError("PER validity/events must be stable-ID boolean vectors on its device")
         if type(memory_end) is not bool or (memory_end and not self.keep_episode_memory):
             raise pufferlib.APIUsageError("memory_end is a boolean boundary for recurrent collection only")
+        if cpu_events is None:
+            valid, ends = valid.cpu(), ends.cpu()
+        else:
+            if (not isinstance(cpu_events, tuple) or len(cpu_events) != 2
+                    or any(not isinstance(v, torch.Tensor) or v.device.type != "cpu"
+                           or v.dtype != torch.bool or v.shape != (self.num_agents,) for v in cpu_events)):
+                raise pufferlib.APIUsageError("CPU events must be matching boolean worker vectors")
+            valid, ends = cpu_events
         if not self.keep_episode_memory:
             self._finish(~valid)
         slot = step % self.capacity
@@ -114,7 +130,10 @@ class PrioritizedSegments:
         context = torch.ones_like(valid) if self.keep_episode_memory else valid
         new = context & (self.lengths == 0)
         self.starts[new] = step
-        self.generations[self.agents[new], slot] = step
+        new_agents = self.agents[new]
+        self.generations_cpu[new_agents, slot] = step
+        if new_agents.numel():
+            self.generations[new_agents.to(self.device), slot] = step
         self.owners[context, slot] = self.starts[context]
         self.lengths += context.long()
         self.learning_counts += valid.long()
@@ -137,7 +156,7 @@ class PrioritizedSegments:
             raise pufferlib.APIUsageError("No completed valid PER segments; collect before sampling")
         count = learning_positions // self.length
         if self.candidates is None:
-            self.candidates = self.ready.flatten().nonzero().flatten()
+            self.candidates = self.ready_cpu.flatten().nonzero().flatten().to(self.device)
             if self.alpha > 0:
                 self.cumulative = torch.empty(self.candidates.numel(), dtype=torch.float64, device=self.device)
         candidates = self.candidates

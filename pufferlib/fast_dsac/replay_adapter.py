@@ -54,14 +54,14 @@ class DriveReplay(SimpleReplayBuffer):
             if hasattr(self, "segments"):
                 view.segments = copy.copy(self.segments)
                 view.segments.num_agents = agents_per_worker
-                for name in ("mass", "ready", "segment_lengths", "generations", "owners",
+                for name in ("mass", "ready", "ready_cpu", "segment_lengths", "generations", "generations_cpu", "owners",
                              "starts", "lengths", "learning_counts"):
                     setattr(view.segments, name, getattr(self.segments, name)[region])
                 view.segments.agents = self.segments.agents[:agents_per_worker]
             self.worker_views.append(view)
 
     @torch.no_grad()
-    def extend_workers(self, data, valid, ids, *, metadata=None):
+    def extend_workers(self, data, valid, ids, *, metadata=None, cpu_events=None):
         """Write only arrived worker transitions; never synthesize missing rows."""
         if self.worker_views is None:
             raise ValueError("Worker replay views must be initialized before partial writes")
@@ -76,6 +76,10 @@ class DriveReplay(SimpleReplayBuffer):
         membership_changed = False
         if metadata is not None and (not isinstance(metadata, dict) or set(metadata) != set(workers)):
             raise ValueError("CPU clock metadata must describe exactly the arriving workers")
+        if cpu_events is not None and (not isinstance(cpu_events, tuple) or len(cpu_events) != 2
+                or any(not isinstance(v, torch.Tensor) or v.device.type != "cpu"
+                       or v.dtype != torch.bool or v.shape != (len(ids),) for v in cpu_events)):
+            raise ValueError("CPU events must match the arriving stable-ID rows")
         if len(ids) == 0:
             # Other workers can first return reset observations, with no pending
             # action. This is an empty write, not a replay step or a placeholder.
@@ -85,10 +89,12 @@ class DriveReplay(SimpleReplayBuffer):
             region = slice(row * width, (row + 1) * width)
             before = ((view.segments.num_ready, view.segments.expired_segments)
                       if hasattr(self, "segments") else None)
+            events = ({} if cpu_events is None or not hasattr(self, "segments") else
+                      {"cpu_events": tuple(value[region] for value in cpu_events)})
             if metadata is None:
-                view.extend(data[region], valid[region])
+                view.extend(data[region], valid[region], **events)
             else:
-                view.extend(data[region], valid[region], metadata=metadata[int(worker)])
+                view.extend(data[region], valid[region], metadata=metadata[int(worker)], **events)
             if before is not None:
                 membership_changed |= before != (view.segments.num_ready, view.segments.expired_segments)
         self.ptr = max(view.ptr for view in self.worker_views)

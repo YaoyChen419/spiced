@@ -65,6 +65,21 @@ PER 反馈的索引范围、代次、有效位置及非有限值计数合并为�
 
 ## PER 历史预处理更新
 
+### PER 数据搬运与采集元数据整改
+
+循环 PER 的 loss batch 仅展开动作、奖励、终止及步长等字段，原始观测仍由唯一历史池提供。
+该路径要求原有 Drive/LSTM 的 obs_normalization=False；均匀回放及非循环网络保留原输入方式。
+PER 的 owners、starts、lengths、learning_counts、ready/generation 控制副本保留在 CPU，
+直接接收采集时已有的 CPU valid/end 标记。仅实际新增、完成、过期的段更新 GPU 元数据和 mass；
+采样与反馈仍在 GPU，原优先级、随机采样、IS 权重及非有限值回退规则不变。
+旧 record 调用仍可使用 GPU 事件输入，但兼容路径需要读回 CPU，正式训练入口不走该路径。
+
+通过 `--train.train-interval-agent-steps 16384` 累计采集槽后触发原生训练块，
+每块仍按 num_updates=2 更新，保留超额采集额度；warmup/重建 replay 后重新累计额度。
+默认0保留原调度。N=8192、学习batch32768时，16384对应名义UTD4；
+日志 q_sample_utd 仍按实际有效采集样本统计。LR调度、beta和保存周期继续使用原环境采集时钟。
+此处仅源码与AST静态审查，未运行测试、编译或训练，不宣称数值和SPS收益已验收。
+
 默认 `ppo_proxy` 按已去重的 BPTT 段直接组织序列，参考 FastTD3 的整段训练路径。
 等长历史直接构造 dense LSTM 输入，短段和不同长度历史使用 `pack_padded_sequence`，
 一次集中读取各序列的长度；不再逐时间层执行 GPU unique，也不读取父节点后用 Python

@@ -267,6 +267,10 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             counters.get(key, 0) for key in ("history_rejected", "current_tokens", "successor_tokens", "empty_batches"))
         environment_stats = defaultdict(list)
         all_logs = []
+        train_interval = config["train"].get("train_interval_agent_steps", 0)
+        if type(train_interval) is not int or train_interval < 0:
+            raise ValueError("train_interval_agent_steps must be a nonnegative integer")
+        collected_since_update = 0
         total_agent_slots = args.total_timesteps * args.num_envs
         profile = Profile()
         start_time = last_log_time = time.time()
@@ -300,7 +304,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                         data["next"]["observations"] = torch.where(
                             timeout[:, None], data["observations"], data["next"]["observations"])
                 replay.extend_workers(data, valid, transitions.transition_ids,
-                                      metadata=collector.last_worker_metadata if recurrent else None)
+                                      metadata=collector.last_worker_metadata if recurrent else None,
+                                      cpu_events=transitions.last_cpu_events)
                 observations = transitions.observations
                 if config["fastdsac_platform_projection"]["requires_full_masks"] and not transitions.masks.all():
                     raise pufferlib.APIUsageError("Platform agent-unit budget/period projection requires every received mask to be valid")
@@ -320,7 +325,17 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             last_per_sample = None
             beta = beta_value(replay_config, received, total_agent_slots)
             # A resumed learner cannot sample a missing historical replay pool.
-            if global_step > args.learning_starts and collection_step > args.learning_starts:
+            ready_to_learn = (global_step > args.learning_starts
+                              and collection_step > args.learning_starts)
+            if ready_to_learn:
+                collected_since_update += args.num_envs
+            if (ready_to_learn
+                    and (train_interval == 0 or collected_since_update >= train_interval)
+                    and (not use_per or replay.segments.num_ready > 0)):
+                if train_interval:
+                    collected_since_update -= train_interval
+                else:
+                    collected_since_update = 0
                 for update_index in range(args.num_updates):
                     update_actor = (update_index % args.policy_frequency == 1 if args.num_updates > 1
                                     else global_step % args.policy_frequency == 0)
