@@ -1190,6 +1190,50 @@ class NeptuneLogger:
         return f"artifacts/{self.run_id}.pt"
 
 
+class SwanLabLogger:
+    """Optional direct SwanLab backend; no W&B initialization or forwarding."""
+    def __init__(self, args):
+        import swanlab
+
+        self.swanlab = swanlab
+        self.run = swanlab.init(
+            project=args["swanlab_project"],
+            experiment_name=args.get("swanlab_run_name"),
+            group=args.get("swanlab_group"),
+            config=args,
+            tags=[args["tag"]] if args.get("tag") else [],
+        )
+        self.run_id = self.run.id
+
+    def log(self, logs, step):
+        self.run.log(logs, step=step)
+
+    def video(self, path, caption):
+        # SwanLab's documented Video input is GIF; preserve the original MP4.
+        from pathlib import Path
+        import imageio.v2 as imageio
+
+        path = Path(path)
+        gif = path.with_suffix(".swanlab.gif")
+        with imageio.get_reader(str(path)) as reader:
+            fps = reader.get_meta_data().get("fps", 15)
+            with imageio.get_writer(str(gif), mode="I", duration=1000 / fps, loop=0) as writer:
+                for frame in reader:
+                    writer.append_data(frame)
+        return self.swanlab.Video(str(gif), caption=caption)
+
+    def checkpoint(self, path):
+        # Upload the atomic checkpoint already written by the platform.
+        from pathlib import Path
+
+        path = Path(path).resolve()
+        self.run.save(path.name, base_path=str(path.parent), policy="now")
+
+    def finish(self, success):
+        self.run.finish(state="success" if success else "crashed",
+                        error=None if success else "FastDSAC training or environment shutdown failed")
+
+
 class WandbLogger:
     def __init__(self, args, load_id=None, resume="allow"):
         import wandb
@@ -1228,6 +1272,8 @@ class WandbLogger:
 
 def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     args = args or load_config(env_name)
+    if args.get("swanlab") and args.get("agent", "ppo") != "fastdsac":
+        raise pufferlib.APIUsageError("SwanLab currently supports the FastDSAC training entry")
     if args.get("agent", "ppo") == "fastdsac":
         from pufferlib.fast_dsac.train import train as train_fastdsac
         return train_fastdsac(env_name, args, vecenv=vecenv, policy=policy, logger=logger)
@@ -1852,6 +1898,10 @@ def load_config(env_name, config_dir=None):
     parser.add_argument("--wandb", action="store_true", help="Use wandb for logging")
     parser.add_argument("--wandb-project", type=str, default="pufferlib")
     parser.add_argument("--wandb-group", type=str, default="debug")
+    parser.add_argument("--swanlab", action="store_true", help="Use SwanLab for FastDSAC logging")
+    parser.add_argument("--swanlab-project", type=str, default="spiced_self_play")
+    parser.add_argument("--swanlab-group", type=str, default="fastdsac")
+    parser.add_argument("--swanlab-run-name", type=str, default=None)
     parser.add_argument("--neptune", action="store_true", help="Use neptune for logging")
     parser.add_argument("--neptune-name", type=str, default="pufferai")
     parser.add_argument("--neptune-project", type=str, default="ablations")

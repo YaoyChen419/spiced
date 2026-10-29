@@ -70,8 +70,11 @@ def _configuration(env_name, full_args):
         raise pufferlib.APIUsageError("This baseline supports native reward_normalization=False; masked reward statistics need a separate contract")
     if "LOCAL_RANK" in os.environ:
         raise pufferlib.APIUsageError("FastDSAC currently supports single-device training")
-    if (full_args.get("wandb") or args.use_wandb) and full_args.get("neptune"):
+    if sum(map(bool, (full_args.get("wandb") or args.use_wandb,
+                      full_args.get("neptune"), full_args.get("swanlab")))) > 1:
         raise pufferlib.APIUsageError("Select only one external logger")
+    if full_args.get("swanlab") and full_args.get("load_id"):
+        raise pufferlib.APIUsageError("SwanLab requires a local --load-model-path; --load-id downloads from W&B")
     checkpoint_path = (resolve_path(full_args) if args.checkpoint_path or full_args.get("load_model_path") or full_args.get("load_id") else None)
     checkpoint = read_checkpoint(checkpoint_path) if checkpoint_path else None
     if checkpoint is not None:
@@ -132,7 +135,7 @@ def _configuration(env_name, full_args):
 
 
 def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profiler=None):
-    from pufferlib.pufferl import load_env, NoLogger, WandbLogger, NeptuneLogger, Profile
+    from pufferlib.pufferl import load_env, NoLogger, WandbLogger, NeptuneLogger, SwanLabLogger, Profile
 
     if policy is not None:
         raise pufferlib.APIUsageError("The native FastDSAC baseline constructs its own actor and critics")
@@ -248,7 +251,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
         if legacy_axis_reset:
             print("Logging: legacy checkpoint has no received-mask counter; agent_steps restarts at zero in this new logger run")
         if logger is None:
-            logger_type = (WandbLogger if config.get("wandb") or args.use_wandb else
+            logger_type = (SwanLabLogger if config.get("swanlab") else
+                           WandbLogger if config.get("wandb") or args.use_wandb else
                            NeptuneLogger if config.get("neptune") else NoLogger)
             logger = logger_type(config)
         directory = Path(config["train"]["data_dir"]) / f"puffer_drive_fastdsac_{config['fastdsac_network']}_{logger.run_id}_{uuid4().hex[:8]}"
@@ -379,7 +383,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                 mode = result["policy_mode"]
                 evaluation_logs = {key if mode == "stochastic" else key.replace("eval/", "eval/mean/", 1): value
                                    for key, value in result["metrics"].items()}
-                if hasattr(logger, "wandb"):
+                if hasattr(logger, "wandb") or hasattr(logger, "swanlab"):
                     video_counts = defaultdict(int)
                     for video in result["videos"]:
                         path = Path(video)
@@ -387,8 +391,9 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                         index = video_counts[prefix]
                         video_counts[prefix] += 1
                         key = prefix if index == 0 else f"{prefix}/{index}"
-                        evaluation_logs[key] = logger.wandb.Video(
-                            video, format="mp4", caption=f"{path.stem}_agent_steps_{agent_steps}_{mode}")
+                        caption = f"{path.stem}_agent_steps_{agent_steps}_{mode}"
+                        evaluation_logs[key] = (logger.video(video, caption) if hasattr(logger, "swanlab") else
+                                                logger.wandb.Video(video, format="mp4", caption=caption))
             if done or agent_steps == 0 or time.time() > last_log_time + 0.25 or evaluate_due or render_due or wosac_due:
                 tick = time.time()
                 elapsed = max(tick - last_log_time, 1e-12)
@@ -473,7 +478,19 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                 environment_closed = True
         finally:
             if owns_logger and logger is not None:
-                if getattr(logger, "wandb", None) is not None:
+                if getattr(logger, "swanlab", None) is not None:
+                    success = completed and environment_closed
+                    try:
+                        if final_path is not None and artifact_attempted_path != final_path:
+                            saved_step, saved_counters = snapshot_metadata
+                            log_checkpoint_artifact(logger, final_path, learner.model_spec,
+                                                    saved_step, saved_counters, kind="interrupted")
+                    except BaseException:
+                        success = False
+                        raise
+                    finally:
+                        logger.finish(success)
+                elif getattr(logger, "wandb", None) is not None:
                     finish_code = 0 if completed and environment_closed else 1
                     try:
                         # A failed evaluation may leave a local-only temporary

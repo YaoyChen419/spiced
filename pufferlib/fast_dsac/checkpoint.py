@@ -191,6 +191,11 @@ def resolve_path(config):
 
 def log_checkpoint_artifact(logger, path, model_spec, next_step, counters, *, kind="periodic"):
     """Publish an already saved unified checkpoint using native SPiCED artifact types."""
+    if getattr(logger, "swanlab", None) is not None:
+        if kind not in ("periodic", "final", "interrupted"):
+            raise ValueError("Unknown checkpoint artifact kind")
+        logger.checkpoint(path)
+        return
     wandb = getattr(logger, "wandb", None)
     if wandb is None:
         return

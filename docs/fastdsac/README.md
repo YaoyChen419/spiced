@@ -17,6 +17,29 @@ python -m pufferlib.pufferl train puffer_drive --agent fastdsac
 
 仅选择 FastDSAC 时才读取后三个专属区；PPO 的配置及算法行为不受影响。`config.py` 继续保留原生 BaseArgs，日常调参无需改算法源文件。
 
+### SwanLab
+
+可选安装并登录 `swanlab` 后，用独立后端记录 FastDSAC：
+
+```bash
+python -u -m pufferlib.pufferl train puffer_drive --agent fastdsac \
+  --train.device cuda --fastdsac.compile-mode default --eval.eval-interval 0 \
+  --swanlab --swanlab-project spiced_self_play --swanlab-group fastdsac
+```
+
+与 `--wandb`、原生 `use_wandb=True` 和 `--neptune` 互斥，不初始化或同步到 W&B。
+指标名、agentstep 横轴、日志计算和参数不变；本地 config.json、metrics.jsonl、原子检查点照常保存。
+配置通过 SwanLab init 记录，指标通过 log(step=agent_steps) 上传，已有 .pt 通过 Run.save 上传，
+不重新序列化模型。SwanLab SDK 须支持 Run.save 和 Run.finish(state=..., error=...)；
+相关接口参考 https://docs.swanlab.cn/en/api/py-save.html 与官方 SDK Run.finish。
+可用 `--swanlab-run-name` 指定新实验名称。当前只接通 FastDSAC train；
+`--load-model-path` 继续读取本地模型，旧 `--load-id` 仍属于 W&B 下载接口，不能作为 SwanLab 实验 ID。
+远程模型恢复需先下载 .pt，再使用原本地加载/恢复选项；不宣称 W&B artifact 版本管理已迁移。
+
+启用视频评估时，保留 MP4，并生成 GIF 用于 SwanLab Video 展示（官方接口仅支持 GIF）。
+正常结束或异常退出通过 SwanLab Run.finish 关闭；异常不标记为成功。
+本轮仅源码与 AST 静态审查，未登录云端、运行测试、编译或训练，上传仍需服务器运行验证。
+
 ```bash
 # 临时覆盖，仍由同一个项目入口处理
 python -m pufferlib.pufferl train puffer_drive --agent fastdsac \
