@@ -121,16 +121,19 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         list(qnet.parameters()),
         lr=torch.tensor(args.critic_learning_rate, device=device),
         weight_decay=args.weight_decay,
+        fused=device.type == "cuda",
     )
     actor_optimizer = optim.AdamW(
         list(actor.parameters()),
         lr=torch.tensor(args.actor_learning_rate, device=device),
         weight_decay=args.weight_decay,
+        fused=device.type == "cuda",
     )
     alpha_optimizer = optim.AdamW(
         [log_alpha],
         lr=torch.tensor(args.critic_learning_rate, device=device),
         weight_decay=args.weight_decay,
+        fused=device.type == "cuda",
     )
     q_scheduler = optim.lr_scheduler.CosineAnnealingLR(
         q_optimizer,

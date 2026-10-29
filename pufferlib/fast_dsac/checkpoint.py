@@ -106,6 +106,19 @@ def _to_device(value, device):
     return value
 
 
+def _restore_optimizer_state(optimizer, saved, device):
+    state = copy.deepcopy(saved)
+    for group, current in zip(state["param_groups"], optimizer.param_groups):
+        # Backends belong to this runtime. Keep moments, steps and scheduled LR,
+        # but let load_state_dict place step tensors for the selected backend.
+        for key in ("fused", "foreach"):
+            group[key] = current.get(key)
+        for key in ("lr", "initial_lr"):
+            if isinstance(group.get(key), torch.Tensor):
+                group[key] = group[key].to(device)
+    optimizer.load_state_dict(state)
+
+
 def restore_checkpoint(checkpoint, learner, config, env, mode):
     validate_spaces(checkpoint, env)
     if checkpoint_model_spec(checkpoint) != learner.model_spec:
@@ -142,13 +155,7 @@ def restore_checkpoint(checkpoint, learner, config, env, mode):
         learner.meanstd[key] = _to_device(value, learner.device)
     for name in OPTIMIZERS:
         optimizer = getattr(learner, name)
-        state = copy.deepcopy(checkpoint["optimizers"][name])
-        # Native AdamW learning rates are tensors on the learner device.
-        for group in state["param_groups"]:
-            for key in ("lr", "initial_lr"):
-                if isinstance(group.get(key), torch.Tensor):
-                    group[key] = group[key].to(learner.device)
-        optimizer.load_state_dict(state)
+        _restore_optimizer_state(optimizer, checkpoint["optimizers"][name], learner.device)
     for name in SCHEDULERS:
         getattr(learner, name).load_state_dict(_to_device(checkpoint["schedulers"][name], learner.device))
     learner.scaler.load_state_dict(checkpoint["scaler"])

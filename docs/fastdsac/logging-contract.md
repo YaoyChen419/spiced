@@ -1,5 +1,7 @@
 # W&B / SPiCED 日志语义核查与适配
 
+`fastdsac_logging.optimizer_backend` 记录实际优化器后端：CUDA 为 `fused_adamw`，其他设备为 `adamw`。旧检查点恢复时保留新运行的执行后端，继续加载原有 moments、step、学习率及调度器状态；融合实现不保证与旧运行逐位一致。
+
 2026-10-29：`fastdsac_logging.recurrent_precision` 明确记录循环部分的执行约定：LSTM/Cell 与 h/c 状态为 FP32，编码器和输出头沿用配置的 AMP。因此算法 AMP=BF16 不代表循环算子也使用 BF16。环境指标公式和 agentstep 横轴不变。
 
 日期：2026-10-27；分支：fastdsac；核查起点：0b8bc119。仅修改 FastDSAC 日志适配，不加入 KL/anchor 正则，不修改原生算法或环境指标公式。

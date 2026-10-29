@@ -17,6 +17,7 @@
 | v_min / v_max | fastdsac：-2 / +2，控制Q均值边界 |
 | 每agent回放深度 | fastdsac.buffer_size：64 |
 | 学习batch / 更新次数 / 策略频率 | fastdsac：32768 / 2 / 2 |
+| AdamW 执行后端 | CUDA 使用 fused，CPU/MPS 使用非 fused；学习率、betas、eps、weight_decay 和更新顺序不变 |
 | PER | fastdsac_per：开启；alpha=.4，beta0=.4，IS开启并退火到1 |
 | PER长度 / eps | 32 / 1e-6 |
 | 观测 / 奖励归一化 | fastdsac：False / False |
