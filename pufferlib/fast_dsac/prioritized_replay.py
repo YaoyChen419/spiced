@@ -4,6 +4,7 @@ TD feedback is wired in 4D; IS loss weighting is 4E, training dispatch is 4F.
 History plans contain only raw data and indices; learned features are never stored here.
 """
 from dataclasses import dataclass
+import math
 
 import torch
 from tensordict import TensorDict
@@ -43,6 +44,25 @@ class _PrioritizedSampling:
         self.last_current_tokens = self.last_successor_tokens = 0
         self.last_current_observations = self.last_successor_observations = 0
         self.last_actor_tokens = self.last_actor_observations = 0
+        self._offsets = torch.arange(length + 1, device=self.device)[None, :]
+
+    def _indices(self, size):
+        # Immutable ranges may be borrowed by returned batches/compiled graphs.
+        cached = getattr(self, "_index_range", None)
+        if cached is None or cached.numel() < size:
+            cached = torch.arange(size, device=self.device)
+            self._index_range = cached
+        return cached[:size]
+
+    def _workspace(self, name, shape, dtype):
+        # Only call-local scratch may use this storage. Returned history/query
+        # tensors must own their data, so later samples cannot overwrite them.
+        size = math.prod(shape)
+        cached = getattr(self, name, None)
+        if cached is None or cached.numel() < size:
+            cached = torch.empty(size, dtype=dtype, device=self.device)
+            setattr(self, name, cached)
+        return cached[:size].view(shape)
 
     def _data(self, agents, slots):
         # Recurrent observations are owned only by the history pool. Ordinary
@@ -68,20 +88,20 @@ class _PrioritizedSampling:
         agents = ids // self.buffer_size
         starts = self.segments.generations.flatten()[ids]
         lengths = self.segments.segment_lengths.flatten()[ids]
-        offsets = torch.arange(self.segments.length, device=self.device)[None, :]
+        offsets = self._offsets[:, :self.segments.length]
         slots = (starts[:, None] + offsets).remainder(self.buffer_size)
         mask = (offsets < lengths[:, None]) & self.valid[agents[:, None], slots]
         if not mask.any(dim=1).all().item():
             raise pufferlib.APIUsageError("A PER candidate lost its learning positions; collection metadata is inconsistent")
         rows, times = mask.nonzero(as_tuple=True)
         unique_data = self._data(agents[rows], slots[rows, times])
-        lookup = torch.full_like(slots, -1)
-        lookup[rows, times] = torch.arange(rows.numel(), device=self.device)
+        lookup = self._workspace("_learning_lookup", slots.shape, torch.long).fill_(-1)
+        lookup[rows, times] = self._indices(rows.numel())
         draw_rows, draw_times = mask[draws].nonzero(as_tuple=True)
         learning_inverse = lookup[draws[draw_rows], draw_times]
         unique_positions = torch.empty(rows.numel(), dtype=torch.long, device=self.device)
         unique_positions.scatter_reduce_(0, learning_inverse,
-                                         torch.arange(learning_inverse.numel(), device=self.device),
+                                         self._indices(learning_inverse.numel()),
                                          reduce="amin", include_self=False)
         if isinstance(self, RecurrentReplay):
             (current, current_indices, successor, successor_indices, actor_history,
@@ -118,14 +138,57 @@ class _PrioritizedSampling:
                 or not errors.is_floating_point() or errors.device != self.device):
             raise pufferlib.APIUsageError("PER feedback requires one floating TD error per valid learning position")
         shape = (batch.sample.segment_ids.numel(), self.segments.length)
-        scores = torch.zeros(shape, dtype=torch.float32, device=self.device)
-        mask = torch.zeros(shape, dtype=torch.bool, device=self.device)
+        scores = self._workspace("_feedback_scores", shape, torch.float32).zero_()
+        mask = self._workspace("_feedback_mask", shape, torch.bool).zero_()
         positions = (batch.position_to_segment, batch.position_in_segment)
         scores[positions] = errors.detach().float()
         mask[positions] = True
         # Duplicate segment draws remain separate until the sampler's new-mass
         # amax reduction. Its session/generation guards run once in update().
         self.segments.update(batch.sample, scores, mask)
+
+    def _ordinary_pool(self, agents, starts, base_rows, base_times,
+                       fork_rows, fork_times, slots):
+        """Disjoint segment interiors; deduplicate only tails/reset boundaries.
+
+        No final-observation forks enter here. A boundary can alias another
+        sampled segment's first raw observation, but its recurrent state may
+        still be different; segment_histories retains that distinction.
+        """
+        length = self.segments.length
+        interior = base_times < length
+        interior_rows, interior_times = base_rows[interior], base_times[interior]
+        values = self.observations[agents[interior_rows],
+            (starts[interior_rows] + interior_times).remainder(self.buffer_size)]
+        paths = torch.full((agents.numel(), length + 1), -1, dtype=torch.long, device=self.device)
+        paths[interior_rows, interior_times] = self._indices(interior_rows.numel())
+        tail_rows = base_rows[~interior]
+        # CPU worker clocks bound all sampled absolute times, including the
+        # latest successor. Scalar keys sort only O(segments) boundaries.
+        stride = self.ptr + 1
+        roots = agents * stride + starts
+        order = roots.argsort()
+        boundary_keys = torch.cat((agents[tail_rows] * stride + starts[tail_rows] + length,
+                                  agents[fork_rows] * stride + starts[fork_rows] + fork_times + 1))
+        if boundary_keys.numel() == 0:
+            return values, paths, boundary_keys
+        keys, inverse = torch.unique(boundary_keys, sorted=True, return_inverse=True)
+        root_positions = torch.searchsorted(roots[order], keys).clamp_max(roots.numel() - 1)
+        aliases = roots[order[root_positions]] == keys
+        root_tokens = paths[order[root_positions], 0]
+        new_ids = (~aliases).long().cumsum(0) - 1 + values.shape[0]
+        tokens = torch.where(aliases, root_tokens, new_ids)[inverse]
+        first = torch.full_like(keys, boundary_keys.numel())
+        first.scatter_reduce_(0, inverse, self._indices(inverse.numel()), reduce="amin", include_self=True)
+        needed = first[~aliases]
+        # Gather new boundary observations once, not an entire duplicate tail
+        # tensor followed by a raw-observation cat/index_select.
+        source_rows = torch.cat((tail_rows, fork_rows))[needed]
+        source_times = torch.cat((torch.full_like(tail_rows, length - 1), fork_times))[needed]
+        boundary_values = self.next_observations[agents[source_rows], slots[source_rows, source_times]]
+        observations = torch.cat((values, boundary_values))
+        paths[tail_rows, length] = tokens[:tail_rows.numel()]
+        return observations, paths, tokens[tail_rows.numel():]
 
     def _histories(self, data, agents, starts, rows, times, lookup, slots, *, include_actor=True):
         """Build direct BPTT sequences, retaining trees only for genuine target forks.
@@ -147,8 +210,31 @@ class _PrioritizedSampling:
         required = torch.where(ordinary, times + 2, times + 1)
         base_lengths = torch.zeros(agents.numel(), dtype=torch.long, device=self.device)
         base_lengths.scatter_reduce_(0, rows, required, reduce="amax", include_self=True)
-        offsets = torch.arange(length + 1, device=self.device)[None, :]
+        offsets = self._offsets
         base_rows, base_times = (offsets < base_lengths[:, None]).nonzero(as_tuple=True)
+        fork_indices = fork.nonzero().flatten()
+        fork_rows, fork_times = rows[fork_indices], times[fork_indices]
+        if (self.timeout_bootstrap == "ppo_proxy"
+                and (self.ptr + 1) * self.n_env <= torch.iinfo(torch.long).max):
+            observations, base_paths, fork_tokens = self._ordinary_pool(
+                agents, starts, base_rows, base_times, fork_rows, fork_times, slots)
+            fork_lengths = torch.ones_like(fork_times)
+            fork_paths = base_paths[fork_rows].clone()
+            fork_paths[:, 0] = fork_tokens
+            paths = torch.cat((base_paths, fork_paths))
+            successor_rows = rows.clone()
+            successor_rows[fork] = agents.numel() + self._indices(fork_indices.numel())
+            successor_times = torch.where(terminal | proxy, times, times + 1)
+            successor_times[reset] = 0
+            result = segment_histories(observations, paths, torch.cat((base_lengths, fork_lengths)),
+                rows, times, successor_rows, successor_times, include_actor=include_actor)
+            current, _, successor, _, actor, _, _ = result
+            self.last_actor_tokens = actor.num_nodes if include_actor else 0
+            self.last_actor_observations = actor.observation_indices.numel() if include_actor else 0
+            self.last_current_tokens, self.last_successor_tokens = current.num_nodes, successor.num_nodes
+            self.last_current_observations = current.observation_indices.numel()
+            self.last_successor_observations = successor.observation_indices.numel()
+            return result
         tail = base_times == length
         values = torch.empty((base_rows.numel(), self.n_obs), dtype=self.observations.dtype, device=self.device)
         values[~tail] = self.observations[
@@ -158,7 +244,6 @@ class _PrioritizedSampling:
         values[tail] = self.next_observations[agents[tail_rows], slots[tail_rows, length - 1]]
         base_keys = torch.stack((agents[base_rows], starts[base_rows] + base_times,
                                 torch.zeros_like(base_rows)), dim=1)
-        fork_indices = fork.nonzero().flatten()
         fork_keys = torch.stack((agents[rows[fork]], starts[rows[fork]] + times[fork] + 1,
                                 final[fork].long()), dim=1)
         # Logical (agent,time,kind) identities deduplicate both shared-prefix
@@ -168,7 +253,6 @@ class _PrioritizedSampling:
         first = torch.empty(keys.shape[0], dtype=torch.long, device=self.device)
         first.scatter_reduce_(0, inverse, torch.arange(inverse.numel(), device=self.device),
                               reduce="amin", include_self=False)
-        fork_rows, fork_times = rows[fork_indices], times[fork_indices]
         fork_values = self.next_observations[agents[fork_rows], slots[fork_rows, fork_times]]
         observations = torch.cat((values, fork_values))[first]
         base_paths = torch.full((agents.numel(), length + 1), -1, dtype=torch.long, device=self.device)
