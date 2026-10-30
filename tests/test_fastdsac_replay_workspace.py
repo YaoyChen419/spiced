@@ -21,9 +21,11 @@ class Encoder(nn.Module):
         return self.linear(observations)
 
 
-def make_replay(capacity=8, steps=8, boundaries=(), mode='ppo_proxy', device='cpu'):
+def make_replay(capacity=8, steps=8, boundaries=(), mode='ppo_proxy', device='cpu', dense=False):
     replay = PrioritizedRecurrentReplay(3, capacity, 4, 3, .99, device,
         alpha=.4, eps=1e-6, length=4, sequence_length=4, timeout_bootstrap=mode)
+    if dense and replay.next_observations is None:
+        replay.next_observations = torch.zeros_like(replay.observations)
     replay.partition_workers(3)
     window = position = 0
     agents = torch.arange(3, device=device).float()
@@ -64,9 +66,9 @@ def reference_states(memory, replay, batch):
         if done and (not timeout or replay.timeout_bootstrap=='ppo_proxy'):
             next_prefix = prefix
         elif end and not done:
-            next_prefix = replay.next_observations[agent,slot][None]
+            next_prefix = replay.successor_observations(agent,torch.tensor(slot,device=replay.device))[None]
         else:
-            next_prefix = torch.cat((prefix,replay.next_observations[agent,slot][None]))
+            next_prefix = torch.cat((prefix,replay.successor_observations(agent,torch.tensor(slot,device=replay.device))[None]))
         successor.append(memory.sequence(next_prefix[None])[0,-1])
     return torch.stack(current), torch.stack(successor)
 

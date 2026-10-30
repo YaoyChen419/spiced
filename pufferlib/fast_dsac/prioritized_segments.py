@@ -146,7 +146,7 @@ class PrioritizedSegments:
         self.next_step += 1
 
     @torch.no_grad()
-    def sample(self, learning_positions, beta=None):
+    def sample(self, learning_positions, beta=None, *, defer_weight_check=False):
         """Draw B/L segments globally with replacement; no refill or new raw storage."""
         if type(learning_positions) is not int or learning_positions <= 0 or learning_positions % self.length:
             raise pufferlib.APIUsageError("PER learning-position budget must be positive and divisible by segment length")
@@ -175,7 +175,7 @@ class PrioritizedSegments:
             indices = candidates[torch.randint(candidates.numel(), (count,), device=self.device)]
             probabilities = torch.full((count,), 1 / self.num_ready, dtype=torch.float64, device=self.device)
         weights = None if beta is None else (self.num_ready * probabilities).pow(-beta).float()
-        if weights is not None and not torch.isfinite(weights).all().item():
+        if weights is not None and not defer_weight_check and not torch.isfinite(weights).all().item():
             raise pufferlib.APIUsageError("PER IS weights overflowed; no automatic clipping is applied")
         starts = self.generations.flatten()[indices]
         return SegmentSample(indices, starts.clone(), indices // self.capacity, starts,

@@ -250,6 +250,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             "ent_coef": "current learned FastDSAC alpha",
             "recurrent_precision": "FP32 LSTM/Cell and h/c; encoder and heads retain configured AMP" if recurrent else None,
             "optimizer_backend": "fused_adamw" if learner.q_optimizer.param_groups[0]["fused"] else "adamw",
+            "successor_storage": "worker_frontier" if replay.next_observations is None else "full_ring",
             "losses": "last learner block in this vector iteration; not PPO epoch averages",
             "performance": "native Profile cumulative sampled elapsed seconds; eval=collection, train=replay and learning",
             "omitted_ppo_only": ["epoch", "data/anchor_entropy", "losses/value_loss", "losses/approx_kl", "losses/clipfrac"],

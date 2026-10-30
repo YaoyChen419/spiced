@@ -14,9 +14,13 @@ from .utils import SimpleReplayBuffer
 
 
 class DriveReplay(SimpleReplayBuffer):
-    def __init__(self, num_agents, buffer_size, n_obs, n_act, gamma, device):
+    def __init__(self, num_agents, buffer_size, n_obs, n_act, gamma, device, *, compact_successors=False):
         super().__init__(num_agents, buffer_size, n_obs, n_act, n_obs,
-                         n_steps=1, gamma=gamma, device=device)
+                         n_steps=1, gamma=gamma, device=device, store_next_observations=not compact_successors)
+        if compact_successors:
+            self.latest_next_observations = torch.zeros((num_agents, n_obs), device=device,
+                                                        dtype=self.observations.dtype)
+            self.latest_slots = torch.full((num_agents,), -1, dtype=torch.long, device=device)
         self.valid = torch.zeros((num_agents, buffer_size), dtype=torch.bool, device=device)
         self.last_sampled = 0
         self.worker_views = None
@@ -39,7 +43,8 @@ class DriveReplay(SimpleReplayBuffer):
                 value = getattr(self, name)
                 setattr(self, name, value.expand(workers, -1).clone())
         self.worker_views = []
-        raw_fields = ("observations", "actions", "rewards", "dones", "truncations", "next_observations", "valid")
+        raw_fields = ("observations", "actions", "rewards", "dones", "truncations", "next_observations", "valid",
+                      "latest_next_observations", "latest_slots")
         for worker in range(workers):
             view = copy.copy(self)
             view.worker_views = None
@@ -47,7 +52,9 @@ class DriveReplay(SimpleReplayBuffer):
             view.n_env = agents_per_worker
             region = slice(worker * agents_per_worker, (worker + 1) * agents_per_worker)
             for name in raw_fields:
-                setattr(view, name, getattr(self, name)[region])
+                value = getattr(self, name, None)
+                if value is not None:
+                    setattr(view, name, value[region])
             for name in clock_fields:
                 if hasattr(self, name):
                     setattr(view, name, getattr(self, name)[worker])
@@ -114,7 +121,24 @@ class DriveReplay(SimpleReplayBuffer):
     def extend(self, data, valid):
         slot = self.ptr % self.buffer_size
         super().extend(data)
+        if self.next_observations is None:
+            self.latest_next_observations.copy_(data["next"]["observations"])
+            self.latest_slots.fill_(slot)
         self.valid[:, slot] = valid
+
+    def successor_observations(self, agents, slots):
+        """Read required successors; compact mode is only for recurrent PER proxy.
+
+        Ordinary/zero-memory successors alias the following raw observation;
+        the outstanding worker frontier has not been written there yet.
+        Terminal/proxy targets use their current history, never this accessor.
+        Final-observation mode retains full successor storage.
+        """
+        if self.next_observations is not None:
+            return self.next_observations[agents, slots]
+        return torch.where((slots == self.latest_slots[agents])[..., None],
+            self.latest_next_observations[agents],
+            self.observations[agents, (slots + 1).remainder(self.buffer_size)])
 
     @torch.no_grad()
     def sample(self, batch_size, *, return_locations=False):

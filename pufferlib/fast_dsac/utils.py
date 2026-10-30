@@ -20,6 +20,7 @@ class SimpleReplayBuffer(nn.Module):
         n_steps: int = 1,
         gamma: float = 0.99,
         device=None,
+        store_next_observations=True,
     ):
         """
         A simple replay buffer that stores transitions in a circular buffer.
@@ -59,7 +60,7 @@ class SimpleReplayBuffer(nn.Module):
         )
         self.next_observations = torch.zeros(
             (n_env, buffer_size, n_obs), device=device, dtype=torch.float
-        )
+        ) if store_next_observations else None
         if asymmetric_obs:
             if self.playground_mode:
                 # Only store the privileged part of observations (n_critic_obs - n_obs)
@@ -102,7 +103,8 @@ class SimpleReplayBuffer(nn.Module):
         self.rewards[:, ptr] = rewards
         self.dones[:, ptr] = dones
         self.truncations[:, ptr] = truncations
-        self.next_observations[:, ptr] = next_observations
+        if self.next_observations is not None:
+            self.next_observations[:, ptr] = next_observations
         if self.asymmetric_obs:
             critic_observations = tensor_dict["critic_observations"]
             next_critic_observations = tensor_dict["next"]["critic_observations"]

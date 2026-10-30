@@ -30,12 +30,13 @@ class RecurrentBatch:
 
 class RecurrentReplay(DriveReplay):
     def __init__(self, num_agents, buffer_size, n_obs, n_act, gamma, device, *,
-                 sequence_length=32, timeout_bootstrap="ppo_proxy"):
+                 sequence_length=32, timeout_bootstrap="ppo_proxy", compact_successors=False):
         if type(sequence_length) is not int or sequence_length <= 0:
             raise pufferlib.APIUsageError("Recurrent row length must be a positive integer")
         if timeout_bootstrap not in ("ppo_proxy", "final_observation"):
             raise pufferlib.APIUsageError("Unknown recurrent timeout bootstrap mode")
-        super().__init__(num_agents, buffer_size, n_obs, n_act, gamma, device)
+        super().__init__(num_agents, buffer_size, n_obs, n_act, gamma, device,
+                         compact_successors=compact_successors)
         self.device = self.observations.device
         self.sequence_length = sequence_length
         self.timeout_bootstrap = timeout_bootstrap

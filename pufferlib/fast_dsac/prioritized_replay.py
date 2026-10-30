@@ -83,7 +83,7 @@ class _PrioritizedSampling:
     def sample(self, learning_positions, beta=None, *, include_actor=True):
         # The training caller skips when num_ready==0. There is one PER draw,
         # with no post-draw filtering, refill, or change to its probability.
-        sample = self.segments.sample(learning_positions, beta)
+        sample = self.segments.sample(learning_positions, beta, defer_weight_check=True)
         ids, draws = torch.unique(sample.segment_ids, sorted=True, return_inverse=True)
         agents = ids // self.buffer_size
         starts = self.segments.generations.flatten()[ids]
@@ -91,7 +91,12 @@ class _PrioritizedSampling:
         offsets = self._offsets[:, :self.segments.length]
         slots = (starts[:, None] + offsets).remainder(self.buffer_size)
         mask = (offsets < lengths[:, None]) & self.valid[agents[:, None], slots]
-        if not mask.any(dim=1).all().item():
+        weights_ok = (torch.isfinite(sample.weights).all() if sample.weights is not None
+                      else torch.ones((), dtype=torch.bool, device=self.device))
+        weights_ok, positions_ok = torch.stack((weights_ok, mask.any(dim=1).all())).cpu().tolist()
+        if not weights_ok:
+            raise pufferlib.APIUsageError("PER IS weights overflowed; no automatic clipping is applied")
+        if not positions_ok:
             raise pufferlib.APIUsageError("A PER candidate lost its learning positions; collection metadata is inconsistent")
         rows, times = mask.nonzero(as_tuple=True)
         unique_data = self._data(agents[rows], slots[rows, times])
@@ -185,7 +190,7 @@ class _PrioritizedSampling:
         # tensor followed by a raw-observation cat/index_select.
         source_rows = torch.cat((tail_rows, fork_rows))[needed]
         source_times = torch.cat((torch.full_like(tail_rows, length - 1), fork_times))[needed]
-        boundary_values = self.next_observations[agents[source_rows], slots[source_rows, source_times]]
+        boundary_values = self.successor_observations(agents[source_rows], slots[source_rows, source_times])
         observations = torch.cat((values, boundary_values))
         paths[tail_rows, length] = tokens[:tail_rows.numel()]
         return observations, paths, tokens[tail_rows.numel():]
@@ -241,7 +246,7 @@ class _PrioritizedSampling:
             agents[base_rows[~tail]], (starts[base_rows[~tail]] + base_times[~tail]).remainder(self.buffer_size)]
         # A needed tail always belongs to a valid ordinary last learning position.
         tail_rows = base_rows[tail]
-        values[tail] = self.next_observations[agents[tail_rows], slots[tail_rows, length - 1]]
+        values[tail] = self.successor_observations(agents[tail_rows], slots[tail_rows, length - 1])
         base_keys = torch.stack((agents[base_rows], starts[base_rows] + base_times,
                                 torch.zeros_like(base_rows)), dim=1)
         fork_keys = torch.stack((agents[rows[fork]], starts[rows[fork]] + times[fork] + 1,
@@ -253,7 +258,7 @@ class _PrioritizedSampling:
         first = torch.empty(keys.shape[0], dtype=torch.long, device=self.device)
         first.scatter_reduce_(0, inverse, torch.arange(inverse.numel(), device=self.device),
                               reduce="amin", include_self=False)
-        fork_values = self.next_observations[agents[fork_rows], slots[fork_rows, fork_times]]
+        fork_values = self.successor_observations(agents[fork_rows], slots[fork_rows, fork_times])
         observations = torch.cat((values, fork_values))[first]
         base_paths = torch.full((agents.numel(), length + 1), -1, dtype=torch.long, device=self.device)
         base_paths[base_rows, base_times] = inverse[:base_rows.numel()]
@@ -323,7 +328,8 @@ class PrioritizedRecurrentReplay(_PrioritizedSampling, RecurrentReplay):
         if type(length) is not int or length <= 0 or length != sequence_length or buffer_size < length:
             raise pufferlib.APIUsageError("Recurrent PER currently requires PER length == BPTT and capacity >= length")
         super().__init__(num_agents, buffer_size, n_obs, n_act, gamma, device,
-                         sequence_length=sequence_length, timeout_bootstrap=timeout_bootstrap)
+                         sequence_length=sequence_length, timeout_bootstrap=timeout_bootstrap,
+                         compact_successors=timeout_bootstrap == "ppo_proxy")
         self._segments(alpha, eps, length, True)
 
     @torch.no_grad()
