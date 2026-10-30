@@ -250,6 +250,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             "ent_coef": "current learned FastDSAC alpha",
             "recurrent_precision": "FP32 LSTM/Cell and h/c; encoder and heads retain configured AMP" if recurrent else None,
             "optimizer_backend": "fused_adamw" if learner.q_optimizer.param_groups[0]["fused"] else "adamw",
+            "learning_batch_layout": "fixed_segments_masked" if use_per and recurrent else "compact",
             "successor_storage": "worker_frontier" if replay.next_observations is None else "full_ring",
             "losses": "last learner block in this vector iteration; not PPO epoch averages",
             "performance": "native Profile cumulative sampled elapsed seconds; eval=collection, train=replay and learning",
@@ -345,7 +346,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                     if use_per:
                         if replay.segments.num_ready == 0:
                             break
-                        batch = replay.sample(global_learning_positions, beta, include_actor=update_actor)
+                        batch = replay.sample(global_learning_positions, beta, include_actor=update_actor,
+                                              fixed_shape=recurrent)
                         last_per_sample = batch.sample
                     else:
                         batch = replay.sample(max(1, args.batch_size // args.num_envs))
@@ -461,7 +463,9 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                                      "replay/unique_segments": replay.last_unique_segments,
                                      "replay/duplicate_draws": draws - replay.last_unique_segments,
                                      "replay/unique_learning_positions": replay.last_unique_positions,
-                                     "replay/valid_learning_positions": replay.last_valid_draws})
+                                     "replay/valid_learning_positions": replay.last_valid_draws,
+                                     "replay/learning_batch_positions": replay.last_sampled,
+                                     "replay/valid_learning_fraction": replay.last_valid_draws / max(1, replay.last_sampled)})
                         summaries = {"probability": last_per_sample.probabilities}
                         if last_per_sample.weights is not None:
                             summaries["is_weight"] = last_per_sample.weights

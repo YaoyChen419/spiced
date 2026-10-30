@@ -168,8 +168,9 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         tau: float,
         device: torch.device,
         dtype: torch.dtype,
+        mask=None,
     ) -> torch.Tensor:
-        cur = x.detach().mean().clone().to(device=device, dtype=dtype)
+        cur = replay_mean(x.detach(), mask=mask).clone().to(device=device, dtype=dtype)
         if prev is None:
             return cur
         return prev.mul_(1 - tau).add_(tau * cur)
@@ -198,6 +199,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 bootstrap = (truncations | ~dones).float()
             discount = args.gamma ** data["next"]["effective_n_steps"]
             per_weights = None if inputs is None else inputs.weights
+            learning_mask = None if inputs is None else inputs.batch.learning_mask
             with torch.no_grad():
                 if prepared is not None:
                     next_state_actions, next_log_prob = sample_actor(
@@ -254,10 +256,10 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 oldmean_std1 = meanstd["mean_std1"]
                 oldmean_std2 = meanstd["mean_std2"]
                 mean_std1 = ema_update_tensor(
-                    oldmean_std1, qf1_std, tau_b, qf1_std.device, qf1_std.dtype
+                    oldmean_std1, qf1_std, tau_b, qf1_std.device, qf1_std.dtype, learning_mask
                 )
                 mean_std2 = ema_update_tensor(
-                    oldmean_std2, qf2_std, tau_b, qf2_std.device, qf2_std.dtype
+                    oldmean_std2, qf2_std, tau_b, qf2_std.device, qf2_std.dtype, learning_mask
                 )
                 meanstd["mean_std1"] = mean_std1.detach()
                 meanstd["mean_std2"] = mean_std2.detach()
@@ -283,7 +285,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 * qf1
                 - (torch.pow(qf1.detach() - target_q1_bound, 2) - qf1_std_detach.pow(2))
                 / (torch.pow(qf1_std_detach, 3) + bias)
-                * qf1_std, per_weights
+                * qf1_std, per_weights, learning_mask
             )
             qf2_loss = (torch.pow(mean_std2, 2) + bias) * replay_mean(
                 -(target_q2 - qf2).detach()
@@ -291,7 +293,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 * qf2
                 - (torch.pow(qf2.detach() - target_q2_bound, 2) - qf2_std_detach.pow(2))
                 / (torch.pow(qf2_std_detach, 3) + bias)
-                * qf2_std, per_weights
+                * qf2_std, per_weights, learning_mask
             )
             qf_loss = qf1_loss + qf2_loss
         q_optimizer.zero_grad(set_to_none=True)
@@ -308,9 +310,13 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         scaler.update()
         logs_dict["critic_grad_norm"] = critic_grad_norm.detach()
         logs_dict["qf_loss"] = qf_loss.detach()
-        logs_dict["qf_max"] = qf1_target_next_value.max().detach()
-        logs_dict["qf_min"] = qf1_target_next_value.min().detach()
-        logs_dict["qf"] = qf1_target_next_value.mean().detach()
+        if learning_mask is None:
+            logs_dict["qf_max"] = qf1_target_next_value.max().detach()
+            logs_dict["qf_min"] = qf1_target_next_value.min().detach()
+        else:
+            logs_dict["qf_max"] = torch.where(learning_mask, qf1_target_next_value, -torch.inf).max().detach()
+            logs_dict["qf_min"] = torch.where(learning_mask, qf1_target_next_value, torch.inf).min().detach()
+        logs_dict["qf"] = replay_mean(qf1_target_next_value, mask=learning_mask).detach()
         logs_dict["mean_std1"] = mean_std1.detach()
         logs_dict["mean_std2"] = mean_std2.detach()
         return logs_dict
@@ -326,6 +332,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 else (None if inputs is not None and history is not None else data["observations"])
             )
             per_weights = None if inputs is None else inputs.weights
+            learning_mask = None if inputs is None else inputs.batch.learning_mask
             if prepared is not None:
                 new_actions, new_log_prob = sample_actor(
                     actor, prepared.current, None if inputs is None else inputs.batch.learning_inverse)
@@ -346,10 +353,10 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 qf_value = torch.minimum(qf1_value, qf2_value)
             else:
                 qf_value = (qf1_value + qf2_value) / 2.0
-            actor_loss = replay_mean(-qf_value + log_alpha.exp().detach() * new_log_prob, per_weights)
-            alpha_loss = -log_alpha * replay_mean(new_log_prob.detach() + target_entropy, per_weights)
+            actor_loss = replay_mean(-qf_value + log_alpha.exp().detach() * new_log_prob, per_weights, learning_mask)
+            alpha_loss = -log_alpha * replay_mean(new_log_prob.detach() + target_entropy, per_weights, learning_mask)
             total_loss = actor_loss + alpha_loss
-            entropy = -new_log_prob.mean()
+            entropy = replay_mean(-new_log_prob, mask=learning_mask)
         actor_optimizer.zero_grad(set_to_none=True)
         alpha_optimizer.zero_grad(set_to_none=True)
         scaler.scale(total_loss).backward()
@@ -469,6 +476,12 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             # Consume graph-owned errors before another compiled update can reuse
             # their buffers. The callback owns only metadata and detached scores.
             priority_feedback(prioritized, logs_dict.pop("_per_td_errors"))
+        # CUDA Graph outputs are borrowed buffers. Preserve scalar metrics
+        # before another compiled update may reuse them; TD errors were already
+        # consumed above, so this never copies a batch-sized feedback tensor.
+        graph_metrics = args.compile and device.type == "cuda" and args.compile_mode == "reduce-overhead"
+        if graph_metrics:
+            logs_dict = logs_dict.clone()
         if update_actor:
             # Q has already stepped. Keep dQ/da, without unused Q-parameter grads.
             parameters = list(qnet.parameters())
@@ -477,6 +490,8 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 for parameter in parameters:
                     parameter.requires_grad_(False)
                 logs_dict = update_pol(data, logs_dict, history, inputs, prepared)
+                if graph_metrics:
+                    logs_dict = logs_dict.clone()
             finally:
                 for parameter, enabled in zip(parameters, requires_grad):
                     parameter.requires_grad_(enabled)

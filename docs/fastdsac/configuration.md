@@ -112,3 +112,18 @@ BPTT32及原先允许的bootstrap尾部、窗口清零、ppo_proxy/final_observa
 此整改仅经过源码与AST静态检查，按用户要求未运行测试、编译或训练。
 不能据此宣称GPU运行、数值梯度或SPS改善已验证。服务器先前OOM对应的编译模式覆盖
 `--fastdsac.compile-mode default`仍应保留；本轮没有修改其他训练参数。
+
+
+### 固定段学习批次
+
+循环 PER 训练入口保留 `batch_size / per_sequence_length` 次段抽样和固定
+`batch_size` 个学习槽，用 mask 排除短段/无效槽；不补采、不改变 PER 概率和
+原始 IS 权重。Q/Actor/alpha loss 的分母仍是有效位置数，Q std EMA、统计和
+优先级反馈也排除占位。`learned_samples`、UTD 继续计真实有效抽样位置。
+`replay/learning_batch_positions` 和 `replay/valid_learning_fraction` 单独记录
+名义大小和有效占比。观测与历史仍去重，LSTM 不为占位推进额外时间步。
+
+固定的是段学习槽及其 loss 张量；唯一历史、编码器输入和部分去重头计算
+仍可变长，不保证整条更新成为一个 CUDA Graph，也不预设 SPS 收益。
+占位会增加低维逐位置计算和随机数消耗，因此不保证与压缩路径逐位/同轨迹一致；
+有效位置仍独立调用原生高斯采样，loss、更新次数与采样概率定义不变。

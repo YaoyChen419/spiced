@@ -3,7 +3,7 @@
 TD feedback is wired in 4D; IS loss weighting is 4E, training dispatch is 4F.
 History plans contain only raw data and indices; learned features are never stored here.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 import torch
@@ -31,6 +31,36 @@ class PrioritizedBatch(RecurrentBatch):
     actor_history: ObservationHistory | None
     unique_actor_current_indices: torch.Tensor | None
     unique_actor_successor_indices: torch.Tensor | None
+    learning_mask: torch.Tensor | None = None
+    valid_count: int | None = None
+
+    def numel(self):
+        return self.data.batch_size[0] if self.valid_count is None else self.valid_count
+
+
+def fixed_learning_batch(batch, length):
+    """Keep the PER draw unchanged; pad only small per-loss fields and indices.
+
+    Raw observations and deterministic history/head computation remain unique.
+    Padding aliases a safe real position, but never contributes to any loss,
+    EMA, metric, sample counter or priority feedback.
+    """
+    size = batch.sample.segment_ids.numel() * length
+    positions = batch.position_to_segment * length + batch.position_in_segment
+    gather = torch.zeros(size, dtype=torch.long, device=positions.device)
+    gather[positions] = torch.arange(batch.learning_inverse.numel(), device=positions.device)
+    mask = torch.zeros(size, dtype=torch.bool, device=positions.device)
+    mask[positions] = True
+    grid = torch.arange(size, device=positions.device)
+    inverse = batch.learning_inverse[gather]
+    return replace(batch, data=batch.unique_data[inverse],
+        current_indices=batch.unique_current_indices[inverse],
+        successor_indices=batch.unique_successor_indices[inverse],
+        position_to_segment=grid // length, position_in_segment=grid % length,
+        learning_inverse=inverse,
+        unique_positions=positions[batch.unique_positions],
+        weights=None if batch.sample.weights is None else batch.sample.weights[grid // length],
+        learning_mask=mask, valid_count=batch.learning_inverse.numel())
 
 
 class _PrioritizedSampling:
@@ -80,7 +110,7 @@ class _PrioritizedSampling:
         return data
 
     @torch.no_grad()
-    def sample(self, learning_positions, beta=None, *, include_actor=True):
+    def sample(self, learning_positions, beta=None, *, include_actor=True, fixed_shape=False):
         # The training caller skips when num_ready==0. There is one PER draw,
         # with no post-draw filtering, refill, or change to its probability.
         sample = self.segments.sample(learning_positions, beta, defer_weight_check=True)
@@ -120,34 +150,43 @@ class _PrioritizedSampling:
         self.last_unique_segments, self.last_unique_positions = ids.numel(), rows.numel()
         # Recurrent PER consumes observations through unique history pools.
         # Expand only per-loss fields, never two draw-sized raw observation arrays.
-        data = unique_data[learning_inverse]
-        self.last_valid_draws = data.batch_size[0]
-        return PrioritizedBatch(
+        # Fixed batches map unique fields straight to fixed slots, avoiding a
+        # compact-then-pad intermediate copy of actions/rewards/event fields.
+        data = unique_data if fixed_shape else unique_data[learning_inverse]
+        self.last_valid_draws = learning_inverse.numel()
+        batch = PrioritizedBatch(
             data=data, current_history=current,
-            current_indices=None if current_indices is None else current_indices[learning_inverse],
+            current_indices=None if current_indices is None or fixed_shape else current_indices[learning_inverse],
             successor_history=successor,
-            successor_indices=None if successor_indices is None else successor_indices[learning_inverse],
+            successor_indices=None if successor_indices is None or fixed_shape else successor_indices[learning_inverse],
             sample=sample, position_to_segment=draw_rows, position_in_segment=draw_times,
             learning_inverse=learning_inverse, unique_positions=unique_positions,
             timeout_bootstrap=self.timeout_bootstrap, unique_data=unique_data,
             unique_current_indices=current_indices, unique_successor_indices=successor_indices,
-            weights=None if sample.weights is None else sample.weights[draw_rows],
+            weights=None if sample.weights is None or fixed_shape else sample.weights[draw_rows],
             actor_history=actor_history, unique_actor_current_indices=actor_current_indices,
             unique_actor_successor_indices=actor_successor_indices)
+        if fixed_shape:
+            if not isinstance(self, RecurrentReplay):
+                raise ValueError("Fixed learning batches require recurrent PER histories")
+            return fixed_learning_batch(batch, self.segments.length)
+        return batch
 
 
     @torch.no_grad()
     def update_priorities(self, batch, errors):
         """Map existing per-loss TD errors to draw rows; never evaluate a model."""
-        if (not isinstance(batch, PrioritizedBatch) or errors.shape != (batch.numel(),)
+        if (not isinstance(batch, PrioritizedBatch) or errors.shape != (batch.data.batch_size[0],)
                 or not errors.is_floating_point() or errors.device != self.device):
             raise pufferlib.APIUsageError("PER feedback requires one floating TD error per valid learning position")
         shape = (batch.sample.segment_ids.numel(), self.segments.length)
         scores = self._workspace("_feedback_scores", shape, torch.float32).zero_()
         mask = self._workspace("_feedback_mask", shape, torch.bool).zero_()
         positions = (batch.position_to_segment, batch.position_in_segment)
-        scores[positions] = errors.detach().float()
-        mask[positions] = True
+        valid = batch.learning_mask
+        scores[positions] = (errors.detach().float() if valid is None else
+                             torch.where(valid, errors.detach().float(), 0))
+        mask[positions] = True if valid is None else valid
         # Duplicate segment draws remain separate until the sampler's new-mass
         # amax reduction. Its session/generation guards run once in update().
         self.segments.update(batch.sample, scores, mask)

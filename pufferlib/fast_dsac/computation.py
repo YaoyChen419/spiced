@@ -62,7 +62,7 @@ def per_inputs(batch, data, update_actor, obs_normalization):
     weights = None if batch.weights is None else batch.weights.detach()
     return PERInputs(batch, current, successor, indices, representatives,
                      inverse[batch.learning_inverse], current_keys, successor_keys,
-                     data["actions"][first], weights)
+                     batch.unique_data["actions"], weights)
 
 
 def _actor_parameters(actor, features):
@@ -197,11 +197,14 @@ def policy_q(critic, inputs, actions):
     return _critic_heads(critic, features, actions, mean_only=True)
 
 
-def replay_mean(values, weights=None):
-    if weights is None:
-        return values.mean()
-    # Compacted data contains only valid positions; preserve raw IS loss scale.
-    return (values * weights).sum() / values.numel()
+def replay_mean(values, weights=None, mask=None):
+    if mask is None:
+        return values.mean() if weights is None else (values * weights).sum() / values.numel()
+    # Raw IS scale and valid-position denominator match compact learning.
+    selected = torch.where(mask, values, 0)
+    if weights is not None:
+        selected = selected * torch.where(mask, weights, 0)
+    return selected.sum() / mask.sum().clamp_min(1)
 
 
 def target_bounds(rewards, bootstrap, discount, q1, q2, std1, std2,
