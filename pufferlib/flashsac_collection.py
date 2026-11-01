@@ -41,8 +41,7 @@ class FlashSACCollection:
         self.recurrent = hasattr(self.actor, 'backbone')
         self._head_view = (models.sampling_actor if hasattr(models, 'sampling_actor') else
                            native.Network(network=self.actor.head if self.recurrent else self.actor))
-        if not self.recurrent:
-            self._head_view = _ReceiveActor(self._head_view)
+        self._head_view = _ReceiveActor(self._head_view)
         self.collector = DriveCollector(vecenv)
         self.replay = replay
         self.device = next(self.actor.parameters()).device
@@ -96,7 +95,7 @@ class FlashSACCollection:
         if self.recurrent:
             features, state = self.actor.backbone.step_features(
                 observations, {'lstm_h': self._h[ids], 'lstm_c': self._c[ids]})
-            self._h.index_copy_(0, ids, features)
+            self._h.index_copy_(0, ids, state['lstm_h'])
             self._c.index_copy_(0, ids, state['lstm_c'])
         else:
             self._inputs.index_copy_(0, ids, observations)
@@ -105,8 +104,7 @@ class FlashSACCollection:
             return np.asarray(self.collector.vecenv.action_space.sample(), dtype=np.float32)
         # Native repeat counters stay scalar. Full tables refresh all cached noise at one
         # shared boundary, including agents whose workers are not in this receive batch.
-        if not self.recurrent:
-            self._head_view.ids = ids
+        self._head_view.ids = ids
         self._noise, actions, self._repeat_count, self._repeat_n = self._sample_native(
             actor=self._head_view, noise=self._noise, observations=self._inputs, temperature=1.0,
             cur_count=self._repeat_count, cur_n=self._repeat_n, zeta_cdf=self._zeta_cdf)

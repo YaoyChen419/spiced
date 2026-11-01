@@ -126,6 +126,7 @@ class SegmentPriorityIndex:
             raise RuntimeError('No mature PER segments')
         segment_count = batch_size // self.length
         masses = np.random.random(segment_count) * self.sums[1]
+        masses = np.minimum(masses, np.nextafter(self.sums[1], 0.0))
         nodes = np.ones(segment_count, dtype=np.int64)
         for _ in range(self.width.bit_length() - 1):
             left = 2 * nodes

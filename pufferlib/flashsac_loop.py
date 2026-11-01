@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 from pufferlib.training_runtime import TrainingDashboard, Profile, Utilization, load_env
-from pufferlib.training_logging import NoLogger, NeptuneLogger, WandbLogger
+from pufferlib.training_logging import NoLogger, NeptuneLogger, WandbLogger, SwanLabLogger
 from pufferlib.flashsac_logging import FlashSACMetrics
 
 
@@ -47,6 +47,7 @@ class FlashSACTraining(TrainingDashboard):
         self._full_rows = 0
         self._update_credit = 0.0
         self.metrics = FlashSACMetrics()
+        self.last_log_valid = self.last_log_received = 0
         self.utilization = None
 
     @property
@@ -90,8 +91,11 @@ class FlashSACTraining(TrainingDashboard):
         logs.update(self.eval_stats)
         self.stats.update(self.eval_stats)
         self.stats.update(counters)
-        if self.metrics.last_usage is not None:
-            self.stats['perc_transitions_used'] = self.metrics.last_usage[1]
+        interval_rows = self.metrics.received_rows - self.last_log_received
+        if interval_rows:
+            usage = (self.collection.valid_transitions - self.last_log_valid) / interval_rows
+            logs['environment/perc_transitions_used'] = usage
+            self.stats['perc_transitions_used'] = usage
         logs.update({'SPS': self.sps, 'agent_steps': self.global_step, 'uptime': self.uptime,
                      'epoch': self.epoch, 'learning_rate': counters['flashsac/actor_learning_rate']})
         logs.update({f'performance/{key}': value['elapsed'] for key, value in self.profile})
@@ -101,6 +105,8 @@ class FlashSACTraining(TrainingDashboard):
         self.logger.log(logs, self.global_step)
         self.eval_stats.clear()
         self.last_log_step, self.last_log_time = self.global_step, time.time()
+        self.last_log_valid = self.collection.valid_transitions
+        self.last_log_received = self.metrics.received_rows
 
     def save_checkpoint(self, final=False):
         from pufferlib.flashsac_checkpoint import save_checkpoint
@@ -142,6 +148,8 @@ class FlashSACTraining(TrainingDashboard):
         # Same platform counter: mask.sum() of recv rows, including initial reset recv.
         self.global_step = base_steps + self.collection.received_slots
         self.last_log_step, self.last_log_time = base_steps, time.time()
+        self.last_log_valid = self.collection.valid_transitions
+        self.last_log_received = self.metrics.received_rows
         self.utilization = Utilization()
         try:
             self.print_dashboard(clear=True)
@@ -219,6 +227,7 @@ def run_training(args):
     vecenv = load_env('puffer_drive', args)
     logger = None
     logger_closed = False
+    completed = False
     try:
         from pufferlib.flashsac_train import (
             load_native_recipe, create_models, create_replay, create_collection,
@@ -258,7 +267,8 @@ def run_training(args):
         args['reward_preprocessing'] = dict(clip_min=-1.0, clip_max=1.0,
                                             stage='single_step_before_n_step',
                                             native_normalization=config['normalize_reward'])
-        logger_type = NeptuneLogger if args['neptune'] else WandbLogger if args['wandb'] else NoLogger
+        logger_type = (SwanLabLogger if args['swanlab'] else NeptuneLogger if args['neptune']
+                       else WandbLogger if args['wandb'] else NoLogger)
         logger = logger_type(args)
         print(f'[FlashSAC] actor={type(models.actor).__module__}.{type(models.actor).__name__} '
               f'critic={type(models.critic).__module__}.{type(models.critic).__name__}', flush=True)
@@ -267,10 +277,16 @@ def run_training(args):
         trainer.resume_state = load_training(trainer)
         final_path = trainer.run(seed)
         logger.close(final_path)
-        logger_closed = True
+        logger_closed = not args['swanlab']
+        completed = True
     finally:
+        environment_closed = False
         try:
             vecenv.close()
+            environment_closed = True
         finally:
             if logger is not None and not logger_closed:
-                logger.finish()
+                if isinstance(logger, SwanLabLogger):
+                    logger.finish(completed and environment_closed)
+                else:
+                    logger.finish()

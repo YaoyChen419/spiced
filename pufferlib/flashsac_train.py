@@ -107,6 +107,12 @@ def load_args(argv=None):
                          '[--recipe {base,mujoco,isaaclab}] [--describe] [platform options]')
     parser = argparse.ArgumentParser(description='SPiCED FlashSAC: shared PufferLib platform',
                                      add_help=False)
+    parser.add_argument('--swanlab', action='store_true')
+    parser.add_argument('--swanlab-project', default='spiced_self_play')
+    parser.add_argument('--swanlab-group', default='flashsac')
+    parser.add_argument('--swanlab-run-name', default=None)
+    parser.add_argument('--swanlab-save-files', action='store_true',
+                        help='Upload complete checkpoints; requires SwanLab private deployment')
     parser.add_argument('--recipe', '--flashsac-adapter.recipe', default='isaaclab', choices=('base', 'mujoco', 'isaaclab'),
                         help='Official config source; user-selected default: isaaclab')
     parser.add_argument('--network', '--flashsac-adapter.network', choices=('native', 'drive-lstm', 'drive-lstm-shared-q'), default='native',
@@ -142,6 +148,10 @@ def load_args(argv=None):
         if action.choices is not None and value is not None and value not in action.choices:
             raise ValueError(f'Invalid configured {action.dest}: {value!r}')
     args['mode'] = argv[0]
+    if sum(bool(args.get(key)) for key in ('swanlab', 'wandb', 'neptune')) > 1:
+        raise ValueError('Select only one external logger')
+    if args['swanlab_save_files'] and not args['swanlab']:
+        raise ValueError('--swanlab-save-files requires --swanlab')
     if args['load_id']:
         raise ValueError('Use a local platform checkpoint path; load-id transport is not supported')
     if args['mode'] == 'eval' and not args['load_model_path']:

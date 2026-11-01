@@ -90,28 +90,20 @@ class RecurrentContext:
                    torch.tensor(lengths, dtype=torch.long, device=observations.device),
                    torch.tensor(query_rows, dtype=torch.long, device=observations.device))
 
-    @classmethod
-    def concatenate(cls, *contexts):
-        width = max(context.observations.shape[1] for context in contexts)
-        padded = [torch.nn.functional.pad(context.observations,
-                  (0, 0, 0, width - context.observations.shape[1])) for context in contexts]
-        query_rows, offset = [], 0
-        for context in contexts:
-            query_rows.append(context.query_rows + offset)
-            offset += context.observations.shape[0]
-        return cls(torch.cat(padded), torch.cat([context.lengths for context in contexts]),
-                   torch.cat(query_rows))
-
-
 @dataclass
 class RecurrentSample:
     batch: dict
     current: RecurrentContext
     next: RecurrentContext
+    combined: RecurrentContext
 
     def to(self, device):
+        combined = self.combined.to(device)
+        size = len(self.current.lengths)
         return RecurrentSample({key: value.to(device) for key, value in self.batch.items()},
-                               self.current.to(device), self.next.to(device))
+            RecurrentContext(combined.observations, combined.lengths[:size], combined.query_rows[:size]),
+            RecurrentContext(combined.observations, combined.lengths[size:], combined.query_rows[size:]),
+            combined)
 
 
 class RecurrentReplay:
@@ -257,9 +249,14 @@ class RecurrentReplay:
         records = [self._records[slot] for slot in slots]
         batch['observation'] = torch.stack([record.current.observation for record in records])
         batch['next_observation'] = torch.stack([record.next.observation for record in records])
+        # Pack current/next together so their common prefixes run only once.
+        size = len(records)
+        combined = RecurrentContext.pack(
+            [record.current for record in records] + [record.next for record in records], self.horizon)
         return RecurrentSample(batch,
-            RecurrentContext.pack([record.current for record in records], self.horizon),
-            RecurrentContext.pack([record.next for record in records], self.horizon))
+            RecurrentContext(combined.observations, combined.lengths[:size], combined.query_rows[:size]),
+            RecurrentContext(combined.observations, combined.lengths[size:], combined.query_rows[size:]),
+            combined)
 
     def sample_prioritized(self):
         slots, weights = self.priority.sample(self._native._sample_batch_size)

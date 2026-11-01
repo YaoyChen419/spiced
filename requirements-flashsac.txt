@@ -6,3 +6,5 @@ omegaconf==2.3.0
 # CPU JAX is imported only by the untouched upstream types.py in this path.
 jax==0.4.30
 jaxlib==0.4.30
+# Optional backend is imported only when --swanlab is selected.
+swanlab

@@ -6,7 +6,6 @@ import torch
 from torch.amp.grad_scaler import GradScaler
 
 from pufferlib.flashsac_models import _official_networks
-from pufferlib.flashsac_replay import RecurrentContext
 
 _official_networks()
 from flash_rl.agents.flashSAC.agent import (
@@ -73,7 +72,7 @@ class _LearningReplay:
             self.importance_weights = weights.to(self.device)
         self.critic_sample = sample.to(self.device)
         self.critic_contexts = (self.critic_sample.current, self.critic_sample.next,
-                               RecurrentContext.concatenate(self.critic_sample.current, self.critic_sample.next))
+                               self.critic_sample.combined)
         self.last_sample_size = len(self.critic_sample.batch['observation'])
         self.bind_critic_sample()
         return self.critic_sample.batch
@@ -84,7 +83,7 @@ class _LearningReplay:
 
     def uniform_actor_batch(self):
         sample = self.replay.sample().to(self.device)
-        contexts = (sample.current, sample.next, RecurrentContext.concatenate(sample.current, sample.next))
+        contexts = (sample.current, sample.next, sample.combined)
         # The target critic is not used by the actor/temperature update.
         for network in self.networks[:2]:
             network.bind(contexts)

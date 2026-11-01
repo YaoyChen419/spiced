@@ -1,4 +1,5 @@
 #include "drive.h"
+#define DRIVE_TRANSITION_TERMINALS_INTERFACE 1
 #define Env Drive
 #define MY_SHARED
 #define MY_PUT
@@ -321,6 +322,20 @@ static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
 
         env->final_observations = PyArray_DATA(final_obs);
         env->final_observation_valid = PyArray_DATA(final_valid);
+    }
+    PyObject *terminal_obj = PyDict_GetItemString(kwargs, "transition_terminals");
+    if (terminal_obj) {
+        if (!PyArray_Check(terminal_obj)) {
+            PyErr_SetString(PyExc_TypeError, "Transition terminals must be a NumPy array");
+            return -1;
+        }
+        PyArrayObject *terminals = (PyArrayObject *)terminal_obj;
+        if (PyArray_TYPE(terminals) != NPY_BOOL || PyArray_NDIM(terminals) != 1 ||
+            !PyArray_ISCARRAY(terminals) || PyArray_DIM(terminals, 0) != env->active_agent_count) {
+            PyErr_SetString(PyExc_ValueError, "Invalid transition-terminal buffer dtype, shape or layout");
+            return -1;
+        }
+        env->transition_terminals = PyArray_DATA(terminals);
     }
     return 0;
 }

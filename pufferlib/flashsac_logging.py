@@ -71,6 +71,10 @@ class FlashSACMetrics:
                      for key, value in learning.items()})
         if self.last_usage is not None:
             collection_id, usage = self.last_usage
-            logs.update({'environment/perc_transitions_used': usage,
+            logs.update({'flashsac/collection_transitions_used': usage,
                          'flashsac/usage_collection_id': collection_id})
+        if 'actor/entropy' in learning:
+            logs['losses/entropy'] = learning['actor/entropy']
+        if 'temperature/value' in learning:
+            logs['ent_coef'] = learning['temperature/value']
         return environment, learning, logs

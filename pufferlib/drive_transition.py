@@ -41,13 +41,25 @@ class DriveCollector:
         self._sent_memory_starts = np.zeros(vecenv.num_agents, dtype=bool)
         self._sent_collection_ids = np.full(vecenv.num_agents, -1, dtype=np.int64)
 
+    def _receive(self):
+        obs, _, _, _, infos, ids, mask = self.vecenv.recv()
+        obs, ids, mask = np.asarray(obs), np.asarray(ids), np.asarray(mask)
+        if (ids.ndim != 1 or not np.issubdtype(ids.dtype, np.integer)
+                or (ids < 0).any() or (ids >= self.vecenv.num_agents).any()
+                or len(np.unique(ids)) != len(ids)):
+            raise ValueError('Receive rows require unique global agent IDs within range')
+        if (obs.shape != (len(ids), *self.vecenv.single_observation_space.shape)
+                or mask.shape != (len(ids),)):
+            raise ValueError('Receive observations and masks must match agent ID rows')
+        return obs, infos, ids, mask
+
     def reset(self, seed=42):
         self._pending.fill(False)
         self._dead.fill(False)
         self._sent_memory_starts.fill(False)
         self._sent_collection_ids.fill(-1)
         self.vecenv.async_reset(seed)
-        obs, _, _, _, infos, ids, mask = self.vecenv.recv()
+        obs, infos, ids, mask = self._receive()
         self.received_mask = np.asarray(mask, dtype=bool).copy()
         self.observations, self.agent_ids, self.infos = obs.copy(), ids.copy(), infos
 
@@ -68,8 +80,12 @@ class DriveCollector:
         self._pending[ids] = True
 
     def recv(self):
-        obs, _, _, _, infos, ids, mask = self.vecenv.recv()
+        obs, infos, ids, mask = self._receive()
         data = self.vecenv.transition_data
+        for key, dtype, shape in transition_layout(
+                (len(ids),), self.vecenv.single_observation_space.shape):
+            if key not in data or data[key].shape != shape or data[key].dtype != dtype:
+                raise ValueError(f'Transition buffer {key} requires shape {shape} and dtype {dtype}')
         # Keep context-only rows: the common LSTM advanced them even if they have no learning loss.
         rows = np.flatnonzero(self._pending[ids])
         selected_ids = ids[rows]

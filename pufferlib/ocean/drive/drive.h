@@ -537,6 +537,7 @@ struct Drive {
     unsigned char *truncations;
     float *final_observations;
     unsigned char *final_observation_valid;
+    unsigned char *transition_terminals;
     Log log;
     Log *logs;
     int num_agents;
@@ -1745,6 +1746,7 @@ void remove_bad_trajectories(Drive *env) {
 }
 
 void init(Drive *env) {
+    env->transition_terminals = NULL;
     env->human_agent_idx = 0;
     env->timestep = 0;
     env->idm_map = NULL;
@@ -2628,6 +2630,8 @@ static void move_agent_with_controller(Drive *env, int action_idx, int agent_idx
 }
 
 void c_step(Drive *env) {
+    if (env->transition_terminals)
+        memset(env->transition_terminals, 0, env->active_agent_count * sizeof(unsigned char));
     if (env->final_observation_valid) {
         memset(env->final_observation_valid, 0,
                env->active_agent_count * sizeof(unsigned char));
@@ -2806,6 +2810,14 @@ void c_step(Drive *env) {
                 env->entities[agent_idx].stopped = 1;
                 env->entities[agent_idx].vx = env->entities[agent_idx].vy = 0.0f;
             }
+        }
+    }
+
+    // Read-only event export, matching the FastTD3/FastDSAC transport contract.
+    if (env->transition_terminals) {
+        for (int i = 0; i < env->active_agent_count; i++) {
+            env->transition_terminals[i] = env->terminals[i] ||
+                env->entities[env->active_agent_indices[i]].removed;
         }
     }
 

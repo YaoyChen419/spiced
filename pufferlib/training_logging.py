@@ -56,6 +56,57 @@ class NeptuneLogger:
         self.neptune.stop()
 
 
+class SwanLabLogger:
+    """Direct optional backend; file uploads require private deployment."""
+    def __init__(self, args):
+        import swanlab
+
+        self.swanlab = swanlab
+        self.save_files = args.get('swanlab_save_files', False)
+        self.run = swanlab.init(project=args['swanlab_project'],
+                                experiment_name=args.get('swanlab_run_name'),
+                                group=args.get('swanlab_group'), config=args,
+                                tags=[args['tag']] if args.get('tag') else [])
+        self.run_id = self.run.id
+        if not self.save_files:
+            print('[FlashSAC] SwanLab checkpoint upload disabled; complete checkpoints remain local')
+
+    def log(self, logs, step):
+        self.run.log(logs, step=step)
+
+    def video(self, path, caption):
+        from pathlib import Path
+        import imageio.v2 as imageio
+
+        path = Path(path)
+        gif = path.with_suffix('.swanlab.gif')
+        with imageio.get_reader(str(path)) as reader:
+            fps = reader.get_meta_data().get('fps', 15)
+            with imageio.get_writer(str(gif), mode='I', duration=1000 / fps, loop=0) as writer:
+                for frame in reader:
+                    writer.append_data(frame)
+        return self.swanlab.Video(str(gif), caption=caption)
+
+    def checkpoint(self, path):
+        from pathlib import Path
+
+        if not self.save_files:
+            return
+        path = Path(path).resolve()
+        sidecar = path.with_suffix('.flashsac')
+        if not sidecar.is_dir():
+            raise ValueError('Complete FlashSAC checkpoint sidecar is missing')
+        for pattern in (path.name, f'{sidecar.name}/**/*', 'trainer_state.pt'):
+            self.run.save(pattern, base_path=str(path.parent), policy='now')
+
+    def close(self, model_path):
+        pass  # Checkpoints are published at save time; finish follows environment shutdown.
+
+    def finish(self, success=False):
+        self.run.finish(state='success' if success else 'crashed',
+                        error=None if success else 'FlashSAC execution or environment shutdown failed')
+
+
 class WandbLogger:
     def __init__(self, args, load_id=None, resume="allow"):
         import wandb

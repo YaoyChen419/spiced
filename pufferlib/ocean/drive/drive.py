@@ -122,6 +122,8 @@ class Drive(pufferlib.PufferEnv):
         self._dynamics_model_flag = DYNAMICS_MODEL_MAP[dynamics_model]
         self.async_resets = bool(async_resets)
         self.capture_final_observations = bool(capture_final_observations)
+        if self.capture_final_observations and not getattr(binding, 'DRIVE_TRANSITION_TERMINALS_INTERFACE', False):
+            raise RuntimeError('Rebuild the Drive binding: transition-terminal export is required')
         if self.capture_final_observations and (
             obs_partner_noise_pos != 0 or obs_partner_noise_speed != 0
         ):
@@ -353,6 +355,7 @@ class Drive(pufferlib.PufferEnv):
         return {
             "final_observations": self.final_observations[cur:nxt],
             "final_observation_valid": self.final_observation_valid[cur:nxt],
+            "transition_terminals": self.transition_data["transition_terminals"][cur:nxt],
         }
 
     def resample_maps(self):
@@ -441,7 +444,6 @@ class Drive(pufferlib.PufferEnv):
         if self.capture_final_observations:
             # Preserve transition outputs before Python map resampling overwrites buffers.
             self.transition_data["transition_rewards"][:] = self.rewards
-            self.transition_data["transition_terminals"][:] = self.terminals
             self.transition_data["transition_truncations"][:] = self.truncations
 
         self.tick += 1

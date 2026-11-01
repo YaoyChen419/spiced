@@ -166,8 +166,14 @@ def _evaluate_snapshot(args, weights, logger, agent_steps, epoch):
                         raise RuntimeError(f'Original evaluator produced no valid {mode} statistics')
                     render = config['eval'][f'render_{mode}_eval']
                     if render:
-                        evaluator.log_videos(mode, epoch, video_dir=str(Path(output_dir) / mode),
-                                             step=agent_steps)
+                        if hasattr(logger, 'swanlab'):
+                            videos = [logger.video(path, f'scene_{path.stem}_epoch_{epoch}_select_{evaluator.render_select_mode}')
+                                      for path in sorted((Path(output_dir) / mode).glob('*.mp4'))]
+                            if videos:
+                                logger.log({f'render/{mode}': videos}, agent_steps)
+                        else:
+                            evaluator.log_videos(mode, epoch, video_dir=str(Path(output_dir) / mode),
+                                                 step=agent_steps)
             return stats
         finally:
             receiver.close()

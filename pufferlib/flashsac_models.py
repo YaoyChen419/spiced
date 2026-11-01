@@ -37,9 +37,15 @@ class SharedDriveLSTM(nn.Module):
     def _state(state):
         if state is None or 'lstm_h' not in state or 'lstm_c' not in state:
             raise ValueError('Pass explicit LSTM h/c; use None values only at platform collection/training-fragment boundaries')
+        if (state['lstm_h'] is None) != (state['lstm_c'] is None):
+            raise ValueError('LSTM h/c must both be present or both be None')
         return dict(state)
 
+    @torch.compiler.disable
     def training_features(self, observations, state):
+        # Native actor updates temporarily freeze the critic. Keep the recurrent
+        # frontend outside Dynamo so a frozen encoder graph cannot be reused by
+        # the critic update without its parameter gradients. Heads stay compiled.
         state = self._state(state)
         context = state.pop('context', None)
         if context is not None:
@@ -53,6 +59,10 @@ class SharedDriveLSTM(nn.Module):
             indices = context.query_rows * time + context.lengths - 1
             # Only real query positions reach native head BatchNorm/losses; padded h/c is not reusable.
             return features.index_select(0, indices), None
+        if state['lstm_h'] is not None:
+            expected = (1, observations.shape[0], self.hidden_size)
+            if state['lstm_h'].shape != expected or state['lstm_c'].shape != expected:
+                raise ValueError(f'Training LSTM h/c must have shape {expected}')
         features, _ = self.recurrent(observations, state)
         return features, state
 
@@ -60,6 +70,10 @@ class SharedDriveLSTM(nn.Module):
         if observations.ndim != 2:
             raise ValueError('Collection needs one observation per agent, without a time axis')
         state = self._state(state)
+        if state['lstm_h'] is not None:
+            expected = (observations.shape[0], self.hidden_size)
+            if state['lstm_h'].shape != expected or state['lstm_c'].shape != expected:
+                raise ValueError(f'Collection LSTM h/c must have shape {expected}')
         features, _ = self.recurrent.forward_eval(observations, state)
         return features, state
 

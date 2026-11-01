@@ -63,6 +63,8 @@ def save_checkpoint(trainer, final=False):
                     'global_step': trainer.global_step, 'agent_step': trainer.global_step,
                     'update': trainer.epoch, 'run_id': trainer.logger.run_id}, str(latest) + '.tmp')
         os.replace(str(latest) + '.tmp', latest)
+        if hasattr(trainer.logger, 'swanlab'):
+            trainer.logger.checkpoint(model_path)
         if hasattr(trainer.logger, 'wandb'):
             wandb = trainer.logger.wandb
             artifact = wandb.Artifact(f'checkpoint-{trainer.logger.run_id}-{name}', type='checkpoint',
@@ -130,13 +132,15 @@ def restore_rng(saved):
 
 
 def run_evaluation(args):
-    from pufferlib.training_logging import NoLogger, NeptuneLogger, WandbLogger
+    from pufferlib.training_logging import NoLogger, NeptuneLogger, WandbLogger, SwanLabLogger
     from pufferlib.flashsac_evaluation import evaluate_weights
     _, saved = read_checkpoint(args['load_model_path'])
     _compatible(args, saved)
     args['native_training'] = saved['full_args']['native_training']
-    logger_type = NeptuneLogger if args['neptune'] else WandbLogger if args['wandb'] else NoLogger
+    logger_type = (SwanLabLogger if args['swanlab'] else NeptuneLogger if args['neptune']
+                   else WandbLogger if args['wandb'] else NoLogger)
     logger = logger_type(args)
+    completed = False
     try:
         step, epoch = saved['platform']['global_step'], saved['platform']['epoch']
         stats = {}
@@ -149,6 +153,10 @@ def run_evaluation(args):
             raise ValueError('No evaluation mode is enabled')
         logger.log(dict(stats, agent_steps=step), step)
         print(stats)
+        completed = True
         return stats
     finally:
-        logger.finish()
+        if isinstance(logger, SwanLabLogger):
+            logger.finish(completed)
+        else:
+            logger.finish()
