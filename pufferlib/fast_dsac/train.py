@@ -19,7 +19,7 @@ from torch.amp import autocast
 
 import pufferlib
 from pufferlib.drive_encoder import drive_encoder_config
-from .settings import ARCHITECTURES, model_spec, collection_spec, checkpoint_collection_spec, validate_selection, validate_timeout_selection, select_network, recurrent_config
+from .settings import ARCHITECTURES, RECURRENT_NETWORKS, shared_model_spec, model_spec, collection_spec, checkpoint_collection_spec, validate_selection, validate_timeout_selection, select_network, recurrent_config
 from .checkpoint import read_checkpoint, resolve_path, restore_checkpoint, save_checkpoint, log_checkpoint_artifact
 from .config import BaseArgs
 from .evaluate import run_evaluation
@@ -92,7 +92,7 @@ def _configuration(env_name, full_args):
                      ("native_mlp" if path else full_args.get("_fastdsac_adapter_defaults", {}).get("network", "native_mlp")))
     network = select_network(full_args, saved_network)
     if network not in ARCHITECTURES:
-        raise pufferlib.APIUsageError("FastDSAC network must be native_mlp, drive or drive_lstm")
+        raise pufferlib.APIUsageError("FastDSAC network must be native_mlp, drive, drive_lstm or drive_lstm_shared")
     if network != "native_mlp" and args.obs_normalization is not False:
         raise pufferlib.APIUsageError("Drive requires explicit obs_normalization=False in FastDSAC JSON")
     if checkpoint is not None:
@@ -107,7 +107,7 @@ def _configuration(env_name, full_args):
     timeout = (checkpoint_collection_spec(checkpoint)["timeout_bootstrap"] if checkpoint is not None
                and full_args.get("fastdsac_timeout_bootstrap") is None else None)
     config["fastdsac_collection_spec"] = collection_spec(
-        config, recurrent=network == "drive_lstm", timeout_bootstrap=timeout)
+        config, recurrent=network in RECURRENT_NETWORKS, timeout_bootstrap=timeout)
     if checkpoint is not None and config["fastdsac_collection_spec"] != checkpoint_collection_spec(checkpoint):
         raise ValueError("Checkpoint collection settings differ from this run")
     config["fastdsac_timeout_bootstrap"] = config["fastdsac_collection_spec"]["timeout_bootstrap"]
@@ -124,8 +124,8 @@ def _configuration(env_name, full_args):
     if config["vec"].get("backend", "Multiprocessing") not in ("Multiprocessing", "Serial"):
         raise pufferlib.APIUsageError("This integration supports Multiprocessing or Serial vectorization")
     # Explicit interface projection, independent of PPO's train hyperparameters.
-    config["rnn_name"] = "Recurrent" if network == "drive_lstm" else None
-    config["train"]["use_rnn"] = network == "drive_lstm"
+    config["rnn_name"] = "Recurrent" if network in RECURRENT_NETWORKS else None
+    config["train"]["use_rnn"] = network in RECURRENT_NETWORKS
     env.update(action_type="continuous", uses_memory=False, memory_size=0,
                capture_transitions=True, reg_mode="None")
     config["vec"]["seed"] = args.seed
@@ -168,7 +168,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
         resolve_vector_units(args, config, args.num_envs)
         config["fastdsac_effective"] = asdict(args)
         encoder_config = None
-        recurrent = config["fastdsac_network"] == "drive_lstm"
+        recurrent = config["fastdsac_network"] in RECURRENT_NETWORKS
+        shared = config["fastdsac_network"] == "drive_lstm_shared"
         memory_config = config["fastdsac_collection_spec"]
         replay_config = config["fastdsac_replay_spec"]
         use_per = replay_config["prioritized_replay"]
@@ -177,8 +178,9 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             encoder_config = drive_encoder_config(vecenv.driver_env,
                 input_size=config["policy"]["input_size"], hidden_size=config["policy"]["hidden_size"])
         rnn_config = recurrent_config(config, encoder_config, checkpoint) if recurrent else None
-        config["fastdsac_model_spec"] = model_spec(args, transitions.n_obs, encoder_config,
-                                                  recurrent=recurrent, memory_config=rnn_config)
+        config["fastdsac_model_spec"] = (
+            shared_model_spec(args, transitions.n_obs, encoder_config, memory_config=rnn_config) if shared else
+            model_spec(args, transitions.n_obs, encoder_config, recurrent=recurrent, memory_config=rnn_config))
         config["fastdsac_interface"] = {
             "logical_step": "total-agent received-slot budget; no all-worker ID barrier",
             "receive_agents": transitions.receive_agents,
@@ -207,7 +209,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
         print(json.dumps({key: config[key] for key in
                           ("fastdsac_requested", "fastdsac_effective", "fastdsac_model_spec", "fastdsac_replay_spec", "fastdsac_platform_projection", "fastdsac_interface", "env", "vec")}, indent=2))
         learner = build_fastdsac(args, transitions.n_obs, transitions.n_act, device,
-                                 encoder_config=encoder_config, recurrent=recurrent, memory_config=rnn_config)
+                                 encoder_config=encoder_config, recurrent=recurrent, memory_config=rnn_config, shared=shared)
         collector = None
         per_kwargs = ({"alpha": replay_config["per_alpha"], "eps": replay_config["per_eps"],
                        "length": replay_config["per_sequence_length"]} if use_per else {})
@@ -221,7 +223,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                                  transitions.n_act, args.gamma, device,
                                  sequence_length=memory_config["sequence_length"],
                                  timeout_bootstrap=memory_config["timeout_bootstrap"], **per_kwargs)
-            collector = RecurrentCollector(transitions, learner.actor.hidden_size, **memory_config)
+            collector = RecurrentCollector(transitions, learner.hidden_size, **memory_config)
         else:
             replay_type = PrioritizedDriveReplay if use_per else DriveReplay
             replay = replay_type(args.num_envs, args.buffer_size, transitions.n_obs,
@@ -256,6 +258,15 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             "performance": "native Profile cumulative sampled elapsed seconds; eval=collection, train=replay and learning",
             "omitted_ppo_only": ["epoch", "data/anchor_entropy", "losses/value_loss", "losses/approx_kl", "losses/clipfrac"],
         }
+        if shared:
+            config["fastdsac_logging"].update(
+                shared_updates="q_updates + actor_updates; attempted optimizer steps, including any FP16-skipped steps",
+                shared_learning_rate="single trunk optimizer; critic LR and outer-loop schedule",
+                gradient_norms={
+                    "losses/critic_grad_norm": "trunk + Q heads, unscaled, before joint clipping; zero when clipping disabled",
+                    "losses/actor_grad_norm": "trunk + Actor heads, unscaled, before joint clipping; zero when clipping disabled",
+                    "fastdsac/shared_critic_grad_norm": "trunk only in Critic phase, unscaled, before clipping; measured even if clipping disabled",
+                    "fastdsac/shared_actor_grad_norm": "trunk only in Actor phase, unscaled, before clipping; measured even if clipping disabled"})
         if legacy_axis_reset:
             print("Logging: legacy checkpoint has no received-mask counter; agent_steps restarts at zero in this new logger run")
         if logger is None:
@@ -424,7 +435,9 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                 # SPiCED names and collection units; algorithm-only fields stay explicit.
                 names = {"qf": "fastdsac/target_q1_mean", "qf_min": "fastdsac/target_q1_min",
                          "qf_max": "fastdsac/target_q1_max",
-                         "mean_std1": "fastdsac/mean_std1", "mean_std2": "fastdsac/mean_std2"}
+                         "mean_std1": "fastdsac/mean_std1", "mean_std2": "fastdsac/mean_std2",
+                         "shared_critic_grad_norm": "fastdsac/shared_critic_grad_norm",
+                         "shared_actor_grad_norm": "fastdsac/shared_actor_grad_norm"}
                 logs = {names.get(key, "losses/" + key): value.detach().float().mean().item()
                         for key, value in (metrics.items() if metrics is not None else ())}
                 logs.update(agent_steps=agent_steps,
@@ -447,6 +460,9 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                              "fastdsac/actor_sample_utd": actor_samples / max(1, valid_received),
                              "replay/proposal_sample_utd": sampled / max(1, received),
                              "replay/empty_batches": empty_batches})
+                if shared:
+                    logs.update({"fastdsac/shared_learning_rate": learner.shared_optimizer.param_groups[0]["lr"].item(),
+                                 "fastdsac/shared_updates": q_updates + actor_updates})
                 if use_per:
                     segments = replay.segments
                     logs.update({"replay/ready_segments": segments.num_ready,

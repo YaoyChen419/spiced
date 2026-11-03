@@ -11,7 +11,7 @@ import sys
 import numpy as np
 import torch
 
-from .settings import ARCHITECTURES, checkpoint_model_spec, checkpoint_collection_spec, validate_selection, validate_timeout_selection
+from .settings import ARCHITECTURES, RECURRENT_ARCHITECTURES, checkpoint_model_spec, checkpoint_collection_spec, validate_selection, validate_timeout_selection
 from .checkpoint import read_checkpoint, resolve_path
 from .policy import load_policy
 from pufferlib.utils import wosac_log_metrics
@@ -83,7 +83,7 @@ def _evaluate(request, output_dir):
     if standard:
         _seed_evaluation(native)
     config["rnn_name"] = None
-    config["train"]["use_rnn"] = spec["architecture"] == ARCHITECTURES["drive_lstm"]
+    config["train"]["use_rnn"] = spec["architecture"] in RECURRENT_ARCHITECTURES
     config["env"].update(action_type="continuous", uses_memory=False, memory_size=0,
                           capture_transitions=False, reg_mode="None")
     if config["env"]["dynamics_model"] != "delta_local" or config["env"].get("lambda_value", 0) != 0:

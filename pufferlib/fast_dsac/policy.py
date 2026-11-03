@@ -3,11 +3,28 @@ import torch
 from torch import nn
 from torch.amp import autocast
 
-from .settings import ARCHITECTURES, checkpoint_model_spec, validate_selection, validate_timeout_selection, memory_from_spec
+from .settings import ARCHITECTURES, RECURRENT_ARCHITECTURES, SHARED_ARCHITECTURE, checkpoint_model_spec, validate_selection, validate_timeout_selection, memory_from_spec
 from .checkpoint import read_checkpoint, resolve_path, validate_spaces
 from .config import BaseArgs
 from .networks import Actor
 from .utils import EmpiricalNormalization
+
+
+@torch.no_grad()
+def recurrent_action(collect_actions, observations, state, *, deterministic=False):
+    """Adapt the common (actions,h/c) interface to per-rollout inference state.
+
+    The callable may use independent or shared memory. This adapter owns no
+    network parameters and never resets memory on its own.
+    """
+    if not isinstance(state, dict):
+        raise ValueError("Recurrent inference requires a per-rollout state dictionary")
+    if ("lstm_h" in state) != ("lstm_c" in state):
+        raise ValueError("Recurrent inference requires both h and c")
+    memory = None if "lstm_h" not in state else (state["lstm_h"], state["lstm_c"])
+    actions, (h, c) = collect_actions(observations, memory, is_deterministic=deterministic)
+    state["lstm_h"], state["lstm_c"] = h.float(), c.float()
+    return actions.float()
 
 
 class FastDSACPolicy(nn.Module):
@@ -23,13 +40,13 @@ class FastDSACPolicy(nn.Module):
         args = BaseArgs(**checkpoint["args"])
         spec = checkpoint_model_spec(checkpoint)
         self.model_spec = spec
-        self.is_recurrent = spec["architecture"] == ARCHITECTURES["drive_lstm"]
+        self.is_recurrent = spec["architecture"] in RECURRENT_ARCHITECTURES
         self.amp_enabled = args.amp and self.device.type == "cuda"
         self.amp_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
         n_obs = checkpoint["spaces"]["observation_shape"][0]
         n_act = checkpoint["spaces"]["action_shape"][0]
         actor_cls, encoder_kwargs = Actor, {}
-        if spec["architecture"] in (ARCHITECTURES["drive"], ARCHITECTURES["drive_lstm"]):
+        if spec["architecture"] == ARCHITECTURES["drive"] or self.is_recurrent:
             from .models import DriveActor
             actor_cls = DriveActor
             if self.is_recurrent:
@@ -45,7 +62,14 @@ class FastDSACPolicy(nn.Module):
             self.hidden_size = self.actor.hidden_size
         self.normalizer = (EmpiricalNormalization(shape=n_obs, device=self.device)
                            if args.obs_normalization else nn.Identity())
-        self.actor.load_state_dict(checkpoint["modules"]["actor"], strict=True)
+        if spec["architecture"] == SHARED_ARCHITECTURE:
+            # Construct only policy memory and heads, never inference Q/Target modules.
+            saved = checkpoint["modules"]["shared_model"]
+            actor_state = {key.removeprefix("actor_head."): value for key, value in saved.items()
+                           if key.startswith(("memory.", "actor_head."))}
+        else:
+            actor_state = checkpoint["modules"]["actor"]
+        self.actor.load_state_dict(actor_state, strict=True)
         self.normalizer.load_state_dict(checkpoint["modules"]["obs_normalizer"], strict=True)
         self.eval()
 
@@ -55,14 +79,9 @@ class FastDSACPolicy(nn.Module):
         with autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=self.amp_enabled):
             # eval() freezes the native normalizer; sampling calls the upstream actor directly.
             if self.is_recurrent:
-                if not isinstance(state, dict):
-                    raise ValueError("Recurrent inference requires a per-rollout state dictionary")
-                if ("lstm_h" in state) != ("lstm_c" in state):
-                    raise ValueError("Recurrent inference requires both h and c")
-                memory = None if "lstm_h" not in state else (state["lstm_h"], state["lstm_c"])
-                actions, (h, c) = self.actor.collect_actions(
-                    self.normalizer(observations), memory, is_deterministic=mean)
-                state["lstm_h"], state["lstm_c"] = h.float(), c.float()
+                actions = recurrent_action(
+                    self.actor.collect_actions, self.normalizer(observations),
+                    state, deterministic=mean)
             else:
                 actions, _ = self.actor.get_actions(self.normalizer(observations), is_deterministic=mean)
         return actions.float()

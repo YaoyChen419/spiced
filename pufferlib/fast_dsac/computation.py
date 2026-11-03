@@ -217,3 +217,34 @@ def target_bounds(rewards, bootstrap, discount, q1, q2, std1, std2,
     target1 = q1 + torch.clamp(sample - q1, -bound1, bound1)
     target2 = q2 + torch.clamp(sample - q2, -bound2, bound2)
     return target.detach(), target1.detach(), target2.detach()
+
+
+def shared_features(memory, history, inputs=None, *, successor=False, unique=False):
+    """Rebuild one role's history and expand only its queried learning positions.
+
+    Use explicit role indices: current/next history layouts need not coincide.
+    Repeated PER positions stay repeated for independent Gaussian draws/losses.
+    Detach decisions belong to the caller, never to this representation helper.
+    """
+    if inputs is not None:
+        batch = inputs.batch
+        context = batch.successor_history if successor else batch.current_history
+        indices = inputs.successor_indices if successor else batch.unique_current_indices
+        inverse = inputs.successor_inverse if successor else batch.learning_inverse
+        features = memory.sequence(context)[indices]
+        return (features, inverse) if unique else features[inverse]
+    context = history.successor_history if successor else history.current_history
+    indices = history.successor_indices if successor else history.current_indices
+    if unique:
+        indices, inverse = torch.unique(indices, sorted=True, return_inverse=True)
+        return memory.sequence(context)[indices], inverse
+    return memory.sequence(context)[indices]
+
+
+def shared_current_q(critic, memory, history, inputs=None):
+    """Evaluate replay Q heads once per unique PER state/action position."""
+    if inputs is None:
+        return _critic_heads(critic, shared_features(memory, history), history.data["actions"])
+    features, inverse = shared_features(memory, history, inputs, unique=True)
+    values = _critic_heads(critic, features, inputs.current_actions)
+    return tuple((mu[inverse], std[inverse]) for mu, std in values)

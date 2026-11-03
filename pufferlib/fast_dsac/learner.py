@@ -16,7 +16,8 @@ from .config import BaseArgs
 from .networks import Actor, Critic
 from .computation import (per_inputs, prepare_actor, sample_actor, current_q,
                               successor_q, policy_q, replay_mean, target_bounds,
-                              critic_means, prepare_history_actor)
+                              critic_means, prepare_history_actor, shared_features, shared_current_q,
+                              _critic_heads, _actor_parameters)
 from .utils import EmpiricalNormalization, RewardNormalizer
 
 
@@ -26,7 +27,7 @@ class IdentityWithUpdate(nn.Identity):
         return x
 
 
-def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=None, *, encoder_config=None, recurrent=False, memory_config=None):
+def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=None, *, encoder_config=None, recurrent=False, memory_config=None, shared=False):
     """Construct native networks and updates without creating an environment/replay.
 
     ``args.num_envs`` and the device flags must describe the caller's vector setup.
@@ -35,6 +36,8 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
     """
     if recurrent and (encoder_config is None or args.num_steps != 1 or args.reward_normalization):
         raise ValueError("Recurrent FastDSAC requires Drive, one-step replay and reward_normalization=False")
+    if shared and not recurrent:
+        raise ValueError("Shared FastDSAC requires recurrent=True")
     network = model_spec(args, n_obs, encoder_config, recurrent=recurrent, memory_config=memory_config)
     if encoder_config is not None and n_critic_obs is not None:
         raise ValueError("Drive integration supports symmetric SPiCED observations only")
@@ -96,21 +99,32 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         memory = memory_from_spec(network)
         actor_kwargs["memory_config"] = memory["actor"]
         critic_kwargs["memory_config"] = memory["critic"]
-    actor = actor_cls(**actor_kwargs)
-    from tensordict import from_module
-
-    if recurrent:
-        # Like the reference recurrent branch: one Actor, collection under no_grad.
-        # Preserve LSTM/Cell Parameter aliases instead of injecting another module's tensors.
-        actor_detach = actor
-        policy = actor.collect_actions
+    shared_model = target_model = None
+    if shared:
+        from .models import SharedRecurrentModel
+        shared_model = SharedRecurrentModel(args, n_obs, n_act, encoder_config,
+                                            device, memory_config=memory_config)
+        target_model = shared_model.make_target()
+        network = shared_model.model_spec
+        actor = actor_detach = shared_model.actor_head
+        qnet, qnet_target = shared_model.critic_head, target_model.critic_head
+        policy = shared_model.collect_actions
     else:
-        actor_detach = actor_cls(**actor_kwargs)
-        from_module(actor).data.to_module(actor_detach)
-        policy = actor_detach.get_actions
-    qnet = critic_cls(**critic_kwargs)
-    qnet_target = critic_cls(**critic_kwargs)
-    qnet_target.load_state_dict(qnet.state_dict())
+        actor = actor_cls(**actor_kwargs)
+        from tensordict import from_module
+
+        if recurrent:
+            # Like the reference recurrent branch: one Actor, collection under no_grad.
+            # Preserve LSTM/Cell Parameter aliases instead of injecting another module's tensors.
+            actor_detach = actor
+            policy = actor.collect_actions
+        else:
+            actor_detach = actor_cls(**actor_kwargs)
+            from_module(actor).data.to_module(actor_detach)
+            policy = actor_detach.get_actions
+        qnet = critic_cls(**critic_kwargs)
+        qnet_target = critic_cls(**critic_kwargs)
+        qnet_target.load_state_dict(qnet.state_dict())
     log_alpha = nn.Parameter(
         torch.log(torch.tensor(0.0001, dtype=torch.float32, device=device))
     )
@@ -150,6 +164,38 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         T_max=args.total_timesteps,
         eta_min=torch.tensor(args.actor_learning_rate_end, device=device),
     )
+    shared_parameters = list(shared_model.memory.parameters()) if shared else []
+    shared_optimizer = (optim.AdamW(
+        shared_parameters, lr=torch.tensor(args.critic_learning_rate, device=device),
+        weight_decay=args.weight_decay, fused=device.type == "cuda") if shared else None)
+    shared_scheduler = (optim.lr_scheduler.CosineAnnealingLR(
+        shared_optimizer, T_max=args.total_timesteps,
+        eta_min=torch.tensor(args.critic_learning_rate_end, device=device)) if shared else None)
+
+    if shared:
+        owned = [parameter for optimizer in
+                 (shared_optimizer, actor_optimizer, q_optimizer, alpha_optimizer)
+                 for group in optimizer.param_groups for parameter in group["params"]]
+        identities = set(map(id, owned))
+        expected = set(map(id, shared_model.parameters())) | {id(log_alpha)}
+        if len(owned) != len(identities) or identities != expected:
+            raise ValueError("Shared learner optimizer ownership overlaps or misses online parameters")
+        if identities & set(map(id, target_model.parameters())) or any(
+                parameter.requires_grad for parameter in target_model.parameters()):
+            raise ValueError("Shared Target must be independent and frozen")
+
+    def shared_grad_norm():
+        # Read detached, unscaled gradients before clipping; never mutate them.
+        norms = [parameter.grad.detach().float().norm(2)
+                 for parameter in shared_parameters if parameter.grad is not None]
+        return torch.stack(norms).norm(2) if norms else torch.zeros((), device=device)
+
+    def clear_shared_phase():
+        # Clear inactive heads too: stale Q gradients must not look like Actor gradients.
+        if shared:
+            for optimizer in (shared_optimizer, q_optimizer, actor_optimizer, alpha_optimizer):
+                optimizer.zero_grad(set_to_none=True)
+
     policy_noise = args.policy_noise
 
     def q_evaluate(mean, std):
@@ -201,7 +247,12 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             per_weights = None if inputs is None else inputs.weights
             learning_mask = None if inputs is None else inputs.batch.learning_mask
             with torch.no_grad():
-                if prepared is not None:
+                if shared:
+                    next_features, next_inverse = shared_features(
+                        shared_model.memory, history, inputs, successor=True, unique=True)
+                    next_state_actions, next_log_prob = sample_actor(
+                        actor, _actor_parameters(actor, next_features), next_inverse, clip=policy_noise)
+                elif prepared is not None:
                     next_state_actions, next_log_prob = sample_actor(
                         actor, prepared.successor,
                         None if inputs is None else inputs.successor_inverse, clip=policy_noise)
@@ -217,7 +268,9 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 (qf1_target_next_value, qf1_target_next_std), (
                     qf2_target_next_value,
                     qf2_target_next_std,
-                ) = (successor_q(qnet_target, inputs, next_state_actions) if inputs is not None else
+                ) = (_critic_heads(qnet_target, shared_features(
+                         target_model.memory, history, inputs, successor=True), next_state_actions) if shared else
+                     successor_q(qnet_target, inputs, next_state_actions) if inputs is not None else
                      (qnet_target(next_critic_observations, next_state_actions) if history is None
                       else qnet_target.sequence_values(history.successor_history,
                                                        history.successor_indices, next_state_actions)))
@@ -248,6 +301,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                         qf1_target_next_value_sample + qf2_target_next_value_sample
                     )
             (qf1, qf1_std), (qf2, qf2_std) = (
+                shared_current_q(qnet, shared_model.memory, history, inputs) if shared else
                 current_q(qnet, inputs) if inputs is not None else
                 (qnet(critic_observations, actions) if history is None else
                  qnet.sequence_values(history.current_history, history.current_indices, actions)))
@@ -296,16 +350,24 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 * qf2_std, per_weights, learning_mask
             )
             qf_loss = qf1_loss + qf2_loss
-        q_optimizer.zero_grad(set_to_none=True)
+        if shared:
+            clear_shared_phase()
+        else:
+            q_optimizer.zero_grad(set_to_none=True)
         scaler.scale(qf_loss).backward()
         scaler.unscale_(q_optimizer)
+        if shared:
+            scaler.unscale_(shared_optimizer)
+            logs_dict["shared_critic_grad_norm"] = shared_grad_norm()
         if args.use_grad_norm_clipping:
             critic_grad_norm = torch.nn.utils.clip_grad_norm_(
-                qnet.parameters(),
+                list(qnet.parameters()) + shared_parameters,
                 max_norm=args.max_grad_norm if args.max_grad_norm > 0 else float("inf"),
             )
         else:
             critic_grad_norm = torch.tensor(0.0, device=device)
+        if shared:
+            scaler.step(shared_optimizer)
         scaler.step(q_optimizer)
         scaler.update()
         logs_dict["critic_grad_norm"] = critic_grad_norm.detach()
@@ -333,7 +395,11 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             )
             per_weights = None if inputs is None else inputs.weights
             learning_mask = None if inputs is None else inputs.batch.learning_mask
-            if prepared is not None:
+            if shared:
+                # Rebuild with the trunk parameters AFTER this batch's Q step.
+                features, inverse = shared_features(shared_model.memory, history, inputs, unique=True)
+                new_actions, new_log_prob = sample_actor(actor, _actor_parameters(actor, features), inverse)
+            elif prepared is not None:
                 new_actions, new_log_prob = sample_actor(
                     actor, prepared.current, None if inputs is None else inputs.batch.learning_inverse)
             elif history is None:
@@ -342,7 +408,10 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 new_actions, new_log_prob = actor.sequence_actions(
                     history.current_history, history.current_indices)
             # Recompute Q history after the preceding Q optimizer step.
-            if inputs is not None:
+            if shared:
+                qf1_value, qf2_value = _critic_heads(
+                    qnet, features.detach()[inverse], new_actions, mean_only=True)
+            elif inputs is not None:
                 qf1_value, qf2_value = policy_q(qnet, inputs, new_actions)
             else:
                 qf1_value, qf2_value = critic_means(
@@ -357,13 +426,19 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             alpha_loss = -log_alpha * replay_mean(new_log_prob.detach() + target_entropy, per_weights, learning_mask)
             total_loss = actor_loss + alpha_loss
             entropy = replay_mean(-new_log_prob, mask=learning_mask)
-        actor_optimizer.zero_grad(set_to_none=True)
-        alpha_optimizer.zero_grad(set_to_none=True)
+        if shared:
+            clear_shared_phase()
+        else:
+            actor_optimizer.zero_grad(set_to_none=True)
+            alpha_optimizer.zero_grad(set_to_none=True)
         scaler.scale(total_loss).backward()
         scaler.unscale_(actor_optimizer)
+        if shared:
+            scaler.unscale_(shared_optimizer)
+            logs_dict["shared_actor_grad_norm"] = shared_grad_norm()
         if args.use_grad_norm_clipping:
             actor_grad_norm = torch.nn.utils.clip_grad_norm_(
-                actor.parameters(),
+                list(actor.parameters()) + shared_parameters,
                 max_norm=args.max_grad_norm if args.max_grad_norm > 0 else float("inf"),
             )
         else:
@@ -376,6 +451,8 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             )
         else:
             alpha_grad_norm = torch.tensor(0.0, device=device)
+        if shared:
+            scaler.step(shared_optimizer)
         scaler.step(actor_optimizer)
         scaler.step(alpha_optimizer)
         scaler.update()
@@ -462,11 +539,12 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         inputs = prepared = None
         if prioritized is not None:
             inputs = per_inputs(prioritized, data, update_actor, args.obs_normalization)
-            with torch.set_grad_enabled(update_actor), autocast(
-                device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
-            ):
-                prepared = prepare_actor(actor, inputs, update_actor, args.obs_normalization)
-        elif recurrent and history.actor_plan is not None:
+            if not shared:
+                with torch.set_grad_enabled(update_actor), autocast(
+                    device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
+                ):
+                    prepared = prepare_actor(actor, inputs, update_actor, args.obs_normalization)
+        elif recurrent and not shared and history.actor_plan is not None:
             with torch.set_grad_enabled(update_actor), autocast(
                 device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
             ):
@@ -496,6 +574,8 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 for parameter, enabled in zip(parameters, requires_grad):
                     parameter.requires_grad_(enabled)
         soft_update(qnet, qnet_target, args.tau)
+        if shared:
+            soft_update(shared_model.memory, target_model.memory, args.tau)
         return logs_dict
 
     def step_schedulers():
@@ -503,8 +583,17 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         actor_scheduler.step()
         q_scheduler.step()
         alpha_scheduler.step()
+        if shared:
+            shared_scheduler.step()
 
     return SimpleNamespace(
+        # Collection dimensions belong to the recurrent policy, not its head.
+        hidden_size=(shared_model.hidden_size if shared else actor.hidden_size) if recurrent else None,
+        shared=shared,
+        shared_model=shared_model,
+        target_model=target_model,
+        shared_optimizer=shared_optimizer,
+        shared_scheduler=shared_scheduler,
         model_spec=network,
         recurrent=recurrent,
         args=args,

@@ -8,7 +8,7 @@ import random
 import numpy as np
 import torch
 
-from .settings import ARCHITECTURES, checkpoint_model_spec, checkpoint_collection_spec
+from .settings import ARCHITECTURES, SHARED_ARCHITECTURE, checkpoint_model_spec, checkpoint_collection_spec
 from .settings import checkpoint_replay_spec
 
 SCHEMA_VERSION = 5
@@ -21,6 +21,18 @@ OPTIMIZERS = ("q_optimizer", "actor_optimizer", "alpha_optimizer")
 SCHEDULERS = ("q_scheduler", "actor_scheduler", "alpha_scheduler")
 
 
+def state_names(architecture):
+    """Shared memory is saved once, with one optimizer/scheduler state."""
+    if architecture == SHARED_ARCHITECTURE:
+        return (("shared_model", "target_model", "obs_normalizer", "critic_obs_normalizer", "reward_normalizer"),
+                OPTIMIZERS + ("shared_optimizer",), SCHEDULERS + ("shared_scheduler",))
+    return MODULES, OPTIMIZERS, SCHEDULERS
+
+
+def schema_version(architecture):
+    return 6 if architecture == SHARED_ARCHITECTURE else SCHEMA_VERSION
+
+
 def read_checkpoint(path):
     # Only load trusted local checkpoints: native optimizer/RNG objects need pickle.
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
@@ -31,6 +43,10 @@ def read_checkpoint(path):
     checkpoint_model_spec(checkpoint)
     checkpoint_collection_spec(checkpoint)
     checkpoint_replay_spec(checkpoint)
+    if checkpoint["architecture"] == SHARED_ARCHITECTURE:
+        for key, names in zip(("modules", "optimizers", "schedulers"), state_names(SHARED_ARCHITECTURE)):
+            if not isinstance(checkpoint.get(key), dict) or set(checkpoint[key]) != set(names):
+                raise ValueError(f"Shared checkpoint has inconsistent {key}")
     return checkpoint
 
 
@@ -57,8 +73,9 @@ def save_checkpoint(path, learner, config, env, next_step, counters, *, collecti
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     obs, act = env.single_observation_space, env.single_action_space
+    modules, optimizers, schedulers = state_names(learner.model_spec["architecture"])
     state = {
-        "algorithm": "fastdsac", "schema_version": SCHEMA_VERSION,
+        "algorithm": "fastdsac", "schema_version": schema_version(learner.model_spec["architecture"]),
         "replay_spec": copy.deepcopy(config["fastdsac_replay_spec"]),
         "collection_spec": copy.deepcopy(config["fastdsac_collection_spec"]),
         "collection_progress": copy.deepcopy(collection_progress),
@@ -72,9 +89,9 @@ def save_checkpoint(path, learner, config, env, next_step, counters, *, collecti
                    "observation_layout": {key: getattr(env, key) for key in (
                        "ego_features", "partner_features", "road_features",
                        "max_partner_objects", "max_road_objects", "uses_memory", "memory_size")}},
-        "modules": {name: getattr(learner, name).state_dict() for name in MODULES},
-        "optimizers": {name: getattr(learner, name).state_dict() for name in OPTIMIZERS},
-        "schedulers": {name: getattr(learner, name).state_dict() for name in SCHEDULERS},
+        "modules": {name: getattr(learner, name).state_dict() for name in modules},
+        "optimizers": {name: getattr(learner, name).state_dict() for name in optimizers},
+        "schedulers": {name: getattr(learner, name).state_dict() for name in schedulers},
         "log_alpha": learner.log_alpha.detach(),
         "meanstd": {name: learner.meanstd.get(name) for name in ("mean_std1", "mean_std2")},
         "scaler": learner.scaler.state_dict(),
@@ -139,24 +156,27 @@ def restore_checkpoint(checkpoint, learner, config, env, mode):
     mismatches = [key for key in sorted(keys) if current[key] != saved[key]]
     if mismatches:
         raise ValueError(f"Checkpoint configuration differs: {mismatches}")
+    modules, optimizers, schedulers = state_names(learner.model_spec["architecture"])
     if mode == "weights":
-        for name in ("actor", "obs_normalizer", "critic_obs_normalizer", "qnet", "qnet_target"):
+        for name in modules:
+            if name == "reward_normalizer":
+                continue
             getattr(learner, name).load_state_dict(checkpoint["modules"][name], strict=True)
         return 0, {}
     if mode != "resume":
         raise ValueError("Load mode must be weights or resume")
     if not 0 <= checkpoint["next_step"] < learner.args.total_timesteps:
         raise ValueError("Checkpoint has no remaining native vector iterations in this budget")
-    for name in MODULES:
+    for name in modules:
         getattr(learner, name).load_state_dict(checkpoint["modules"][name], strict=True)
     with torch.no_grad():
         learner.log_alpha.copy_(checkpoint["log_alpha"].to(learner.device))
     for key, value in checkpoint["meanstd"].items():
         learner.meanstd[key] = _to_device(value, learner.device)
-    for name in OPTIMIZERS:
+    for name in optimizers:
         optimizer = getattr(learner, name)
         _restore_optimizer_state(optimizer, checkpoint["optimizers"][name], learner.device)
-    for name in SCHEDULERS:
+    for name in schedulers:
         getattr(learner, name).load_state_dict(_to_device(checkpoint["schedulers"][name], learner.device))
     learner.scaler.load_state_dict(checkpoint["scaler"])
     random.setstate(checkpoint["rng"]["python"])
@@ -212,7 +232,7 @@ def log_checkpoint_artifact(logger, path, model_spec, next_step, counters, *, ki
     # Use vector steps for unique snapshot names; do not call them PPO epochs.
     name = f"checkpoint-{logger.run_id}-step{next_step:012d}" if periodic else logger.run_id
     artifact = wandb.Artifact(name, type="checkpoint" if periodic else "model", metadata={
-        "algorithm": "fastdsac", "schema_version": SCHEMA_VERSION,
+        "algorithm": "fastdsac", "schema_version": schema_version(model_spec["architecture"]),
         "global_step": counters["agent_steps"],
         "agent_steps_scope": counters["agent_steps_scope"],
         "vector_steps": next_step, "agent_slots": counters["received"],
