@@ -1078,10 +1078,20 @@ class Evaluator:
         self.logger.wandb.log({"eval/collision_reward_effect": wandb.Image(fig)})
         plt.close(fig)
 
-    def log_videos(self, eval_mode, epoch):
+    def log_videos(self, eval_mode, epoch, step=None):
         """Log all mp4s in local path to wandb after env close has flushed ffmpeg pipes."""
         import os
         import glob
+
+        if self.logger and hasattr(self.logger, "swanlab"):
+            if step is None:
+                raise ValueError("SwanLab videos require the training agent step")
+            for p in glob.glob("*.mp4"):
+                scenario_id = os.path.splitext(os.path.basename(p))[0]
+                caption = f"scene_{scenario_id}_epoch_{epoch}_select_{self.render_select_mode}"
+                self.logger.log_video(f"render/{eval_mode}/{scenario_id}", p, caption, step)
+                os.remove(p)
+            return
 
         if not (self.logger and hasattr(self.logger, "wandb") and self.logger.wandb):
             # Still clean up even if not logging

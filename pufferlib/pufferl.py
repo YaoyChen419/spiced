@@ -35,6 +35,7 @@ import pufferlib.sweep
 import pufferlib.vector
 import pufferlib.pytorch
 import pufferlib.utils
+from pufferlib.swanlab_logger import SwanLabLogger
 
 from pufferlib.ocean.benchmark.evaluator import Evaluator
 
@@ -684,7 +685,7 @@ class PuffeRL:
                     print(f"Render failed (non-fatal): {e}")
                 self.evaluator.hr_env.driver_env.stop_recorder(0)
                 self.evaluator.hr_env.close()
-                self.evaluator.log_videos(eval_mode="human_replay", epoch=self.epoch)
+                self.evaluator.log_videos(eval_mode="human_replay", epoch=self.epoch, step=self.global_step)
 
             if self_play_eval:
                 self.evaluator.sp_env = load_env("puffer_drive", self.evaluator.sp_eval_config)
@@ -694,7 +695,7 @@ class PuffeRL:
                     print(f"Render failed (non-fatal): {e}")
                 self.evaluator.sp_env.driver_env.stop_recorder(0)
                 self.evaluator.sp_env.close()
-                self.evaluator.log_videos(eval_mode="self_play", epoch=self.epoch)
+                self.evaluator.log_videos(eval_mode="self_play", epoch=self.epoch, step=self.global_step)
 
             # Get statistics
             if human_replay_eval or self_play_eval:
@@ -768,6 +769,12 @@ class PuffeRL:
             if hasattr(self, "sampled_collision_rewards"):
                 logs["data/collision_reward_distrib"] = wandb.Histogram(self.sampled_collision_rewards.cpu().numpy())
 
+        elif isinstance(self.logger, SwanLabLogger):
+            if hasattr(self, "sampled_lambdas"):
+                logs["data/lambda_distrib"] = self.logger.histogram(self.sampled_lambdas.cpu().numpy())
+            if hasattr(self, "sampled_collision_rewards"):
+                logs["data/collision_reward_distrib"] = self.logger.histogram(self.sampled_collision_rewards.cpu().numpy())
+
         if self.reg_mode == "log_prob_direct":
             logs["data/total_human_samples"] = self.data.get("data/total_human_samples", 0)
             logs["data/unique_human_samples"] = self.data.get("data/unique_human_samples", 0)
@@ -839,6 +846,8 @@ class PuffeRL:
             artifact.add_file(model_path)
             artifact.add_file(state_path)
             self.logger.wandb.run.log_artifact(artifact)
+        elif isinstance(self.logger, SwanLabLogger):
+            self.logger.checkpoint(model_path, state_path)
 
         return model_path
 
@@ -1228,6 +1237,9 @@ class WandbLogger:
 def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     args = args or load_config(env_name)
 
+    if args.get("swanlab") and (args["wandb"] or args["neptune"]):
+        raise pufferlib.APIUsageError("Select SwanLab, W&B or Neptune, not multiple loggers")
+
     # Assume TorchRun DDP is used if LOCAL_RANK is set
     if "LOCAL_RANK" in os.environ:
         world_size = int(os.environ.get("WORLD_SIZE", 1))
@@ -1265,6 +1277,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         logger = NeptuneLogger(args)
     elif args["wandb"]:
         logger = WandbLogger(args)
+    elif args.get("swanlab"):
+        logger = SwanLabLogger(args)
 
     train_config = dict(**args["train"], env=env_name, eval=args.get("eval", {}))
     pufferl = PuffeRL(train_config, vecenv, policy, logger, full_args=args)
@@ -1793,6 +1807,10 @@ def load_config(env_name, config_dir=None):
     parser.add_argument("--gif-path", type=str, default="eval.gif")
     parser.add_argument("--fps", type=float, default=15)
     parser.add_argument("--max-runs", type=int, default=200, help="Max number of sweep runs")
+    parser.add_argument("--swanlab", action="store_true", help="Use SwanLab for PPO training logs")
+    parser.add_argument("--swanlab-project", type=str, default="spiced_self_play")
+    parser.add_argument("--swanlab-group", type=str, default="ppo")
+    parser.add_argument("--swanlab-run-name", type=str, default=None)
     parser.add_argument("--wandb", action="store_true", help="Use wandb for logging")
     parser.add_argument("--wandb-project", type=str, default="pufferlib")
     parser.add_argument("--wandb-group", type=str, default="debug")
