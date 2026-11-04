@@ -1,7 +1,6 @@
 """Optional SwanLab logging adapter; no training or environment state."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from uuid import uuid4
 
 
 class SwanLabLogger:
@@ -9,12 +8,12 @@ class SwanLabLogger:
         import swanlab
 
         self.swanlab = swanlab
-        self.run_id = uuid4().hex[:8]
         self.run = swanlab.init(
             project=args["swanlab_project"], name=args.get("swanlab_run_name"),
             group=args.get("swanlab_group"), config=args,
             tags=[args["tag"]] if args.get("tag") is not None else [],
-            id=self.run_id, resume="never")
+            resume="never")
+        self.run_id = self.run.id
 
     def log(self, logs, step):
         self.run.log(logs, step=step)
