@@ -294,8 +294,14 @@ class CarbsInterface:
 
 def sweep(env_name, args, *, train_fn, downsample_fn):
     import pufferlib.sweep
-    if not args["wandb"] and not args["neptune"]:
-        raise pufferlib.APIUsageError("Sweeps require either wandb or neptune")
+    if not any(args.get(name) for name in ("wandb", "neptune", "swanlab")):
+        raise pufferlib.APIUsageError("Sweeps require SwanLab, wandb or neptune")
+    declared = explicit_keys(args)
+    if ("max_runs" not in declared
+            or not ({"train.total_timesteps", "fastdsac.total_timesteps"} & declared)):
+        raise pufferlib.APIUsageError("Set explicit --max-runs and --train.total-timesteps (or --fastdsac.total-timesteps) before starting a sweep")
+    if type(args["max_runs"]) is not int or args["max_runs"] <= 0:
+        raise pufferlib.APIUsageError("max_runs must be a positive integer")
     template = suite_configuration(args, "sweep")
     space = template["sweep"]
     paths = _space_paths(space)
@@ -322,7 +328,16 @@ def sweep(env_name, args, *, train_fn, downsample_fn):
         for path in paths:
             _write(trial, path, None)
         searcher.suggest(trial)
-        prepare_trial(trial, paths, "sweep")
+        trial_paths = list(paths)
+        # Searching a start rate alone must not silently add LR annealing.
+        for role in ("actor", "critic"):
+            start = f"fastdsac.{role}_learning_rate"
+            end = start + "_end"
+            if start in paths and end not in paths and end not in declared:
+                _write(trial, end, _read(trial, start))
+                trial_paths.append(end)
+        prepare_trial(trial, trial_paths, "sweep")
+        trial["swanlab_run_name"] = f"{template.get('swanlab_run_name') or 'FastDSAC-sweep'}-trial-{index + 1:03d}"
         logs = _train_trial(train_fn, env_name, trial)
         rows = [row for row in logs if target in row][-5:]
         if not rows:

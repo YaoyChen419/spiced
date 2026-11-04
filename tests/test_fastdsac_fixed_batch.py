@@ -11,11 +11,12 @@ from pufferlib.fast_dsac.prioritized_replay import PrioritizedRecurrentReplay
 from pufferlib.fast_dsac.computation import replay_mean
 
 
-def replay(mode='ppo_proxy', device='cpu', length=4):
+def replay(mode='ppo_proxy', device='cpu', length=4, steps=None):
     result = PrioritizedRecurrentReplay(3, 2*length, 1125, 3, .99, device,
         alpha=.4, eps=1e-6, length=length, sequence_length=length, timeout_bootstrap=mode)
     result.partition_workers(3)
-    for step in range(2*length):
+    steps = 2*length if steps is None else steps
+    for step in range(steps):
         obs = torch.zeros(3, 1125, device=device); obs[:, :4] = step*.01
         terminal = torch.tensor([step%4 == 1, False, False], device=device)
         timeout = torch.tensor([False, step%4 == 2, False], device=device)
@@ -27,7 +28,7 @@ def replay(mode='ppo_proxy', device='cpu', length=4):
         packet = TensorDict(dict(observations=obs, actions=torch.zeros(3,3,device=device), next=dict(
             observations=successor, rewards=torch.tensor([.1,-.1,.2],device=device),
             dones=(terminal|timeout).long(), truncations=timeout.long())), batch_size=[3])
-        result.extend_workers(packet, valid, np.arange(3), metadata={0:(step,0,step,step==2*length-1,int(mode=='final_observation'))},
+        result.extend_workers(packet, valid, np.arange(3), metadata={0:(step,0,step,step==steps-1,int(mode=='final_observation'))},
             cpu_events=(valid.cpu(),(terminal|timeout).cpu()))
     return result
 

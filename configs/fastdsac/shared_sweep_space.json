@@ -1,0 +1,38 @@
+{
+  "sweep": {
+    "method": "Protein",
+    "metric": "eval/sp_score",
+    "goal": "maximize",
+    "downsample": 0,
+    "fastdsac": {
+      "actor_learning_rate": {
+        "distribution": "log_normal",
+        "min": 0.0001,
+        "max": 0.001,
+        "mean": 0.0003,
+        "scale": "auto"
+      },
+      "critic_learning_rate": {
+        "distribution": "log_normal",
+        "min": 0.0001,
+        "max": 0.001,
+        "mean": 0.0003,
+        "scale": "auto"
+      },
+      "log_std_init": {
+        "distribution": "uniform",
+        "min": -3,
+        "max": -1,
+        "mean": -2,
+        "scale": "auto"
+      },
+      "weight_decay": {
+        "distribution": "uniform",
+        "min": 0,
+        "max": 0.1,
+        "mean": 0.1,
+        "scale": "auto"
+      }
+    }
+  }
+}
