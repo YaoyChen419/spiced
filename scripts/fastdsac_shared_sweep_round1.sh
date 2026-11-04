@@ -7,7 +7,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 exec python -m pufferlib.pufferl sweep puffer_drive \
   --agent fastdsac --fastdsac-network drive_lstm_shared \
   --fastdsac-dense-history --fastdsac-timeout-bootstrap ppo_proxy \
-  --fastdsac-eval-mode stochastic \
+  --fastdsac-eval-mode stochastic --fastdsac-platform-rounding ceil \
   --fastdsac-config configs/fastdsac/shared_sweep_base.json \
   --fastdsac-experiments-config configs/fastdsac/shared_sweep_space.json \
   --train.seed 42 --train.batch-size 524288 --train.rollout-horizon 32 \
@@ -19,4 +19,4 @@ exec python -m pufferlib.pufferl sweep puffer_drive \
   --fastdsac-per.per-beta-enabled True --fastdsac-per.per-sequence-length 32 \
   --swanlab --swanlab-project spiced_self_play \
   --swanlab-run-name FastDSAC-shared-dense-default-sweep-round1 \
-  --max-runs 8 --train.total-timesteps 300000000
+  --max-runs 8 --train.total-timesteps 200000000

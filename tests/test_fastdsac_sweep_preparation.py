@@ -57,6 +57,12 @@ class FastDSACSweepPreparation(unittest.TestCase):
   print('PASS SwanLab dispatch, trial isolation, LR linking, native config mapping and final-eval-only feedback')
   # Exercise the actual Protein search space without launching an environment.
   space=json.loads(Path('configs/fastdsac/shared_sweep_space.json').read_text())['sweep']
+  for key in ('actor_learning_rate','critic_learning_rate'):
+   assert space['fastdsac'][key]['min'] == 1e-5
+   assert space['fastdsac'][key]['max'] == 3e-3
+  assert space['fastdsac']['log_std_init']['min'] == -4
+  assert space['fastdsac']['log_std_init']['max'] == 0
+  assert space['fastdsac']['weight_decay']['max'] == .3
   from pufferlib.sweep import Protein
   search=Protein({k:v for k,v in space.items() if k!='method'})
   trial=copy.deepcopy(args);search.suggest(trial)
@@ -82,11 +88,19 @@ class FastDSACSweepPreparation(unittest.TestCase):
   with patch.object(sys,'argv',['configuration',*flags]):
    args = pufferl.load_config('puffer_drive')
   native,config,_,_ = _configuration('puffer_drive',args)
-  assert args['max_runs'] == 8 and args['train']['total_timesteps'] == 300000000
+  assert args['max_runs'] == 8 and args['train']['total_timesteps'] == 200000000
   assert config['fastdsac_dense_history'] is True
   assert native.compile_mode == 'default' and native.compile is True
   assert native.seed == 42 and native.buffer_size == 128 and native.batch_size == 32768
   assert native.num_updates == 2 and native.policy_frequency == 2
+  from pufferlib.fast_dsac.settings import resolve_vector_units
+  resolve_vector_units(native,config,8192)
+  assert native.total_timesteps == (200000000 + 8191) // 8192
+  resolution = config['fastdsac_platform_projection']['agent_unit_resolution']
+  assert resolution['train.total_timesteps']['requested_agent_steps'] == 200000000
+  assert 0 <= resolution['train.total_timesteps']['overshoot_agent_steps'] < 8192
+  assert native.eval_interval == 500 * 524288 // 8192
+  assert native.save_interval == 500000 * 524288 // 8192
   assert config['fastdsac_collection_spec']['timeout_bootstrap'] == 'ppo_proxy'
   assert config['fastdsac_replay_spec']['prioritized_replay'] is True
   assert config['fastdsac_replay_spec']['per_alpha'] == .4

@@ -2,7 +2,7 @@
 
 正式搜索由用户在实验室4090服务器启动。本地只做配置与模拟流程测试。
 
-第一轮：8个trial（含基线），每个3亿agent steps，总计24亿步；串行运行，固定seed42、dense history与compile_mode=default。UTD、buffer和PER不搜索。
+第一轮：8个trial（含基线），每个2亿agent steps，总计16亿步；串行运行，固定seed42、dense history与compile_mode=default。UTD、buffer和PER不搜索。
 
 ## 固定组件
 
@@ -38,13 +38,24 @@ bash scripts/fastdsac_shared_sweep_round1.sh
 
 | 参数 | 范围 | 首个trial基线 |
 |---|---|---|
-| Actor学习率 | 1e-4 至 1e-3（对数空间） | 3e-4 |
-| Critic学习率 | 1e-4 至 1e-3（对数空间） | 3e-4 |
-| 初始log_std | -3 至 -1 | -2 |
-| weight decay | 0 至 0.1 | 0.1 |
+| Actor学习率 | 1e-5 至 3e-3（对数空间） | 3e-4 |
+| Critic学习率 | 1e-5 至 3e-3（对数空间） | 3e-4 |
+| 初始log_std | -4 至 0 | -2 |
+| weight decay | 0 至 0.3 | 0.1 |
 
 这是四参数联合搜索，不能用trial间差异作单因素因果结论。范围是首轮搜索设计，不是已经验证的最优区间。
 
 仓库模拟测试：`python -m unittest discover -s tests -p 'test_fastdsac_sweep_preparation.py'`。覆盖预算缺失拦截、SwanLab调度、trial隔离、学习率联动、显式结束学习率优先、参数映射、末次评估反馈和真实Protein首个建议。测试不启动模拟器、在线日志或训练，不能证明服务器端GPU训练兼容性。
 
 评估间隔为正时，现有训练循环在trial结束时触发评估；按实际记录的agent_steps比较，预算换算可能有向量步粒度误差。各trial串行运行；当前入口没有搜索状态持久化或断点恢复能力，重启会重新开始搜索。
+
+预算换算：启动脚本显式使用 `--fastdsac-platform-rounding ceil`。
+外部JSON默认exact，2亿不能整除8192；ceil只将末尾补足到完整向量步，
+实际预算及差额会记录在配置的agent_unit_resolution中，最多额外8191步。
+评估间隔500按平台rollout预算换算，trial结束时仍执行末次评估。
+
+2亿步上限依据此前Critic独占共享版训练score的1.5亿至2亿步爬升窗口，
+用于初筛，不代表所有候选都会在此前起势，也不是对最终收敛效果的排名。
+1亿步可能在主要爬升之前结束。Protein保留原auto局部采样规则，
+终端Min/Max random sample显示初始中心附近采样范围，并非JSON完整边界。
+放宽范围不保证8个trial覆盖全部边界；更宽搜索也可能产生不稳定配置。
