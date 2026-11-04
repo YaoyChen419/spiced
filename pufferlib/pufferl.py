@@ -1866,6 +1866,8 @@ def load_config(env_name, config_dir=None):
         add_help=False,
     )
     parser.add_argument("--agent", choices=["ppo", "fastdsac"], default="ppo")
+    parser.add_argument("--fastdsac-dense-history", action="store_true",
+                        help="Experimental fixed dense histories for shared recurrent PER with ppo_proxy")
     parser.add_argument("--fastdsac-network", choices=["native_mlp", "drive", "drive_lstm", "drive_lstm_shared"], default=None,
                         help="Defaults to the selected project profile or saved architecture")
     parser.add_argument("--fastdsac-timeout-bootstrap", choices=["ppo_proxy", "final_observation"], default=None,

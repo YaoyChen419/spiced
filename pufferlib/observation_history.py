@@ -91,8 +91,8 @@ class ObservationHistory:
     @property
     def num_nodes(self):
         if not self.levels:
-            inputs = self.sequence_plan.chunks[0].packed
-            return inputs.data.numel() if isinstance(inputs, PackedSequence) else inputs.numel()
+            return sum(chunk.packed.data.numel() if isinstance(chunk.packed, PackedSequence)
+                       else chunk.packed.numel() for chunk in self.sequence_plan.chunks)
         return sum(level.tokens.numel() for level in self.levels)
 
 

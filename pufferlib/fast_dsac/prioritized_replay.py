@@ -33,6 +33,7 @@ class PrioritizedBatch(RecurrentBatch):
     unique_actor_successor_indices: torch.Tensor | None
     learning_mask: torch.Tensor | None = None
     valid_count: int | None = None
+    dense_history: bool = False
 
     def numel(self):
         return self.data.batch_size[0] if self.valid_count is None else self.valid_count
@@ -110,9 +111,14 @@ class _PrioritizedSampling:
         return data
 
     @torch.no_grad()
-    def sample(self, learning_positions, beta=None, *, include_actor=True, fixed_shape=False):
+    def sample(self, learning_positions, beta=None, *, include_actor=True, fixed_shape=False, dense_history=False):
         # The training caller skips when num_ready==0. There is one PER draw,
         # with no post-draw filtering, refill, or change to its probability.
+        if dense_history:
+            if not fixed_shape or not isinstance(self, RecurrentReplay) or self.timeout_bootstrap != "ppo_proxy":
+                raise pufferlib.APIUsageError("Dense history requires fixed recurrent PER with ppo_proxy")
+            from .dense_history import sample_dense
+            return sample_dense(self, learning_positions, beta)
         sample = self.segments.sample(learning_positions, beta, defer_weight_check=True)
         ids, draws = torch.unique(sample.segment_ids, sorted=True, return_inverse=True)
         agents = ids // self.buffer_size

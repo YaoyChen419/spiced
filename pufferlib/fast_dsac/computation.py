@@ -40,7 +40,11 @@ class PreparedActor:
 def per_inputs(batch, data, update_actor, obs_normalization):
     """Reuse normalized snapshots; never update normalizer statistics again."""
     first = batch.unique_positions
-    if batch.current_history is not None:
+    if batch.dense_history:
+        indices = batch.unique_successor_indices
+        inverse = representatives = first
+        current = successor = current_keys = successor_keys = None
+    elif batch.current_history is not None:
         indices, inverse = torch.unique(batch.unique_successor_indices, sorted=True, return_inverse=True)
         representatives = _first(inverse, indices.numel())
         current = successor = current_keys = successor_keys = None
