@@ -70,11 +70,8 @@ class PuffeRL:
         torch.backends.cudnn.deterministic = config["torch_deterministic"]
         torch.backends.cudnn.benchmark = True
 
-        # Reproducibility
+        # Global RNGs are seeded in train(), before policy initialization.
         seed = config["seed"]
-        # random.seed(seed)
-        # np.random.seed(seed)
-        # torch.manual_seed(seed)
 
         # Vecenv info
         vecenv.async_reset(seed)
@@ -1257,6 +1254,12 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     else:
         args["env"]["uses_memory"] = True
         args["env"]["memory_size"] = args["train"]["rollout_horizon"]
+
+    # Seed before environment setup and policy initialization.
+    seed = args["train"]["seed"]
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
 
     vecenv = vecenv or load_env(env_name, args)
     policy = policy or load_policy(args, vecenv, env_name)
