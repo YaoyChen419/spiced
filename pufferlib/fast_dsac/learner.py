@@ -396,8 +396,9 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             per_weights = None if inputs is None else inputs.weights
             learning_mask = None if inputs is None else inputs.batch.learning_mask
             if shared:
-                # Rebuild with the trunk parameters AFTER this batch's Q step.
-                features, inverse = shared_features(shared_model.memory, history, inputs, unique=True)
+                # Rebuild after the Q step; only Critic trains the shared memory.
+                with torch.no_grad():
+                    features, inverse = shared_features(shared_model.memory, history, inputs, unique=True)
                 new_actions, new_log_prob = sample_actor(actor, _actor_parameters(actor, features), inverse)
             elif prepared is not None:
                 new_actions, new_log_prob = sample_actor(
@@ -410,7 +411,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             # Recompute Q history after the preceding Q optimizer step.
             if shared:
                 qf1_value, qf2_value = _critic_heads(
-                    qnet, features.detach()[inverse], new_actions, mean_only=True)
+                    qnet, features[inverse], new_actions, mean_only=True)
             elif inputs is not None:
                 qf1_value, qf2_value = policy_q(qnet, inputs, new_actions)
             else:
@@ -434,11 +435,10 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         scaler.scale(total_loss).backward()
         scaler.unscale_(actor_optimizer)
         if shared:
-            scaler.unscale_(shared_optimizer)
             logs_dict["shared_actor_grad_norm"] = shared_grad_norm()
         if args.use_grad_norm_clipping:
             actor_grad_norm = torch.nn.utils.clip_grad_norm_(
-                list(actor.parameters()) + shared_parameters,
+                list(actor.parameters()),
                 max_norm=args.max_grad_norm if args.max_grad_norm > 0 else float("inf"),
             )
         else:
@@ -451,8 +451,6 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             )
         else:
             alpha_grad_norm = torch.tensor(0.0, device=device)
-        if shared:
-            scaler.step(shared_optimizer)
         scaler.step(actor_optimizer)
         scaler.step(alpha_optimizer)
         scaler.update()
@@ -590,6 +588,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         # Collection dimensions belong to the recurrent policy, not its head.
         hidden_size=(shared_model.hidden_size if shared else actor.hidden_size) if recurrent else None,
         shared=shared,
+        shared_trunk_gradient_owner="critic" if shared else None,
         shared_model=shared_model,
         target_model=target_model,
         shared_optimizer=shared_optimizer,

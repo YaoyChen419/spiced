@@ -101,6 +101,8 @@ def save_checkpoint(path, learner, config, env, next_step, counters, *, collecti
                 "cuda": torch.cuda.get_rng_state(learner.device) if learner.args.cuda else None},
         "restart_contract": "learner state only; new simulator, empty replay and zero collection memory require fresh warmup; collection_progress is descriptive only",
     }
+    if learner.model_spec["architecture"] == SHARED_ARCHITECTURE:
+        state["shared_trunk_gradient_owner"] = learner.shared_trunk_gradient_owner
     temporary = path.with_suffix(path.suffix + ".tmp")
     try:
         torch.save(state, temporary)
@@ -147,6 +149,9 @@ def restore_checkpoint(checkpoint, learner, config, env, mode):
     keys = {"actor_hidden_dim", "critic_hidden_dim", "obs_normalization",
             "std_min", "std_max", "log_std_init", "v_min", "v_max"}
     if mode == "resume":
+        if (learner.model_spec["architecture"] == SHARED_ARCHITECTURE
+                and checkpoint.get("shared_trunk_gradient_owner") != learner.shared_trunk_gradient_owner):
+            raise ValueError("Learner resume requires identical shared trunk gradient ownership; use weights for a new experiment")
         if checkpoint_replay_spec(checkpoint) != config["fastdsac_replay_spec"]:
             raise ValueError("Learner resume requires identical PER semantics and settings")
         keys = set(current) - {"cuda", "device_rank", "checkpoint_path", "use_wandb",

@@ -260,13 +260,14 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
         }
         if shared:
             config["fastdsac_logging"].update(
-                shared_updates="q_updates + actor_updates; attempted optimizer steps, including any FP16-skipped steps",
+                shared_trunk_gradient_owner=learner.shared_trunk_gradient_owner,
+                shared_updates="q_updates; attempted optimizer steps, including any FP16-skipped steps",
                 shared_learning_rate="single trunk optimizer; critic LR and outer-loop schedule",
                 gradient_norms={
                     "losses/critic_grad_norm": "trunk + Q heads, unscaled, before joint clipping; zero when clipping disabled",
-                    "losses/actor_grad_norm": "trunk + Actor heads, unscaled, before joint clipping; zero when clipping disabled",
+                    "losses/actor_grad_norm": "Actor heads only, unscaled, before clipping; zero when clipping disabled",
                     "fastdsac/shared_critic_grad_norm": "trunk only in Critic phase, unscaled, before clipping; measured even if clipping disabled",
-                    "fastdsac/shared_actor_grad_norm": "trunk only in Actor phase, unscaled, before clipping; measured even if clipping disabled"})
+                    "fastdsac/shared_actor_grad_norm": "zero by design: Actor gradients do not enter the shared trunk"})
         if legacy_axis_reset:
             print("Logging: legacy checkpoint has no received-mask counter; agent_steps restarts at zero in this new logger run")
         if logger is None:
@@ -462,7 +463,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                              "replay/empty_batches": empty_batches})
                 if shared:
                     logs.update({"fastdsac/shared_learning_rate": learner.shared_optimizer.param_groups[0]["lr"].item(),
-                                 "fastdsac/shared_updates": q_updates + actor_updates})
+                                 "fastdsac/shared_updates": q_updates})
                 if use_per:
                     segments = replay.segments
                     logs.update({"replay/ready_segments": segments.num_ready,
