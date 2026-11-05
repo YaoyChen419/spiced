@@ -549,7 +549,7 @@ class Drive(pufferlib.PufferEnv):
 
         return bc_anchor, data
 
-    def _prepare_human_data(self, max_samples=16_384):
+    def _prepare_human_data(self, max_samples=16_384, continuous=False):
         """Prepare human demonstrations."""
         trajectory_length = 91
 
@@ -563,26 +563,38 @@ class Drive(pufferlib.PufferEnv):
         )
         expert_observations_full = np.full((trajectory_length, self.num_agents, self.num_obs), -1.0, dtype=np.float32)
 
-        binding.vec_collect_expert_data(self.c_envs, expert_actions_discrete, expert_observations_full)
+        if continuous:
+            if self.dynamics_model != "delta_local" or self._action_type_flag != 1:
+                raise ValueError("Continuous BC requires continuous delta_local")
+            binding.vec_collect_expert_data(self.c_envs, expert_actions_discrete, expert_observations_full, True)
+        else:
+            binding.vec_collect_expert_data(self.c_envs, expert_actions_discrete, expert_observations_full)
 
-        if np.all(expert_actions_discrete == -1):
+        no_valid = not np.isfinite(expert_actions_discrete).all(-1).any() if continuous else np.all(expert_actions_discrete == -1)
+        if no_valid:
             raise ValueError("No valid human demonstrations could be collected. Please check the data format.")
 
-        if self.dynamics_model == "delta_local":
+        if continuous:
+            invalid_action_mask = ~np.isfinite(expert_actions_discrete).all(-1)
+        elif self.dynamics_model == "delta_local":
             # Any dimension being -1 means the timestep is invalid
             invalid_action_mask = expert_actions_discrete[:, :, 0] == -1.0
         else:
             invalid_action_mask = (expert_actions_discrete == -1.0).squeeze(-1)
 
-        self.expert_actions_discrete = torch.Tensor(expert_actions_discrete[~invalid_action_mask])
+        actions = torch.Tensor(expert_actions_discrete[~invalid_action_mask])
+        if continuous:
+            self.expert_actions_continuous = actions
+        else:
+            self.expert_actions_discrete = actions
         self.expert_observations_full = torch.Tensor(expert_observations_full[~invalid_action_mask])
 
         # Count unique number of (observation, action) pairs. This gives
         # an idea of the diversity and coverage of the human demonstrations.
         obs_np = self.expert_observations_full.numpy()
-        act_np = self.expert_actions_discrete.numpy()
+        act_np = actions.numpy()
         self.total_unique_samples = len({self._hash_pair(obs_np[i], act_np[i]) for i in range(len(obs_np))})
-        self.total_num_samples = self.expert_actions_discrete.shape[0]
+        self.total_num_samples = actions.shape[0]
         print("trajectory_length:", trajectory_length)
         print("num_agents:", self.num_agents)
         print("num_obs:", self.num_obs)
