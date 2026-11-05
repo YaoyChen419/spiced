@@ -330,7 +330,7 @@ def build_env_args(dynamics_model, num_maps, action_type="discrete"):
     args["env"]["dynamics_model"] = dynamics_model
     if action_type == "continuous":
         if dynamics_model != "delta_local":
-            raise ValueError("FastDSAC BC supports continuous delta_local only")
+            raise ValueError("Continuous PPO BC supports delta_local only")
         args["env"]["action_type"] = "continuous"
         args["env"]["reg_mode"] = "None"  # Collect explicitly in load_data; no discrete regularizer.
     args["rnn_name"] = None

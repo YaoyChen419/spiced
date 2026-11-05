@@ -39,3 +39,35 @@ class ContinuousBC(unittest.TestCase):
    torch.testing.assert_close(dist.loc,frozen.get_action_dist_logits(obs).loc)
    with self.assertRaisesRegex(ValueError,'action_type'):
     load_bc_policy(path,device='cpu',**dict(kwargs,action_type='discrete'))
+
+ def test_discrete_model_matches_original_author_initialization(self):
+  import ast,subprocess
+  import examples.train_bc_policy as module
+  source=subprocess.check_output(['git','show','9702c419:examples/train_bc_policy.py'],text=True)
+  node=next(n for n in ast.parse(source).body if isinstance(n,ast.ClassDef) and n.name=='BCPolicy')
+  scope=dict(vars(module))
+  exec(compile(ast.Module(body=[node],type_ignores=[]),'<author BCPolicy>','exec'),scope)
+  kwargs=dict(obs_dim=1125,input_size=128,max_partner_objects=31,partner_features=7,
+              max_road_objects=128,road_features=7,ego_dim=12,hidden_size=512,
+              output_sizes=[51,51,127])
+  torch.manual_seed(42);old=scope['BCPolicy'](**kwargs)
+  torch.manual_seed(42);new=BCPolicy(**kwargs)
+  self.assertEqual(list(old.state_dict()),list(new.state_dict()))
+  for k,v in old.state_dict().items():torch.testing.assert_close(v,new.state_dict()[k],rtol=0,atol=0)
+
+ def test_continuous_data_retains_legal_minus_one_and_fractional_labels(self):
+  import numpy as np
+  from types import SimpleNamespace
+  from unittest.mock import patch
+  from pufferlib.ocean.drive.drive import Drive,binding
+  labels=np.array([[-1.,0.,1.],[.12345,-.23456,.34567]],dtype=np.float32)
+  env=SimpleNamespace(dynamics_model='delta_local',_action_type_flag=1,num_agents=1,
+      num_obs=1125,ego_features=12,c_envs=None,
+      _hash_pair=lambda o,a:hash((o.tobytes(),a.tobytes())))
+  def collect(c,actions,observations,continuous):
+   assert continuous is True
+   actions[:]=np.nan;actions[:2,0]=labels;observations[:]=0
+  with patch.object(binding,'vec_collect_expert_data',side_effect=collect):
+   total,_=Drive._prepare_human_data(env,continuous=True)
+  self.assertEqual(total,2)
+  torch.testing.assert_close(env.expert_actions_continuous,torch.from_numpy(labels),rtol=0,atol=0)
