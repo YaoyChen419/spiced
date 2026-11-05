@@ -2531,9 +2531,10 @@ static void override_action_with_expert(Drive *env, int action_idx, int agent_id
 
         if (env->action_type == 1) {
             float *action_base = (float *)env->actions;
-            action_base[action_idx * 3 + 0] = agent->expert_delta_x[t] / DELTA_MAX_DX;
-            action_base[action_idx * 3 + 1] = agent->expert_delta_y[t] / DELTA_MAX_DY;
-            action_base[action_idx * 3 + 2] = agent->expert_delta_yaw[t] / DELTA_MAX_DYAW;
+            // Match the normalized action clipping in FastDSAC collection.step.
+            action_base[action_idx * 3 + 0] = clip(agent->expert_delta_x[t] / DELTA_MAX_DX, -1.0f, 1.0f);
+            action_base[action_idx * 3 + 1] = clip(agent->expert_delta_y[t] / DELTA_MAX_DY, -1.0f, 1.0f);
+            action_base[action_idx * 3 + 2] = clip(agent->expert_delta_yaw[t] / DELTA_MAX_DYAW, -1.0f, 1.0f);
         } else {
             int best_dx = 0, best_dy = 0, best_yaw = 0;
             for (int j = 1; j < NUM_DX_BINS; j++)

@@ -239,6 +239,8 @@ def save_checkpoint(path: str, policy: BCPolicy, metrics: dict):
         checkpoint["action_type"] = "continuous"
         checkpoint["action_schema"] = "delta_local_normalized_3.5_0.1_pi_over_6"
         checkpoint["log_std_bounds"] = [-5.0, 0.4]
+        checkpoint["expert_action_clipped"] = True
+        checkpoint["valid_transition_pairs"] = True
     torch.save(checkpoint, path)
 
 
@@ -889,6 +891,15 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
             if last_val_loss < best_val_loss:
                 best_val_loss = last_val_loss
                 val_patience_counter = 0
+                if action_type == "continuous":
+                    # Keep the author's final checkpoint; retain the best Gaussian anchor separately.
+                    best_checkpoint = checkpoint_path[:-3] + "_best.pt"
+                    save_checkpoint(best_checkpoint, policy, {
+                        "num_maps": num_maps, "epoch": epoch + 1,
+                        "train_accuracy": last_train_accuracy, "train_loss": last_train_loss,
+                        "val_accuracy": last_val_accuracy, "val_loss": last_val_loss,
+                    })
+                    print(f"  [best Gaussian anchor] epoch {epoch + 1} -> {best_checkpoint}")
             else:
                 val_patience_counter += 1
 

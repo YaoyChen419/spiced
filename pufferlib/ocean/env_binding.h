@@ -1138,10 +1138,16 @@ static PyObject *vec_collect_expert_data(PyObject *self, PyObject *args) {
                 for (int a = 0; a < num_agents; a++) {
                     Entity *agent = &env->entities[env->active_agent_indices[a]];
                     float *out = &env_actions_discrete[(t * num_agents + a) * 3];
-                    if (out[0] == -1.0f) { out[0] = out[1] = out[2] = NAN; continue; }
-                    out[0] = agent->expert_delta_x[t] / DELTA_MAX_DX;
-                    out[1] = agent->expert_delta_y[t] / DELTA_MAX_DY;
-                    out[2] = agent->expert_delta_yaw[t] / DELTA_MAX_DYAW;
+                    // A BC label describes a real t -> t+1 transition, never padding.
+                    if (out[0] == -1.0f || !agent->traj_valid || t + 1 >= agent->array_size ||
+                        !agent->traj_valid[t] || !agent->traj_valid[t + 1]) {
+                        out[0] = out[1] = out[2] = NAN;
+                        continue;
+                    }
+                    // Same normalized command as the continuous expert controller and RL collector.
+                    out[0] = clip(agent->expert_delta_x[t] / DELTA_MAX_DX, -1.0f, 1.0f);
+                    out[1] = clip(agent->expert_delta_y[t] / DELTA_MAX_DY, -1.0f, 1.0f);
+                    out[2] = clip(agent->expert_delta_yaw[t] / DELTA_MAX_DYAW, -1.0f, 1.0f);
                 }
             }
         }
