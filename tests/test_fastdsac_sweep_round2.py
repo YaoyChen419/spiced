@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 import torch
+import pyro
 from pufferlib import pufferl
 from pufferlib.fast_dsac import tools
 from pufferlib.fast_dsac.train import _configuration
@@ -53,7 +54,9 @@ class RoundTwo(unittest.TestCase):
    trials.append(copy.deepcopy(args))
    return [{'eval/sp_score':.9+.001*len(trials),'uptime':100.,
             'agent_steps':200007680,'fastdsac/vector_steps':native.total_timesteps}]
-  tools.sweep('puffer_drive',args,train_fn=fake_train,downsample_fn=pufferl.downsample)
+  # Each real sweep starts a fresh process; isolate Pyro globals in this suite.
+  with pyro.get_param_store().scope():
+   tools.sweep('puffer_drive',args,train_fn=fake_train,downsample_fn=pufferl.downsample)
   self.assertEqual(len(trials),3)
   self.assertEqual(args,before)
   self.assertEqual(len({x['swanlab_run_name'] for x in trials}),3)
