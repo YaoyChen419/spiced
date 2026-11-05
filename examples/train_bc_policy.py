@@ -1,5 +1,5 @@
 """
-BC Policy training script with wandb sweep support.
+BC Policy training script with SwanLab logging.
 
 Usage:
     python examples/train_bc_policy.py train                        # single run, default config
@@ -10,7 +10,10 @@ Usage:
 
 import argparse
 import os
-import wandb
+import swanlab
+import json
+import tempfile
+import shutil
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -45,6 +48,24 @@ DY_STEP = 2 * MAX_DY / (NUM_DY - 1)
 YAW_STEP = 2 * MAX_DYAW / (NUM_YAW - 1)
 
 HEAD_STEP_SIZES = {"dx": DX_STEP, "dy": DY_STEP, "dyaw": YAW_STEP}
+
+_log_step = 0
+
+
+def log(data):
+    global _log_step
+    swanlab.log(data, step=_log_step)
+    _log_step += 1
+
+
+def log_video(path, caption):
+    # SwanLab accepts GIF: retain all frames and timing from the original MP4.
+    import subprocess
+    with tempfile.TemporaryDirectory() as directory:
+        gif = os.path.join(directory, "rollout.gif")
+        subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-loop", "0", gif], check=True)
+        log({"rollout_video": swanlab.Video(gif, caption=caption)})
+
 
 # ---------------------------------------------------------------------------
 # Multi-run config
@@ -342,7 +363,7 @@ def load_data(driver_env):
     print(
         f"Resampled: {total_samples} samples ({unique_samples} unique, {len(_cumulative_unique_hashes)} cumulative unique)"
     )
-    wandb.log(
+    log(
         {
             "data/total_samples": total_samples,
             "data/unique_samples": unique_samples,
@@ -543,7 +564,7 @@ def save_action_distribution_plot(policy, dataset, dynamics_model, num_maps, run
         return
 
     sns.despine(fig=fig)
-    wandb.log({"action_distribution": wandb.Image(fig)})
+    log({"action_distribution": swanlab.Image(fig)})
     plt.close(fig)
 
 
@@ -583,7 +604,7 @@ def evaluate(policy, dataloader, device, bin_tolerance=5):
 
 
 def record_rollout_video(policy, dynamics_model, device, video_dir="bc_eval_videos"):
-    """Run one closed-loop rollout with headless rendering and log an mp4 per map to wandb."""
+    """Run one closed-loop rollout with headless rendering and log a video per map to SwanLab."""
     import glob
     import shutil
 
@@ -659,9 +680,8 @@ def record_rollout_video(policy, dynamics_model, device, video_dir="bc_eval_vide
             scenario_id = os.path.splitext(os.path.basename(mp4_path))[0]
             caption = f"map_{map_idx}_scenario_{scenario_id}"
 
-            # wandb.Video copies/encodes the file at log time, so it's safe
-            # to delete `dest` once wandb.log returns.
-            wandb.log({"rollout_video": wandb.Video(dest, format="mp4", caption=caption)})
+            # Convert only the logging representation; rollout actions are unchanged.
+            log_video(dest, caption)
             print(f"  Logged map_idx={map_idx}: {dest}")
             logged += 1
 
@@ -679,7 +699,7 @@ def record_rollout_video(policy, dynamics_model, device, video_dir="bc_eval_vide
         ax.set_xlabel("t")
         ax.set_ylabel("Entropy")
         ax.set_title(f"Policy entropy vs time ({num_maps} maps; {len(all_timesteps)} steps)")
-        wandb.log({"entropy_vs_timestep": wandb.Image(fig)})
+        log({"entropy_vs_timestep": swanlab.Image(fig)})
         plt.close(fig)
 
     env.close()
@@ -707,19 +727,21 @@ def record_rollout_video(policy, dynamics_model, device, video_dir="bc_eval_vide
 def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = None, action_type="discrete"):
     output_sizes = get_output_sizes(dynamics_model)
 
-    run = wandb.init(
-        project="delta_bc_corl_26",
-        tags=["bc_policy", dynamics_model],
-        config={**TRAIN_DEFAULTS, "dynamics_model": dynamics_model, "output_sizes": output_sizes, "action_type": action_type},
-    )
-
-    # Apply CLI overrides to wandb config
+    global _log_step
+    _log_step = 0
+    run_config = {**TRAIN_DEFAULTS, "dynamics_model": dynamics_model,
+                  "output_sizes": output_sizes, "action_type": action_type}
     if num_maps_override is not None:
-        wandb.config.update({"num_maps": num_maps_override}, allow_val_change=True)
+        run_config["num_maps"] = num_maps_override
     if map_dir is not None:
-        wandb.config.update({"map_dir": map_dir}, allow_val_change=True)
-
-    config = wandb.config
+        run_config["map_dir"] = map_dir
+    run = swanlab.init(
+        project="delta_bc_corl_26",
+        experiment_name=f"{dynamics_model}_{os.path.basename(run_config.get('map_dir', MAP_DIR))}_{run_config['num_maps']}maps",
+        tags=["bc_policy", dynamics_model],
+        config=run_config,
+    )
+    config = swanlab.config
 
     lr = config.learning_rate
     hidden_size = config.hidden_size
@@ -741,7 +763,6 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
         args["env"]["map_dir"] = config.map_dir
 
     effective_map_dir = args["env"]["map_dir"]
-    run.name = f"{dynamics_model}_{os.path.basename(effective_map_dir)}_{num_maps}maps"
     checkpoint_path = f"{CHECKPOINT_PATH}/bc_{dynamics_model}_{num_maps}maps_{run.id}{'_gaussian' if action_type == 'continuous' else ''}.pt"
     checkpoint_save_frequency = 250
 
@@ -772,7 +793,7 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
 
     param_count = sum(p.numel() for p in policy.parameters())
     print(f"Parameters: {param_count:,}")
-    wandb.log({"model/param_count": param_count})
+    log({"model/param_count": param_count})
 
     optimizer = Adam(policy.parameters(), lr=lr)
 
@@ -832,7 +853,7 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
 
             # Log statistics
             head_metrics = compute_head_metrics(policy, batch_obs, batch_actions)
-            wandb.log(
+            log(
                 {
                     f"train/{k}": v
                     for k, v in {
@@ -855,7 +876,7 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
         if avg_loss < best_avg_loss:
             best_avg_loss = avg_loss
 
-        wandb.log({"train/avg_loss": avg_loss, "train/best_avg_loss": best_avg_loss})
+        log({"train/avg_loss": avg_loss, "train/best_avg_loss": best_avg_loss})
 
         # ------------------------------------------------------------------
         # Validation + patience-based early stopping
@@ -871,7 +892,7 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
             else:
                 val_patience_counter += 1
 
-            wandb.log(
+            log(
                 {
                     **{"val/" + k: v for k, v in val_metrics.items()},
                     "early_stopping/patience_counter": val_patience_counter,
@@ -930,15 +951,20 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
     }
 
     save_checkpoint(checkpoint_path, policy, checkpoint_metrics)
-    wandb.save(checkpoint_path, base_path=".")
+    # Public SwanLab has no model-file upload API. Preserve the checkpoint in
+    # both its original location and the local experiment directory.
+    shutil.copy2(checkpoint_path, os.path.join(str(run.dir), os.path.basename(checkpoint_path)))
     print(
         f"Saved final checkpoint: {checkpoint_path}\n"
         f"  num_maps={num_maps}  val_acc={last_val_accuracy:.4f}  val_loss={last_val_loss:.4f}  "
         f"  train_acc={last_train_accuracy:.4f}  train_loss={last_train_loss:.4f}"
     )
-    wandb.summary["best_avg_loss"] = best_avg_loss
-    wandb.summary["best_val_loss"] = best_val_loss
-    wandb.summary.update({"checkpoint_metrics/" + k: v for k, v in checkpoint_metrics.items()})
+    summary = {"best_avg_loss": best_avg_loss, "best_val_loss": best_val_loss,
+               **{"checkpoint_metrics/" + k: v for k, v in checkpoint_metrics.items()}}
+    # Keep original summary keys/values. Do not advance the history event clock.
+    with open(os.path.join(str(run.dir), "bc_summary.json"), "w") as file:
+        json.dump(summary, file)
+    swanlab.log(summary, step=_log_step - 1)
 
     save_action_distribution_plot(
         policy,
@@ -958,7 +984,7 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
 
     env.close()
     val_env.close()
-    wandb.finish()
+    swanlab.finish()
 
 
 # ---------------------------------------------------------------------------
