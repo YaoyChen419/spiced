@@ -1,0 +1,33 @@
+{
+  "sweep": {
+    "method": "Protein",
+    "metric": "eval/sp_score",
+    "goal": "maximize",
+    "downsample": 0,
+    "fastdsac": {
+      "buffer_size": {
+        "distribution": "uniform_pow2",
+        "min": 64,
+        "max": 256,
+        "mean": 128,
+        "scale": "auto"
+      },
+      "max_grad_norm": {
+        "distribution": "log_normal",
+        "min": 0.5,
+        "max": 5,
+        "mean": 1,
+        "scale": "auto"
+      }
+    },
+    "fastdsac_per": {
+      "per_alpha": {
+        "distribution": "uniform",
+        "min": 0,
+        "max": 0.6,
+        "mean": 0.4,
+        "scale": "auto"
+      }
+    }
+  }
+}
