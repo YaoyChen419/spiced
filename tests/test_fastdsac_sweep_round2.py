@@ -38,8 +38,8 @@ class RoundTwo(unittest.TestCase):
    self.assertTrue(.5<=native.max_grad_norm<=5)
    self.assertTrue(native.use_grad_norm_clipping)
    per=c['fastdsac_replay_spec']
-   self.assertTrue(0<=per['per_alpha']<=.6)
-   self.assertEqual(per['per_beta0'],.4)
+   self.assertTrue(0<=per['per_alpha']<=1)
+   self.assertTrue(0<=per['per_beta0']<=1)
    self.assertTrue(per['per_beta_enabled'])
    self.assertTrue(per['prioritized_replay'])
    self.assertEqual(per['per_sequence_length'],32)
@@ -51,6 +51,7 @@ class RoundTwo(unittest.TestCase):
     self.assertEqual(native.buffer_size,128)
     self.assertAlmostEqual(native.max_grad_norm,1)
     self.assertAlmostEqual(per['per_alpha'],.4)
+    self.assertAlmostEqual(per['per_beta0'],.4)
    trials.append(copy.deepcopy(args))
    return [{'eval/sp_score':.9+.001*len(trials),'uptime':100.,
             'agent_steps':200007680,'fastdsac/vector_steps':native.total_timesteps}]

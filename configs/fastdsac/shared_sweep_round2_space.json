@@ -24,7 +24,14 @@
       "per_alpha": {
         "distribution": "uniform",
         "min": 0,
-        "max": 0.6,
+        "max": 1.0,
+        "mean": 0.4,
+        "scale": "auto"
+      },
+      "per_beta0": {
+        "distribution": "uniform",
+        "min": 0,
+        "max": 1,
         "mean": 0.4,
         "scale": "auto"
       }

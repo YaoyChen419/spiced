@@ -41,11 +41,12 @@
 
 ## 第二轮：以002为基线
 
-固定002的两项学习率及其结束值、log_std_init和weight_decay，固定UTD4、beta0=0.4及其退火、PER片段长度32；只搜索以下3项：
+固定002的两项学习率及其结束值、log_std_init和weight_decay，固定UTD4、beta退火开启、PER片段长度32；只搜索以下4项：
 
 | 参数 | 搜索边界/候选 | 首个trial基线 |
 |---|---|---|
-| PER alpha | [0,0.6]，连续线性空间 | 0.4 |
+| PER alpha | [0,1]，连续线性空间 | 0.4 |
+| PER beta0 | [0,1]，连续线性空间 | 0.4 |
 | buffer_size | {64,128,256}，2的幂离散空间 | 128 |
 | max_grad_norm | [0.5,5]，对数空间，裁剪保持开启 | 1 |
 
@@ -62,3 +63,5 @@ Protein局部采样规则保持不变；候选边界不代表8次搜索会覆盖
 - FastDSAC-shared-dense-default-sweep-round1-trial-002；云端ID `4eulwsckbgx6xb9aidyr2`；本地日志 `/home2T/cyy/spiced/swanlog/run-20261104_230117-5inx1anx`。
 - FastDSAC-shared-dense-default-sweep-round1-trial-006；云端ID `708m8bjiwda1irihc4ka2`；本地日志 `/home2T/cyy/spiced/swanlog/run-20261105_011002-fn3dkvfs`。
 - FastDSAC-shared-dense-default-sweep-round1-trial-007；云端ID `kws0rnf87ohts251bnc6v`；本地日志 `/home2T/cyy/spiced/swanlog/run-20261105_014213-btp5q9w7`。
+
+本轮标准评估使用地图构造seed=1、reset seed=0、动作采样seed=42，与第一轮地图seed42不同。trial-001将重新训练002参数作为本轮基线；跨轮最终评估不能不加区分地直接排序。保留作者90步评分机制，不宣称已修复完整覆盖问题。
