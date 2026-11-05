@@ -139,13 +139,8 @@ class BCPolicy(nn.Module):
             pufferlib.pytorch.layer_init(nn.Linear(512, hidden_size)),
         )
         if action_type == "continuous":
-            self.mu = nn.Linear(hidden_size, 3)
-            self.log_std = nn.Linear(hidden_size, 3)
-            # Same output limits and head initialization convention as FastDSAC/002.
-            nn.init.uniform_(self.mu.weight, -0.001, 0.001)
-            nn.init.zeros_(self.mu.bias)
-            nn.init.uniform_(self.log_std.weight, -0.001, 0.001)
-            nn.init.constant_(self.log_std.bias, -1.53601211637719)
+            # Same continuous distribution/head initialization as ocean/torch.py Drive.
+            self.actor = pufferlib.pytorch.layer_init(nn.Linear(hidden_size, 6), std=0.01)
         else:
             self.heads = nn.ModuleList([nn.Linear(hidden_size, s) for s in output_sizes])
 
@@ -173,8 +168,8 @@ class BCPolicy(nn.Module):
     def dist(self, obs):
         hidden = self.encode_observations(obs.float())
         if self.action_type == "continuous":
-            mu = self.mu(hidden).clamp(-1, 1)
-            std = self.log_std(hidden).clamp(-5, 0.4).exp()
+            mu, scale = self.actor(hidden).split(3, dim=-1)
+            std = F.softplus(scale) + 1e-4
             return [Normal(mu[:, i], std[:, i]) for i in range(3)]
         return [Categorical(logits=head(hidden)) for head in self.heads]
 
@@ -238,7 +233,7 @@ def save_checkpoint(path: str, policy: BCPolicy, metrics: dict):
     if policy.action_type == "continuous":
         checkpoint["action_type"] = "continuous"
         checkpoint["action_schema"] = "delta_local_normalized_3.5_0.1_pi_over_6"
-        checkpoint["log_std_bounds"] = [-5.0, 0.4]
+        checkpoint["distribution_parameterization"] = "ppo_softplus_scale_v1"
     torch.save(checkpoint, path)
 
 
@@ -287,6 +282,8 @@ def load_bc_policy(
 
     if raw.get("action_type", "discrete") != action_type:
         raise ValueError("BC checkpoint action_type differs from requested policy")
+    if action_type == "continuous" and raw.get("distribution_parameterization") != "ppo_softplus_scale_v1":
+        raise ValueError("Continuous BC checkpoint must use PPO softplus scale; retrain older Gaussian adapters")
     if isinstance(raw, dict) and "model_state_dict" in raw:
         # New format
         policy.load_state_dict(raw["model_state_dict"])

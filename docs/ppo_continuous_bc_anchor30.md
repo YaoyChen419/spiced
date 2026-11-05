@@ -4,7 +4,7 @@
 
 连续标签直接读取expert_delta_x/y/yaw并归一化为3.5、0.1、pi/6；不是离散bin中心。保留原专家观测重放、静态/ADE筛选，连续无效位置用NaN再过滤，合法-1动作不得误判为无效。
 
-沿用作者Adam lr1e-4、batch2048、最多5000epochs、每2epochs重采样、每100epochs验证及patience3。BC loss沿用作者每维平均log概率的归约（Gaussian三维求和后再除3），不要把日志尺度当三维总NLL。mu限制[-1,1]，log_std限制[-5,.4]，初值-1.53601211637719为当前适配约定，不是作者原离散模型参数。
+沿用作者Adam lr1e-4、batch2048、最多5000epochs、每2epochs重采样、每100epochs验证及patience3。BC loss沿用作者每维平均log概率的归约（Gaussian三维求和后再除3），不要把日志尺度当三维总NLL。连续分布对齐作者ocean/torch.py中PPO Drive：单个6输出头，orthogonal gain=0.01、bias=0；前三维为无额外clamp的mu，后三维为scale，std=softplus(scale)+1e-4。不使用FastDSAC的log_std_init、exp/clamp范围或mu限制。
 
 先在当前venv重新编译C数据导出接口：python setup.py build_ext --inplace --force。仅本次新C接口必须编译，之前纯Pythonsweep不同。再运行bash scripts/train_ppo_continuous_anchor30.sh。
 
@@ -13,3 +13,5 @@ SwanLab项目delta_bc_corl_26。权重models/anchors/bc_delta_local_200maps_<run
 本阶段只产出连续BC权重；尚未实现ppo-continue训练器中连续Gaussian KL分支。不能把新权重直接交给仍仅支持分类KL的PPO训练分支而声称anchor已启用。
 
 本地验证仅包含高斯loss/梯度与checkpoint保存加载；不代表服务器数据闭环和长期BC效果已验证。运行前由用户确认GPU空闲、training/validation指向正确的50k/10k包；助手不操作服务器。
+
+修正说明：50939818及之前的连续高斯适配曾误借FastDSAC头配置；新版本改用PPO参数化，并用distribution_parameterization=ppo_softplus_scale_v1标记权重。旧连续Gaussian checkpoint不能当作新PPO BC权重续用，应重新训练；原离散模型不受影响。
