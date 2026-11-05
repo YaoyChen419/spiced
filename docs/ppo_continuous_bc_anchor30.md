@@ -15,3 +15,5 @@ SwanLab项目delta_bc_corl_26。权重models/anchors/bc_delta_local_200maps_<run
 本地验证仅包含高斯loss/梯度与checkpoint保存加载；不代表服务器数据闭环和长期BC效果已验证。运行前由用户确认GPU空闲、training/validation指向正确的50k/10k包；助手不操作服务器。
 
 修正说明：50939818及之前的连续高斯适配曾误借FastDSAC头配置；新版本改用PPO参数化，并用distribution_parameterization=ppo_softplus_scale_v1标记权重。旧连续Gaussian checkpoint不能当作新PPO BC权重续用，应重新训练；原离散模型不受影响。
+
+日志隔离：SwanLab连接、step计数、视频转码与本地备份均放在examples/bc_swanlab.py；train_bc_policy.py只调用日志接口。它不参与动作生成、loss、optimizer或数据筛选。此次隔离不改变已有日志载荷和训练计算。

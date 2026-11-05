@@ -71,3 +71,23 @@ class ContinuousBC(unittest.TestCase):
    total,_=Drive._prepare_human_data(env,continuous=True)
   self.assertEqual(total,2)
   torch.testing.assert_close(env.expert_actions_continuous,torch.from_numpy(labels),rtol=0,atol=0)
+
+ def test_logging_adapter_preserves_payload_and_step_sequence(self):
+  from unittest.mock import patch
+  from types import SimpleNamespace
+  from examples import bc_swanlab as logger
+  import json
+  with tempfile.TemporaryDirectory() as d:
+   run=SimpleNamespace(dir=d)
+   config={'dynamics_model':'delta_local','num_maps':200}
+   with patch.object(logger.swanlab,'init',return_value=run), \
+        patch.object(logger.swanlab,'log') as log, \
+        patch.object(logger.swanlab,'finish') as finish:
+    logger.start_run(config)
+    a={'train/loss':1.25};b={'val/loss':.75};summary={'best_val_loss':.75}
+    logger.log(a);logger.log(b);logger.log_summary(summary,run);logger.finish()
+    self.assertEqual(log.call_args_list[0].args,(a,));self.assertEqual(log.call_args_list[0].kwargs,{'step':0})
+    self.assertEqual(log.call_args_list[1].args,(b,));self.assertEqual(log.call_args_list[1].kwargs,{'step':1})
+    self.assertEqual(log.call_args_list[2].args,(summary,));self.assertEqual(log.call_args_list[2].kwargs,{'step':1})
+    self.assertEqual(json.loads((Path(d)/'bc_summary.json').read_text()),summary)
+    finish.assert_called_once()

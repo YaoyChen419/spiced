@@ -10,10 +10,7 @@ Usage:
 
 import argparse
 import os
-import swanlab
-import json
-import tempfile
-import shutil
+from examples.bc_swanlab import log, log_video, start_run, Image, save_local_model, log_summary, finish
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -48,24 +45,6 @@ DY_STEP = 2 * MAX_DY / (NUM_DY - 1)
 YAW_STEP = 2 * MAX_DYAW / (NUM_YAW - 1)
 
 HEAD_STEP_SIZES = {"dx": DX_STEP, "dy": DY_STEP, "dyaw": YAW_STEP}
-
-_log_step = 0
-
-
-def log(data):
-    global _log_step
-    swanlab.log(data, step=_log_step)
-    _log_step += 1
-
-
-def log_video(path, caption):
-    # SwanLab accepts GIF: retain all frames and timing from the original MP4.
-    import subprocess
-    with tempfile.TemporaryDirectory() as directory:
-        gif = os.path.join(directory, "rollout.gif")
-        subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-loop", "0", gif], check=True)
-        log({"rollout_video": swanlab.Video(gif, caption=caption)})
-
 
 # ---------------------------------------------------------------------------
 # Multi-run config
@@ -561,7 +540,7 @@ def save_action_distribution_plot(policy, dataset, dynamics_model, num_maps, run
         return
 
     sns.despine(fig=fig)
-    log({"action_distribution": swanlab.Image(fig)})
+    log({"action_distribution": Image(fig)})
     plt.close(fig)
 
 
@@ -696,7 +675,7 @@ def record_rollout_video(policy, dynamics_model, device, video_dir="bc_eval_vide
         ax.set_xlabel("t")
         ax.set_ylabel("Entropy")
         ax.set_title(f"Policy entropy vs time ({num_maps} maps; {len(all_timesteps)} steps)")
-        log({"entropy_vs_timestep": swanlab.Image(fig)})
+        log({"entropy_vs_timestep": Image(fig)})
         plt.close(fig)
 
     env.close()
@@ -724,21 +703,13 @@ def record_rollout_video(policy, dynamics_model, device, video_dir="bc_eval_vide
 def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = None, action_type="discrete"):
     output_sizes = get_output_sizes(dynamics_model)
 
-    global _log_step
-    _log_step = 0
     run_config = {**TRAIN_DEFAULTS, "dynamics_model": dynamics_model,
                   "output_sizes": output_sizes, "action_type": action_type}
     if num_maps_override is not None:
         run_config["num_maps"] = num_maps_override
     if map_dir is not None:
         run_config["map_dir"] = map_dir
-    run = swanlab.init(
-        project="delta_bc_corl_26",
-        experiment_name=f"{dynamics_model}_{os.path.basename(run_config.get('map_dir', MAP_DIR))}_{run_config['num_maps']}maps",
-        tags=["bc_policy", dynamics_model],
-        config=run_config,
-    )
-    config = swanlab.config
+    run, config = start_run(run_config)
 
     lr = config.learning_rate
     hidden_size = config.hidden_size
@@ -948,9 +919,7 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
     }
 
     save_checkpoint(checkpoint_path, policy, checkpoint_metrics)
-    # Public SwanLab has no model-file upload API. Preserve the checkpoint in
-    # both its original location and the local experiment directory.
-    shutil.copy2(checkpoint_path, os.path.join(str(run.dir), os.path.basename(checkpoint_path)))
+    save_local_model(checkpoint_path, run)
     print(
         f"Saved final checkpoint: {checkpoint_path}\n"
         f"  num_maps={num_maps}  val_acc={last_val_accuracy:.4f}  val_loss={last_val_loss:.4f}  "
@@ -958,10 +927,7 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
     )
     summary = {"best_avg_loss": best_avg_loss, "best_val_loss": best_val_loss,
                **{"checkpoint_metrics/" + k: v for k, v in checkpoint_metrics.items()}}
-    # Keep original summary keys/values. Do not advance the history event clock.
-    with open(os.path.join(str(run.dir), "bc_summary.json"), "w") as file:
-        json.dump(summary, file)
-    swanlab.log(summary, step=_log_step - 1)
+    log_summary(summary, run)
 
     save_action_distribution_plot(
         policy,
@@ -981,7 +947,7 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
 
     env.close()
     val_env.close()
-    swanlab.finish()
+    finish()
 
 
 # ---------------------------------------------------------------------------
