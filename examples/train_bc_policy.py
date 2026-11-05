@@ -17,6 +17,7 @@ import torch.nn.functional as F
 from torch.optim import Adam
 from torch.utils.data import DataLoader, TensorDataset
 from torch.distributions.categorical import Categorical
+from torch.distributions import Normal
 import numpy as np
 import matplotlib.pyplot as plt
 import seaborn as sns
@@ -77,10 +78,12 @@ class BCPolicy(nn.Module):
         ego_dim,
         hidden_size,
         output_sizes,
+        action_type="discrete",
     ):
         super().__init__()
 
-        self.num_heads = len(output_sizes)
+        self.action_type = action_type
+        self.num_heads = 3 if action_type == "continuous" else len(output_sizes)
         self.hidden_size = hidden_size
         self.obs_dim = obs_dim
 
@@ -114,7 +117,16 @@ class BCPolicy(nn.Module):
             nn.ReLU(),
             pufferlib.pytorch.layer_init(nn.Linear(512, hidden_size)),
         )
-        self.heads = nn.ModuleList([nn.Linear(hidden_size, s) for s in output_sizes])
+        if action_type == "continuous":
+            self.mu = nn.Linear(hidden_size, 3)
+            self.log_std = nn.Linear(hidden_size, 3)
+            # Same output limits and head initialization convention as FastDSAC/002.
+            nn.init.uniform_(self.mu.weight, -0.001, 0.001)
+            nn.init.zeros_(self.mu.bias)
+            nn.init.uniform_(self.log_std.weight, -0.001, 0.001)
+            nn.init.constant_(self.log_std.bias, -1.53601211637719)
+        else:
+            self.heads = nn.ModuleList([nn.Linear(hidden_size, s) for s in output_sizes])
 
     def encode_observations(self, observations, state=None):
         ego_dim = self.ego_dim
@@ -139,19 +151,30 @@ class BCPolicy(nn.Module):
 
     def dist(self, obs):
         hidden = self.encode_observations(obs.float())
+        if self.action_type == "continuous":
+            mu = self.mu(hidden).clamp(-1, 1)
+            std = self.log_std(hidden).clamp(-5, 0.4).exp()
+            return [Normal(mu[:, i], std[:, i]) for i in range(3)]
         return [Categorical(logits=head(hidden)) for head in self.heads]
 
     def forward(self, obs, deterministic=False):
         dists = self.dist(obs)
+        if self.action_type == "continuous":
+            return torch.stack([d.loc if deterministic else d.sample() for d in dists], dim=-1)
         actions = [d.logits.argmax(dim=-1) if deterministic else d.sample() for d in dists]
         return actions[0] if self.num_heads == 1 else torch.stack(actions, dim=-1)
 
     def get_action_dist_logits(self, obs):
-        """Get logits from all heads. Returns list of tensors."""
-        return [d.logits for d in self.dist(obs)]
+        """Discrete head logits, or a diagonal Normal for the continuous adapter."""
+        dists = self.dist(obs)
+        if self.action_type == "continuous":
+            return Normal(torch.stack([d.loc for d in dists], -1), torch.stack([d.scale for d in dists], -1))
+        return [d.logits for d in dists]
 
     def _log_prob(self, obs, expert_actions):
         dists = self.dist(obs)
+        if self.action_type == "continuous":
+            return sum(d.log_prob(expert_actions[:, i]).mean() for i, d in enumerate(dists)) / self.num_heads
         if self.num_heads == 1:
             return dists[0].log_prob(expert_actions.squeeze(-1).long()).mean()
         log_prob = sum(d.log_prob(expert_actions[:, i].long()).mean() for i, d in enumerate(dists))
@@ -191,6 +214,10 @@ def save_checkpoint(path: str, policy: BCPolicy, metrics: dict):
         "model_state_dict": policy.state_dict(),
         "metrics": clean_metrics,
     }
+    if policy.action_type == "continuous":
+        checkpoint["action_type"] = "continuous"
+        checkpoint["action_schema"] = "delta_local_normalized_3.5_0.1_pi_over_6"
+        checkpoint["log_std_bounds"] = [-5.0, 0.4]
     torch.save(checkpoint, path)
 
 
@@ -206,6 +233,7 @@ def load_bc_policy(
     hidden_size: int,
     output_sizes: list,
     device: str = "cpu",
+    action_type: str = "discrete",
 ) -> tuple[BCPolicy, dict]:
     """Load a BCPolicy from a checkpoint file.
 
@@ -226,6 +254,7 @@ def load_bc_policy(
         ego_dim=ego_dim,
         hidden_size=hidden_size,
         output_sizes=output_sizes,
+        action_type=action_type,
     ).to(device)
 
     import numpy as np
@@ -235,6 +264,8 @@ def load_bc_policy(
     with torch.serialization.safe_globals([np.core.multiarray.scalar]):
         raw = torch.load(checkpoint_path, map_location=device, weights_only=True)
 
+    if raw.get("action_type", "discrete") != action_type:
+        raise ValueError("BC checkpoint action_type differs from requested policy")
     if isinstance(raw, dict) and "model_state_dict" in raw:
         # New format
         policy.load_state_dict(raw["model_state_dict"])
@@ -272,14 +303,19 @@ def get_output_sizes(dynamics_model):
     raise ValueError(f"Unknown dynamics model: {dynamics_model}")
 
 
-def build_env_args(dynamics_model, num_maps):
+def build_env_args(dynamics_model, num_maps, action_type="discrete"):
     args = load_config("puffer_drive")
     args["vec"]["backend"] = "Serial"
     args["env"]["num_maps"] = num_maps
     args["env"]["map_dir"] = MAP_DIR
     args["env"]["reg_mode"] = "log_prob_direct"
     args["env"]["dynamics_model"] = dynamics_model
-    args["base"]["rnn_name"] = "none"
+    if action_type == "continuous":
+        if dynamics_model != "delta_local":
+            raise ValueError("FastDSAC BC supports continuous delta_local only")
+        args["env"]["action_type"] = "continuous"
+        args["env"]["reg_mode"] = "None"  # Collect explicitly in load_data; no discrete regularizer.
+    args["rnn_name"] = None
     args["env"]["fix_lambdas"] = True
     args["env"]["fix_rewards"] = True
     args["env"]["lambda_value"] = 0.0
@@ -294,10 +330,12 @@ _cumulative_unique_hashes: set = set()
 
 def load_data(driver_env):
     driver_env.resample_maps()
-    total_samples, unique_samples = driver_env._prepare_human_data()
+    continuous = driver_env._action_type_flag == 1
+    total_samples, unique_samples = driver_env._prepare_human_data(continuous=continuous)
+    expert_actions = driver_env.expert_actions_continuous if continuous else driver_env.expert_actions_discrete
 
     obs_np = driver_env.expert_observations_full.numpy()
-    act_np = driver_env.expert_actions_discrete.numpy()
+    act_np = expert_actions.numpy()
     batch_hashes = {driver_env._hash_pair(obs_np[i], act_np[i]) for i in range(len(obs_np))}
     _cumulative_unique_hashes.update(batch_hashes)
 
@@ -312,7 +350,7 @@ def load_data(driver_env):
         }
     )
     obs = driver_env.expert_observations_full.float()
-    actions = driver_env.expert_actions_discrete.long()
+    actions = expert_actions.float() if continuous else expert_actions.long()
 
     return TensorDataset(obs, actions)
 
@@ -327,14 +365,22 @@ def compute_head_metrics(policy, batch_obs, batch_actions, bin_tolerance=5):
             name = head_names[i] if i < len(head_names) else f"head_{i}"
             step = HEAD_STEP_SIZES.get(name, 1.0)
 
-            pred = d.logits.argmax(dim=-1)
             target = batch_actions[:, i] if batch_actions.dim() > 1 else batch_actions.squeeze(-1)
-            abs_bin_err = (pred - target.long()).abs().float()
+            if policy.action_type == "continuous":
+                bins = [NUM_DX, NUM_DY, NUM_YAW][i]
+                pred = ((d.loc.clamp(-1, 1) + 1) * (bins - 1) / 2).round()
+                target_bins = ((target.clamp(-1, 1) + 1) * (bins - 1) / 2).round()
+                abs_bin_err = (pred - target_bins).abs()
+                physical_mae = (d.loc - target).abs().mean().item() * [MAX_DX, MAX_DY, MAX_DYAW][i]
+            else:
+                pred = d.logits.argmax(dim=-1)
+                abs_bin_err = (pred - target.long()).abs().float()
+                physical_mae = (abs_bin_err * step).mean().item()
 
             # Tolerance is in bin space; label shows equivalent physical value
             phys_tol = bin_tolerance * step
             result[f"acc_within_{bin_tolerance}bins_{name}"] = (abs_bin_err <= bin_tolerance).float().mean().item()
-            result[f"mean_abs_err_{name}"] = (abs_bin_err * step).mean().item()
+            result[f"mean_abs_err_{name}"] = physical_mae
 
     return result
 
@@ -342,6 +388,10 @@ def compute_head_metrics(policy, batch_obs, batch_actions, bin_tolerance=5):
 def compute_accuracy(policy, batch_obs, batch_actions):
     with torch.no_grad():
         pred = policy(batch_obs, deterministic=True)
+        if policy.action_type == "continuous":
+            bins = pred.new_tensor([NUM_DX, NUM_DY, NUM_YAW]) - 1
+            pred = ((pred.clamp(-1, 1) + 1) * bins / 2).round()
+            batch_actions = ((batch_actions.clamp(-1, 1) + 1) * bins / 2).round()
         if policy.num_heads == 1:
             return (batch_actions.squeeze(-1) == pred).float().mean().item()
         return (batch_actions == pred).float().mean(dim=0).mean().item()
@@ -438,7 +488,7 @@ def save_action_distribution_plot(policy, dataset, dynamics_model, num_maps, run
         NUM_DX = binding.NUM_DX_BINS
         NUM_DY = binding.NUM_DY_BINS
         NUM_YAW = binding.NUM_YAW_BINS
-        MAX_DX = 3.0
+        MAX_DX = 3.5 if policy.action_type == "continuous" else 3.0
         MAX_DY = 0.1
         MAX_DYAW = np.pi / 6.0
 
@@ -446,6 +496,8 @@ def save_action_distribution_plot(policy, dataset, dynamics_model, num_maps, run
         dy_step = 2 * MAX_DY / (NUM_DY - 1)
         yaw_step = 2 * MAX_DYAW / (NUM_YAW - 1)
 
+        if policy.action_type == "continuous":
+            all_actions = (all_actions + 1) * np.array([NUM_DX-1, NUM_DY-1, NUM_YAW-1]) / 2
         expert_dx_vals = -MAX_DX + all_actions[:, 0].astype(int) * dx_step
         expert_dy_vals = -MAX_DY + all_actions[:, 1].astype(int) * dy_step
         expert_yaw_vals = -MAX_DYAW + all_actions[:, 2].astype(int) * yaw_step
@@ -453,9 +505,18 @@ def save_action_distribution_plot(policy, dataset, dynamics_model, num_maps, run
         policy.eval()
         with torch.no_grad():
             pred = policy(all_obs.to(device), deterministic=True).cpu().numpy()
+        if policy.action_type == "continuous":
+            pred = (pred + 1) * np.array([NUM_DX-1, NUM_DY-1, NUM_YAW-1]) / 2
         pred_dx_vals = -MAX_DX + pred[:, 0].astype(int) * dx_step
         pred_dy_vals = -MAX_DY + pred[:, 1].astype(int) * dy_step
         pred_yaw_vals = -MAX_DYAW + pred[:, 2].astype(int) * yaw_step
+        if policy.action_type == "continuous":
+            expert_dx_vals = -MAX_DX + all_actions[:, 0] * dx_step
+            expert_dy_vals = -MAX_DY + all_actions[:, 1] * dy_step
+            expert_yaw_vals = -MAX_DYAW + all_actions[:, 2] * yaw_step
+            pred_dx_vals = -MAX_DX + pred[:, 0] * dx_step
+            pred_dy_vals = -MAX_DY + pred[:, 1] * dy_step
+            pred_yaw_vals = -MAX_DYAW + pred[:, 2] * yaw_step
 
         fig, axes = plt.subplots(3, 2, figsize=(13, 11), constrained_layout=True)
         fig.suptitle(
@@ -526,7 +587,7 @@ def record_rollout_video(policy, dynamics_model, device, video_dir="bc_eval_vide
     import glob
     import shutil
 
-    args = build_env_args(dynamics_model, num_maps=1)
+    args = build_env_args(dynamics_model, num_maps=1, action_type=policy.action_type)
     args["env"]["map_dir"] = MAP_DIR
     args["env"]["control_mode"] = "control_sdc_only"
     args["env"]["termination_mode"] = 1
@@ -572,6 +633,8 @@ def record_rollout_video(policy, dynamics_model, device, video_dir="bc_eval_vide
             all_entropies.append(step_entropy)
 
             action_np = actions.cpu().numpy()
+            if policy.action_type == "continuous":
+                action_np = np.clip(action_np, -1, 1)
             if action_np.ndim == 1:
                 action_np = action_np[:, None]
 
@@ -641,13 +704,13 @@ def record_rollout_video(policy, dynamics_model, device, video_dir="bc_eval_vide
 # ---------------------------------------------------------------------------
 # Core training loop (called by both single-run and sweep agent)
 # ---------------------------------------------------------------------------
-def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = None):
+def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = None, action_type="discrete"):
     output_sizes = get_output_sizes(dynamics_model)
 
     run = wandb.init(
         project="delta_bc_corl_26",
         tags=["bc_policy", dynamics_model],
-        config={**TRAIN_DEFAULTS, "dynamics_model": dynamics_model, "output_sizes": output_sizes},
+        config={**TRAIN_DEFAULTS, "dynamics_model": dynamics_model, "output_sizes": output_sizes, "action_type": action_type},
     )
 
     # Apply CLI overrides to wandb config
@@ -673,20 +736,20 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
     )
 
     # Train env
-    args = build_env_args(dynamics_model, num_maps=num_maps)
+    args = build_env_args(dynamics_model, num_maps=num_maps, action_type=action_type)
     if hasattr(config, "map_dir") and config.map_dir is not None:
         args["env"]["map_dir"] = config.map_dir
 
     effective_map_dir = args["env"]["map_dir"]
     run.name = f"{dynamics_model}_{os.path.basename(effective_map_dir)}_{num_maps}maps"
-    checkpoint_path = f"{CHECKPOINT_PATH}/bc_{dynamics_model}_{num_maps}maps_{run.id}.pt"
+    checkpoint_path = f"{CHECKPOINT_PATH}/bc_{dynamics_model}_{num_maps}maps_{run.id}{'_gaussian' if action_type == 'continuous' else ''}.pt"
     checkpoint_save_frequency = 250
 
     env = load_env("puffer_drive", args)
     driver_env = env.driver_env
 
     # Validation env: same config but uses a held-out set of maps
-    val_args = build_env_args(dynamics_model, num_maps=10000)
+    val_args = build_env_args(dynamics_model, num_maps=10000, action_type=action_type)
     val_args["env"]["map_dir"] = "resources/drive/binaries/validation"
     val_env = load_env("puffer_drive", val_args)
     val_driver_env = val_env.driver_env
@@ -704,6 +767,7 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
         ego_dim=driver_env.ego_features,
         hidden_size=config.hidden_size,
         output_sizes=output_sizes,
+        action_type=action_type,
     ).to(device)
 
     param_count = sum(p.numel() for p in policy.parameters())
@@ -845,7 +909,7 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
             break
 
         # Hard floor on train loss (original safety-net criterion)
-        if avg_loss < 0.001:
+        if action_type == "discrete" and avg_loss < 0.001:
             print(f"Early stopping at epoch {epoch + 1}: train loss below threshold")
             break
 
@@ -909,6 +973,7 @@ def parse_args():
         ("multi", "Sequentially train one run per value in NUM_MAPS_SWEEP"),
     ]:
         p = sub.add_parser(name, help=help_text)
+        p.add_argument("--action-type", choices=["discrete", "continuous"], default="discrete")
         p.add_argument("--dynamics", choices=["classic", "delta_local"], default="delta_local")
         if name == "train":
             p.add_argument("--map-dir", type=str, default=None, help="Override map_dir")
@@ -929,6 +994,7 @@ if __name__ == "__main__":
     if args.mode == "train":
         train(
             dynamics_model=args.dynamics,
+            action_type=args.action_type,
             map_dir=args.map_dir,
             num_maps_override=args.num_maps,
         )
@@ -938,6 +1004,7 @@ if __name__ == "__main__":
             print(f"\n{'=' * 60}\nRun {i}/{len(NUM_MAPS_SWEEP)}: num_maps={n}\n{'=' * 60}")
             train(
                 dynamics_model=args.dynamics,
+                action_type=args.action_type,
                 map_dir=args.map_dir,
                 num_maps_override=n,
             )

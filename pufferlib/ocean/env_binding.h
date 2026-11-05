@@ -1038,8 +1038,8 @@ static char *unpack_str(PyObject *kwargs, char *key) {
 }
 
 static PyObject *vec_collect_expert_data(PyObject *self, PyObject *args) {
-    if (PyTuple_Size(args) != 3) {
-        PyErr_SetString(PyExc_TypeError, "collect_expert_data requires 3 arguments");
+    if (PyTuple_Size(args) != 3 && PyTuple_Size(args) != 4) {
+        PyErr_SetString(PyExc_TypeError, "collect_expert_data requires 3 or 4 arguments");
         return NULL;
     }
 
@@ -1074,6 +1074,33 @@ static PyObject *vec_collect_expert_data(PyObject *self, PyObject *args) {
         return NULL;
     }
 
+    int continuous = PyTuple_Size(args) == 4 ? PyObject_IsTrue(PyTuple_GetItem(args, 3)) : 0;
+    if (continuous < 0) return NULL;
+    if (continuous) {
+        int total_agents = 0;
+        for (int i = 0; i < vec->num_envs; i++) total_agents += vec->envs[i]->active_agent_count;
+        // The C collector always writes TRAJECTORY_LENGTH rows. Reject unsafe buffers.
+        int expected_obs = EGO_FEATURES + PARTNER_FEATURES * (MAX_AGENTS - 1) + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS;
+        for (int i = 0; i < vec->num_envs; i++) {
+            Env *env = vec->envs[i];
+            int dim = env->dynamics_model == DELTA_LOCAL ? 3 : 1;
+            int obs_dim = expected_obs + (env->dynamics_model == JERK ? EGO_FEATURES_JERK - EGO_FEATURES : 0);
+            if ((continuous && (env->dynamics_model != DELTA_LOCAL || env->action_type != 1)) ||
+                PyArray_DIM(expert_actions_discrete, 2) != dim || PyArray_DIM(expert_observations, 2) != obs_dim) {
+                PyErr_SetString(PyExc_ValueError, "Expert buffer schema or continuous delta_local mode mismatch");
+                return NULL;
+            }
+        }
+        if (PyArray_TYPE(expert_actions_discrete) != NPY_FLOAT32 || PyArray_TYPE(expert_observations) != NPY_FLOAT32 ||
+            !PyArray_ISCARRAY(expert_actions_discrete) || !PyArray_ISCARRAY(expert_observations) ||
+            PyArray_DIM(expert_actions_discrete, 0) != TRAJECTORY_LENGTH ||
+            PyArray_DIM(expert_observations, 0) != TRAJECTORY_LENGTH ||
+            PyArray_DIM(expert_actions_discrete, 1) != total_agents ||
+            PyArray_DIM(expert_observations, 1) != total_agents) {
+            PyErr_SetString(PyExc_ValueError, "Expert buffers must be writable contiguous float32 with matching trajectory/agent dimensions");
+            return NULL;
+        }
+    }
     int trajectory_length = PyArray_DIM(expert_actions_discrete, 0);
 
     // Process data for each vectorized environment
@@ -1101,7 +1128,23 @@ static PyObject *vec_collect_expert_data(PyObject *self, PyObject *args) {
             return NULL;
         }
 
+        int saved_init_steps = env->init_steps;
         c_collect_expert_data(env, env_actions_discrete, env_obs);
+        if (continuous) {
+            env->init_steps = saved_init_steps;
+            // Keep exactly the author's replay observations and ADE/static filtering.
+            // Read unquantized labels directly, not bin centers or post-step action buffers.
+            for (int t = 0; t < trajectory_length; t++) {
+                for (int a = 0; a < num_agents; a++) {
+                    Entity *agent = &env->entities[env->active_agent_indices[a]];
+                    float *out = &env_actions_discrete[(t * num_agents + a) * 3];
+                    if (out[0] == -1.0f) { out[0] = out[1] = out[2] = NAN; continue; }
+                    out[0] = agent->expert_delta_x[t] / DELTA_MAX_DX;
+                    out[1] = agent->expert_delta_y[t] / DELTA_MAX_DY;
+                    out[2] = agent->expert_delta_yaw[t] / DELTA_MAX_DYAW;
+                }
+            }
+        }
 
         // Copy results back to Python arrays
         for (int t = 0; t < trajectory_length; t++) {
