@@ -27,7 +27,7 @@ from .collection import DriveTransitions
 from .learner import build_fastdsac
 from .replay_adapter import DriveReplay
 from .settings import configuration as replay_configuration, learning_budget, beta_value
-from .settings import project_native, resolve_vector_units, native_inline
+from .settings import project_native, resolve_vector_units, native_inline, training_stop_step
 from .utils import mark_step
 
 
@@ -166,6 +166,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
         transitions = DriveTransitions(vecenv, device)
         args.num_envs = transitions.num_agents
         resolve_vector_units(args, config, args.num_envs)
+        stop_step = training_stop_step(args, config)
         config["fastdsac_effective"] = asdict(args)
         encoder_config = None
         recurrent = config["fastdsac_network"] in RECURRENT_NETWORKS
@@ -297,7 +298,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
         last_log_received, last_log_valid = received, valid_received
         if _profiler is not None:
             _profiler.start(device, directory, q_updates)
-        for collection_step, global_step in enumerate(range(start_step, args.total_timesteps)):
+        for collection_step, global_step in enumerate(range(start_step, stop_step)):
             mark_step()
             profile("eval", global_step)
             # Match native SPiCED recv/send batches. Each returned group is
@@ -396,7 +397,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                             actor_updates=actor_updates, history_rejected=history_rejected,
                             current_tokens=current_tokens, successor_tokens=successor_tokens,
                             empty_batches=empty_batches)
-            done = next_step == args.total_timesteps
+            done = next_step == stop_step
             due = lambda interval: _profiler is None and interval > 0 and (next_step % interval == 0 or done)
             evaluate_due, render_due = due(args.eval_interval), due(args.render_interval)
             checkpoint_due = _profiler is None and (due(args.save_interval) or done)

@@ -263,6 +263,29 @@ def learning_budget(spec, args, collection):
     return budget
 
 
+def training_stop_step(args, config):
+    """Separate the observation cutoff from the existing optimizer/PER horizon."""
+    slots = config.get("fastdsac_stop_agent_steps")
+    if slots is None:
+        return args.total_timesteps
+    if type(slots) is not int or slots <= 0:
+        raise ValueError("fastdsac_stop_agent_steps must be a positive integer")
+    if config.get("load_model_path") or config.get("load_id"):
+        raise ValueError("Early observation cutoff currently supports fresh training only")
+    if not config["fastdsac_platform_projection"]["requires_full_masks"]:
+        raise ValueError("Early agent-step cutoff requires full-mask platform budgeting")
+    stop = (slots + args.num_envs - 1) // args.num_envs
+    if stop > args.total_timesteps:
+        raise ValueError("Early cutoff exceeds the configured training horizon")
+    config["fastdsac_early_stop"] = {
+        "requested_agent_steps": slots,
+        "scheduled_agent_steps": stop * args.num_envs,
+        "schedule_horizon_agent_slots": args.total_timesteps * args.num_envs,
+        "stop_vector_step": stop,
+    }
+    return stop
+
+
 def beta_value(spec, received, total_agent_slots):
     if not spec["prioritized_replay"] or not spec["per_beta_enabled"]:
         return None

@@ -1874,6 +1874,8 @@ def load_config(env_name, config_dir=None):
                         help="New training defaults to ppo_proxy; loading preserves saved timeout semantics")
     parser.add_argument("--fastdsac-load-mode", choices=["weights", "resume"], default="weights",
                         help="Initialize weights or restore learner state with a fresh replay warmup")
+    parser.add_argument("--fastdsac-stop-agent-steps", type=int, default=None,
+                        help="End fresh training early without shortening beta/LR schedule horizons")
     parser.add_argument("--fastdsac-eval-mode", choices=["stochastic", "mean"], default="stochastic")
     parser.add_argument("--fastdsac-config", type=str, default=None, help="Optional native JSON override; otherwise read the project FastDSAC INI section")
     parser.add_argument("--fastdsac-per-config", type=str, default=None,
