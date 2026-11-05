@@ -14,6 +14,9 @@ import swanlab
 import json
 import tempfile
 import shutil
+import random
+from uuid import uuid4
+from pathlib import Path
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -726,8 +729,16 @@ def record_rollout_video(policy, dynamics_model, device, video_dir="bc_eval_vide
 # ---------------------------------------------------------------------------
 # Core training loop (called by both single-run and sweep agent)
 # ---------------------------------------------------------------------------
-def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = None, action_type="discrete"):
+def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = None,
+          action_type="discrete", learning_rate=None, seed=None, run_name=None):
     output_sizes = get_output_sizes(dynamics_model)
+    if seed is not None:
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+        _cumulative_unique_hashes.clear()
 
     global _log_step
     _log_step = 0
@@ -737,9 +748,14 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
         run_config["num_maps"] = num_maps_override
     if map_dir is not None:
         run_config["map_dir"] = map_dir
+    if learning_rate is not None:
+        run_config["learning_rate"] = learning_rate
+    if seed is not None:
+        run_config["seed"] = seed
     run = swanlab.init(
+        id=uuid4().hex[:21] if seed is not None else None,
         project="delta_bc_corl_26",
-        experiment_name=f"{dynamics_model}_{os.path.basename(run_config.get('map_dir', MAP_DIR))}_{run_config['num_maps']}maps",
+        experiment_name=run_name or f"{dynamics_model}_{os.path.basename(run_config.get('map_dir', MAP_DIR))}_{run_config['num_maps']}maps",
         tags=["bc_policy", dynamics_model],
         config=run_config,
     )
@@ -761,6 +777,8 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
 
     # Train env
     args = build_env_args(dynamics_model, num_maps=num_maps, action_type=action_type)
+    if seed is not None:
+        args["vec"]["seed"] = seed
     if hasattr(config, "map_dir") and config.map_dir is not None:
         args["env"]["map_dir"] = config.map_dir
 
@@ -773,6 +791,8 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
 
     # Validation env: same config but uses a held-out set of maps
     val_args = build_env_args(dynamics_model, num_maps=10000, action_type=action_type)
+    if seed is not None:
+        val_args["vec"]["seed"] = seed
     val_args["env"]["map_dir"] = "resources/drive/binaries/validation"
     val_env = load_env("puffer_drive", val_args)
     val_driver_env = val_env.driver_env
@@ -780,6 +800,11 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}")
 
+    if seed is not None:
+        # Reset immediately before model initialization, independent of logger/env setup.
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
     policy = BCPolicy(
         obs_dim=driver_env.num_obs,
         input_size=config.input_size,
@@ -996,6 +1021,38 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
     env.close()
     val_env.close()
     swanlab.finish()
+    return {"run_id": run.id, "learning_rate": lr, "seed": seed,
+            "best_val_loss": float(best_val_loss),
+            "best_checkpoint": checkpoint_path[:-3] + "_best.pt" if action_type == "continuous" else checkpoint_path,
+            "final_val_loss": float(last_val_loss)}
+
+
+def learning_rate_trials(low, high, trials, seed):
+    if not 0 < low <= 3e-5 <= 1e-4 <= high or trials < 2:
+        raise ValueError("Range must contain 3e-5 and 1e-4, with at least two trials")
+    rng = np.random.default_rng(seed)
+    # Cover the full log range instead of clustering a small random budget at one end.
+    edges = np.linspace(np.log(low), np.log(high), trials - 1)
+    return [1e-4, 3e-5] + np.exp(rng.uniform(edges[:-1], edges[1:])).tolist()
+
+
+def lr_sweep(args):
+    rates = learning_rate_trials(args.lr_min, args.lr_max, args.trials, args.seed)
+    output = Path(args.output)
+    output.mkdir(parents=True, exist_ok=False)
+    results = {"seed": args.seed, "lr_min": args.lr_min, "lr_max": args.lr_max,
+               "learning_rates": rates, "trials": [], "selection": "minimum_best_validation_nll"}
+    result_path = output / "results.json"
+    result_path.write_text(json.dumps(results, indent=2))
+    for i, lr in enumerate(rates, 1):
+        name = f"anchor30-lr-{output.name}-trial{i:02d}-lr{lr:.6g}-seed{args.seed}"
+        print(f"Learning-rate trial {i}/{len(rates)}: {lr:.12g}", flush=True)
+        result = train("delta_local", map_dir=args.map_dir, num_maps_override=200,
+                       action_type="continuous", learning_rate=lr, seed=args.seed, run_name=name)
+        results["trials"].append(result)
+        results["best"] = min(results["trials"], key=lambda row: row["best_val_loss"])
+        result_path.write_text(json.dumps(results, indent=2))
+    print("Best tested learning rate and anchor:", json.dumps(results["best"], indent=2), flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1016,9 +1073,18 @@ def parse_args():
             p.add_argument("--map-dir", type=str, default=None, help="Override map_dir")
             p.add_argument("--num-maps", type=int, default=None, help="Override num_maps")
             p.add_argument("--val-patience", type=int, default=None, help="Override val_patience")
+            p.add_argument("--learning-rate", type=float, default=None)
+            p.add_argument("--seed", type=int, default=None)
         if name == "multi":
             p.add_argument("--map-dir", type=str, default=None, help="Override map_dir for all runs")
 
+    p = sub.add_parser("lr-sweep", help="Sequential anchor30 learning-rate trials; all other settings fixed")
+    p.add_argument("--lr-min", type=float, default=1e-5)
+    p.add_argument("--lr-max", type=float, default=3e-4)
+    p.add_argument("--trials", type=int, default=6)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--map-dir", default=None)
+    p.add_argument("--output", required=True, help="New directory for the trial plan and best result")
     return parser.parse_args()
 
 
@@ -1028,12 +1094,17 @@ if __name__ == "__main__":
     args = parse_args()
     sys.argv = sys.argv[:1]  # strip before load_config sees them
 
-    if args.mode == "train":
+    if args.mode == "lr-sweep":
+        lr_sweep(args)
+
+    elif args.mode == "train":
         train(
             dynamics_model=args.dynamics,
             action_type=args.action_type,
             map_dir=args.map_dir,
             num_maps_override=args.num_maps,
+            learning_rate=args.learning_rate,
+            seed=args.seed,
         )
 
     elif args.mode == "multi":
