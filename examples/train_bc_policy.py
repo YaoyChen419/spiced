@@ -15,7 +15,6 @@ import json
 import tempfile
 import shutil
 import random
-from uuid import uuid4
 from pathlib import Path
 import torch
 import torch.nn as nn
@@ -730,7 +729,8 @@ def record_rollout_video(policy, dynamics_model, device, video_dir="bc_eval_vide
 # Core training loop (called by both single-run and sweep agent)
 # ---------------------------------------------------------------------------
 def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = None,
-          action_type="discrete", learning_rate=None, seed=None, run_name=None):
+          action_type="discrete", learning_rate=None, seed=None, run_name=None,
+          batch_size=None, epochs=None, val_patience=None, eval_frequency=None):
     output_sizes = get_output_sizes(dynamics_model)
     if seed is not None:
         random.seed(seed)
@@ -750,10 +750,15 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
         run_config["map_dir"] = map_dir
     if learning_rate is not None:
         run_config["learning_rate"] = learning_rate
+    for key, value in (("batch_size", batch_size), ("epochs", epochs),
+                       ("val_patience", val_patience), ("eval_frequency", eval_frequency)):
+        if value is not None:
+            if value <= 0:
+                raise ValueError(f"{key} must be positive")
+            run_config[key] = value
     if seed is not None:
         run_config["seed"] = seed
     run = swanlab.init(
-        id=uuid4().hex[:21] if seed is not None else None,
         project="delta_bc_corl_26",
         experiment_name=run_name or f"{dynamics_model}_{os.path.basename(run_config.get('map_dir', MAP_DIR))}_{run_config['num_maps']}maps",
         tags=["bc_policy", dynamics_model],
@@ -784,6 +789,7 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
 
     effective_map_dir = args["env"]["map_dir"]
     checkpoint_path = f"{CHECKPOINT_PATH}/bc_{dynamics_model}_{num_maps}maps_{run.id}{'_gaussian' if action_type == 'continuous' else ''}.pt"
+    best_checkpoint = checkpoint_path[:-3] + "_best.pt"
     checkpoint_save_frequency = 250
 
     env = load_env("puffer_drive", args)
@@ -916,15 +922,12 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
             if last_val_loss < best_val_loss:
                 best_val_loss = last_val_loss
                 val_patience_counter = 0
-                if action_type == "continuous":
-                    # Keep the author's final checkpoint; retain the best Gaussian anchor separately.
-                    best_checkpoint = checkpoint_path[:-3] + "_best.pt"
-                    save_checkpoint(best_checkpoint, policy, {
-                        "num_maps": num_maps, "epoch": epoch + 1,
-                        "train_accuracy": last_train_accuracy, "train_loss": last_train_loss,
-                        "val_accuracy": last_val_accuracy, "val_loss": last_val_loss,
-                    })
-                    print(f"  [best Gaussian anchor] epoch {epoch + 1} -> {best_checkpoint}")
+                save_checkpoint(best_checkpoint, policy, {
+                    "num_maps": num_maps, "epoch": epoch + 1,
+                    "train_accuracy": last_train_accuracy, "train_loss": last_train_loss,
+                    "val_accuracy": last_val_accuracy, "val_loss": last_val_loss,
+                })
+                print(f"  [best anchor] epoch {epoch + 1} -> {best_checkpoint}")
             else:
                 val_patience_counter += 1
 
@@ -979,6 +982,7 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
     # Save checkpoint: weights + performance metrics
     # ------------------------------------------------------------------
     checkpoint_metrics = {
+        "epoch": epoch + 1,
         "num_maps": num_maps,
         "val_accuracy": last_val_accuracy,
         "train_accuracy": last_train_accuracy,
@@ -986,10 +990,16 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
         "val_loss": last_val_loss,
     }
 
+    if last_val_loss < best_val_loss:
+        best_val_loss = last_val_loss
+        save_checkpoint(best_checkpoint, policy, checkpoint_metrics)
+    if not os.path.isfile(best_checkpoint):
+        raise RuntimeError("No finite validation loss produced a best checkpoint")
     save_checkpoint(checkpoint_path, policy, checkpoint_metrics)
     # Public SwanLab has no model-file upload API. Preserve the checkpoint in
     # both its original location and the local experiment directory.
-    shutil.copy2(checkpoint_path, os.path.join(str(run.dir), os.path.basename(checkpoint_path)))
+    for saved_path in (checkpoint_path, best_checkpoint):
+        shutil.copy2(saved_path, os.path.join(str(run.dir), os.path.basename(saved_path)))
     print(
         f"Saved final checkpoint: {checkpoint_path}\n"
         f"  num_maps={num_maps}  val_acc={last_val_accuracy:.4f}  val_loss={last_val_loss:.4f}  "
@@ -1073,6 +1083,9 @@ def parse_args():
             p.add_argument("--map-dir", type=str, default=None, help="Override map_dir")
             p.add_argument("--num-maps", type=int, default=None, help="Override num_maps")
             p.add_argument("--val-patience", type=int, default=None, help="Override val_patience")
+            p.add_argument("--batch-size", type=int, default=None)
+            p.add_argument("--epochs", type=int, default=None)
+            p.add_argument("--eval-frequency", type=int, default=None)
             p.add_argument("--learning-rate", type=float, default=None)
             p.add_argument("--seed", type=int, default=None)
         if name == "multi":
@@ -1105,6 +1118,10 @@ if __name__ == "__main__":
             num_maps_override=args.num_maps,
             learning_rate=args.learning_rate,
             seed=args.seed,
+            batch_size=args.batch_size,
+            epochs=args.epochs,
+            val_patience=args.val_patience,
+            eval_frequency=args.eval_frequency,
         )
 
     elif args.mode == "multi":
