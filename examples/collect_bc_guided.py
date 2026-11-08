@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -148,6 +149,9 @@ def main():
     parser.add_argument("--heading-tolerance", type=float, default=0.0001)
     parser.add_argument("--output", type=Path, required=True, help="New audit directory; never overwritten")
     args = parser.parse_args()
+    # As in train_bc_policy.main: load_config parses process-wide sys.argv.
+    # Collector flags must not leak into the underlying RL config parser.
+    sys.argv = sys.argv[:1]
     if not 1 <= args.maps <= args.training_pool or args.candidates < 2:
         parser.error("Require 1 <= maps <= training-pool and candidates >= 2")
     if not all(np.isfinite(v) and v > 0 for v in (args.position_tolerance, args.heading_tolerance)):
