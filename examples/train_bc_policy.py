@@ -76,6 +76,7 @@ NUM_MAPS_SWEEP = [67, 200, 1200, 12_000]  # 10 min, 30 min, 3 hr, 30 hr
 
 TRAIN_DEFAULTS = {
     "learning_rate": 1e-4,
+    "log_std_min": -5.0,
     "input_size": 128,
     "hidden_size": 512,
     "batch_size": 2048,
@@ -102,9 +103,14 @@ class BCPolicy(nn.Module):
         hidden_size,
         output_sizes,
         action_type="discrete",
+        log_std_min=-5.0,
     ):
         super().__init__()
 
+        if not np.isfinite(log_std_min) or log_std_min >= 0.4:
+            raise ValueError("log_std_min must be finite and below 0.4")
+        self.log_std_min = float(log_std_min)
+        self.log_std_max = 0.4
         self.action_type = action_type
         self.num_heads = 3 if action_type == "continuous" else len(output_sizes)
         self.hidden_size = hidden_size
@@ -176,7 +182,7 @@ class BCPolicy(nn.Module):
         hidden = self.encode_observations(obs.float())
         if self.action_type == "continuous":
             mu = self.mu(hidden).clamp(-1, 1)
-            std = self.log_std(hidden).clamp(-5, 0.4).exp()
+            std = self.log_std(hidden).clamp(self.log_std_min, self.log_std_max).exp()
             return [Normal(mu[:, i], std[:, i]) for i in range(3)]
         return [Categorical(logits=head(hidden)) for head in self.heads]
 
@@ -240,7 +246,7 @@ def save_checkpoint(path: str, policy: BCPolicy, metrics: dict):
     if policy.action_type == "continuous":
         checkpoint["action_type"] = "continuous"
         checkpoint["action_schema"] = "delta_local_normalized_3.5_0.1_pi_over_6"
-        checkpoint["log_std_bounds"] = [-5.0, 0.4]
+        checkpoint["log_std_bounds"] = [policy.log_std_min, policy.log_std_max]
         checkpoint["expert_action_clipped"] = True
         checkpoint["valid_transition_pairs"] = True
     torch.save(checkpoint, path)
@@ -291,6 +297,12 @@ def load_bc_policy(
 
     if raw.get("action_type", "discrete") != action_type:
         raise ValueError("BC checkpoint action_type differs from requested policy")
+    if action_type == "continuous":
+        bounds = raw.get("log_std_bounds", [-5.0, 0.4])
+        if (not isinstance(bounds, (list, tuple)) or len(bounds) != 2
+                or not all(np.isfinite(value) for value in bounds) or bounds[0] >= bounds[1]):
+            raise ValueError("Invalid BC checkpoint log_std_bounds")
+        policy.log_std_min, policy.log_std_max = map(float, bounds)
     if isinstance(raw, dict) and "model_state_dict" in raw:
         # New format
         policy.load_state_dict(raw["model_state_dict"])
@@ -732,7 +744,7 @@ def record_rollout_video(policy, dynamics_model, device, video_dir="bc_eval_vide
 def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = None,
           action_type="discrete", learning_rate=None, seed=None, run_name=None,
           batch_size=None, epochs=None, val_patience=None, eval_frequency=None,
-          samples_per_epoch=None):
+          samples_per_epoch=None, log_std_min=None):
     output_sizes = get_output_sizes(dynamics_model)
     if seed is not None:
         random.seed(seed)
@@ -763,6 +775,10 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
         if samples_per_epoch <= 0 or samples_per_epoch % effective_batch:
             raise ValueError("samples_per_epoch must be positive and divisible by batch_size")
         run_config["samples_per_epoch"] = samples_per_epoch
+    if log_std_min is not None:
+        if not np.isfinite(log_std_min) or log_std_min >= 0.4:
+            raise ValueError("log_std_min must be finite and below 0.4")
+        run_config["log_std_min"] = log_std_min
     if seed is not None:
         run_config["seed"] = seed
     run = swanlab.init(
@@ -829,6 +845,7 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
         hidden_size=config.hidden_size,
         output_sizes=output_sizes,
         action_type=action_type,
+        log_std_min=config.log_std_min,
     ).to(device)
 
     param_count = sum(p.numel() for p in policy.parameters())
@@ -1142,6 +1159,8 @@ def parse_args():
             p.add_argument("--num-maps", type=int, default=None, help="Override num_maps")
             p.add_argument("--val-patience", type=int, default=None, help="Override val_patience")
             p.add_argument("--samples-per-epoch", type=int, default=None)
+            p.add_argument("--log-std-min", type=float, default=None)
+            p.add_argument("--run-name", default=None)
             p.add_argument("--batch-size", type=int, default=None)
             p.add_argument("--epochs", type=int, default=None)
             p.add_argument("--eval-frequency", type=int, default=None)
@@ -1195,6 +1214,8 @@ if __name__ == "__main__":
             val_patience=args.val_patience,
             eval_frequency=args.eval_frequency,
             samples_per_epoch=args.samples_per_epoch,
+            log_std_min=args.log_std_min,
+            run_name=args.run_name,
         )
 
     elif args.mode == "multi":
