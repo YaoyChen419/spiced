@@ -54,3 +54,25 @@ identity mapping. KL reduction still uses original draw weights and masks.
 The optimization passed CPU output/loss/gradient parity checks and a real-anchor
 CPU learner update. Its GPU throughput benefit remains unmeasured; different GEMM
 batch sizes can produce normal floating-point rounding differences.
+
+## Lambda-only search
+
+`configs/fastdsac/anchor_lambda_sweep.json` searches `fastdsac.anchor_lambda`
+with Protein and log-space coordinates, minimizing `eval/hr_mean_did_collide`.
+The range is 1e-6 to 3e-3, centered on 1e-4. The first trial uses the center;
+later suggestions depend on observed results. A finite trial count does not
+guarantee boundary coverage. Zero is excluded from logarithms; the historical
+no-anchor run supplies an external reference.
+
+The author's PPO Drive configuration uses `env.lambda_value`, `log_normal`,
+min 1e-4, mean 0.015, max 0.15. PPO sums categorical head KL on rollout states;
+this branch sums diagonal Gaussian KL on replay states. Equal lambda values do
+not imply equal regularization strength. The narrower, weaker range here is an
+experimental response to the observed 0.075 and 0.0075 runs, not an author default.
+
+Use the existing sweep entry point with explicit `--max-runs 4` and
+`--train.total-timesteps 200000000`, the chosen native training parameters and
+anchor path. Omit `--fastdsac.anchor-lambda` so the searcher owns that field.
+Temperature adaptation remains unchanged. Collision is the search objective;
+training progress and final SP/HR scores must still be reviewed to reject stalled
+policies. The sweep tests simulate training to check configuration semantics only.

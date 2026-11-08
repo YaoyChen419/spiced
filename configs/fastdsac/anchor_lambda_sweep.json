@@ -1,0 +1,17 @@
+{
+  "sweep": {
+    "method": "Protein",
+    "metric": "eval/hr_mean_did_collide",
+    "goal": "minimize",
+    "downsample": 0,
+    "fastdsac": {
+      "anchor_lambda": {
+        "distribution": "log_normal",
+        "min": 0.000001,
+        "max": 0.003,
+        "mean": 0.0001,
+        "scale": "auto"
+      }
+    }
+  }
+}
