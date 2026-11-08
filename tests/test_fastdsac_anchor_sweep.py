@@ -39,7 +39,7 @@ def test_anchor_lambda_sweep_preserves_other_settings():
     expected, _, _, _ = _configuration('puffer_drive', args)
     space = json.loads(Path('configs/fastdsac/anchor_lambda_sweep.json').read_text())['sweep']
     assert tools._space_paths(space) == ['fastdsac.anchor_lambda']
-    assert (space['metric'], space['goal']) == ('eval/hr_mean_did_collide', 'minimize')
+    assert (space['metric'], space['goal']) == ('eval/sp_score', 'maximize')
     suggestions = []
 
     def train(env_name, args):
@@ -54,7 +54,7 @@ def test_anchor_lambda_sweep_preserves_other_settings():
         resolve_vector_units(native, config, 8192)
         assert native.total_timesteps * 8192 == 200007680
         suggestions.append(native.anchor_lambda)
-        return [{'eval/hr_mean_did_collide': 0.1 + native.anchor_lambda,
+        return [{'eval/sp_score': 0.9 - native.anchor_lambda,
                  'uptime': 100., 'agent_steps': 200007680,
                  'fastdsac/vector_steps': native.total_timesteps}]
 

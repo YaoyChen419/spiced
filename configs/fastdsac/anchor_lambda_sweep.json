@@ -1,8 +1,8 @@
 {
   "sweep": {
     "method": "Protein",
-    "metric": "eval/hr_mean_did_collide",
-    "goal": "minimize",
+    "metric": "eval/sp_score",
+    "goal": "maximize",
     "downsample": 0,
     "fastdsac": {
       "anchor_lambda": {

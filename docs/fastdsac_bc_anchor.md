@@ -58,7 +58,7 @@ batch sizes can produce normal floating-point rounding differences.
 ## Lambda-only search
 
 `configs/fastdsac/anchor_lambda_sweep.json` searches `fastdsac.anchor_lambda`
-with Protein and log-space coordinates, minimizing `eval/hr_mean_did_collide`.
+with Protein and log-space coordinates, maximizing `eval/sp_score`.
 The range is 1e-6 to 3e-3, centered on 1e-4. The first trial uses the center;
 later suggestions depend on observed results. A finite trial count does not
 guarantee boundary coverage. Zero is excluded from logarithms; the historical
@@ -73,6 +73,6 @@ experimental response to the observed 0.075 and 0.0075 runs, not an author defau
 Use the existing sweep entry point with explicit `--max-runs 4` and
 `--train.total-timesteps 200000000`, the chosen native training parameters and
 anchor path. Omit `--fastdsac.anchor-lambda` so the searcher owns that field.
-Temperature adaptation remains unchanged. Collision is the search objective;
-training progress and final SP/HR scores must still be reviewed to reject stalled
-policies. The sweep tests simulate training to check configuration semantics only.
+Temperature adaptation remains unchanged. Final SP score is the search objective;
+training progress, HR score and collision must still be reviewed alongside it.
+The sweep tests simulate training to check configuration semantics only.
