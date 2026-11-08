@@ -1,0 +1,48 @@
+# Frozen BC anchor integration
+
+This branch extends fastdsac-shared with an optional frozen continuous BC anchor.
+Candidate experiment names are historical identifiers, not supported algorithm versions or defaults.
+
+## Parameter entry
+
+Use the existing `python -m pufferlib.pufferl train puffer_drive` entry point.
+Pass native training parameters using `--fastdsac-config /path/to/experiment.json`
+and/or existing native flags such as `--fastdsac.actor-learning-rate`.
+Native CLI fields override JSON values. Explicit platform/native overlaps are rejected.
+
+Enable regularization with `--fastdsac.anchor-path /path/to/continuous_bc.pt`
+and `--fastdsac.anchor-lambda 0.075`. The coefficient defaults to zero.
+Set the budget explicitly with `--train.total-timesteps 200000000`.
+When using constant actor/critic learning rates, pass matching start and end rates.
+
+The historical candidate configurations below are observations, not defaults.
+All four used weight decay 0.131730523158611, PER alpha/beta0 0.4/0.4,
+buffer depth 128, nominal Q UTD 4, gradient clipping 1, training seed 42,
+and evaluation map seed 1. Actor/critic end rates equal their start rates.
+
+| Historical run | Actor LR | Critic LR | Tau | Log std init | Final eval SP | Final eval HR | HR collision |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| base006-tau trial-001 | 9.777162168810082e-5 | 0.002712125221249977 | 0.1240300366861746 | -2.117935711382161 | 0.955356 | 0.833667 | 0.148297 |
+| base006-lr trial-003 | 9.102703266240237e-5 | 0.002098244363096211 | 0.1 | -2.117935711382161 | 0.964578 | 0.890244 | 0.095528 |
+| base006-tau012403-logstd trial-004 | 9.777162168810082e-5 | 0.002712125221249977 | 0.1240300366861746 | -1.826132413254773 | 0.941043 | 0.887734 | 0.091476 |
+| base006-tau012403-logstd trial-002 | 9.777162168810082e-5 | 0.002712125221249977 | 0.1240300366861746 | -1.783410493665942 | 0.951751 | 0.852459 | 0.127049 |
+
+The first candidate rose earliest. LR trial-003 had the best final SP/HR among these candidates.
+Log-std trial-004 had the lowest HR collision metric but rose later.
+Each observation is from one 200M run.
+
+## Semantics and validation scope
+
+The loss adds lambda times KL(BC || Actor) on raw current replay observations,
+summing the action dimensions and preserving replay weights and learning masks.
+BC remains frozen. Shared memory remains critic-owned. Loading BC preserves the
+CPU initialization RNG, restores checkpoint standard-deviation bounds, and records
+the anchor hash and regularization in RL checkpoints.
+
+Standard evaluation map selection uses seed 1. Policy RNG uses the training seed,
+and environment reset uses seed 0. WOSAC retains its separate protocol.
+
+CPU contract tests and a real-checkpoint CUDA/BF16/default-compile short update
+passed. The GPU check used a smaller replay batch and does not establish full-batch
+server throughput or learning quality. Continuous Gaussian KL on replay states is
+the FastDSAC adaptation of the author's categorical on-policy PPO regularization.
