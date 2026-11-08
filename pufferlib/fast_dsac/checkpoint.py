@@ -75,6 +75,7 @@ def save_checkpoint(path, learner, config, env, next_step, counters, *, collecti
     obs, act = env.single_observation_space, env.single_action_space
     modules, optimizers, schedulers = state_names(learner.model_spec["architecture"])
     state = {
+        "anchor": copy.deepcopy(config.get("fastdsac_anchor")),
         "algorithm": "fastdsac", "schema_version": schema_version(learner.model_spec["architecture"]),
         "replay_spec": copy.deepcopy(config["fastdsac_replay_spec"]),
         "collection_spec": copy.deepcopy(config["fastdsac_collection_spec"]),
@@ -145,6 +146,9 @@ def restore_checkpoint(checkpoint, learner, config, env, mode):
     if checkpoint_collection_spec(checkpoint) != config["fastdsac_collection_spec"]:
         raise ValueError("Checkpoint timeout or memory collection settings differ from this run")
     current, saved = asdict(learner.args), checkpoint["args"]
+    if mode == "resume" and checkpoint.get("anchor") is not None:
+        if checkpoint["anchor"] != config.get("fastdsac_anchor"):
+            raise ValueError("Resume requires identical BC anchor identity and regularization")
     # Weights initialization may change the run budget, but never the network definition.
     keys = {"actor_hidden_dim", "critic_hidden_dim", "obs_normalization",
             "std_min", "std_max", "log_std_init", "v_min", "v_max"}
@@ -158,6 +162,7 @@ def restore_checkpoint(checkpoint, learner, config, env, mode):
                                "project", "exp_name", "eval_interval", "render_interval", "save_interval"}
         if config["env"] != checkpoint["full_args"]["env"]:
             raise ValueError("Learner resume requires the same SPiCED environment configuration")
+    keys -= {"anchor_path", "anchor_lambda"}
     mismatches = [key for key in sorted(keys) if current[key] != saved[key]]
     if mismatches:
         raise ValueError(f"Checkpoint configuration differs: {mismatches}")

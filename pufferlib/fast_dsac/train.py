@@ -211,8 +211,11 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                     29 + (16 if replay_config["per_alpha"] > 0 else 8)) + args.num_envs * 32 + 4)
         print(json.dumps({key: config[key] for key in
                           ("fastdsac_requested", "fastdsac_effective", "fastdsac_model_spec", "fastdsac_replay_spec", "fastdsac_platform_projection", "fastdsac_interface", "env", "vec")}, indent=2))
+        from .anchor import load_anchor
+        anchor, anchor_spec = load_anchor(args, vecenv.driver_env, device)
+        config["fastdsac_anchor"] = anchor_spec
         learner = build_fastdsac(args, transitions.n_obs, transitions.n_act, device,
-                                 encoder_config=encoder_config, recurrent=recurrent, memory_config=rnn_config, shared=shared)
+                                 encoder_config=encoder_config, recurrent=recurrent, memory_config=rnn_config, shared=shared, anchor=anchor)
         collector = None
         per_kwargs = ({"alpha": replay_config["per_alpha"], "eps": replay_config["per_eps"],
                        "length": replay_config["per_sequence_length"]} if use_per else {})

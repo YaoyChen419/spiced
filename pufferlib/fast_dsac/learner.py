@@ -27,7 +27,7 @@ class IdentityWithUpdate(nn.Identity):
         return x
 
 
-def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=None, *, encoder_config=None, recurrent=False, memory_config=None, shared=False):
+def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=None, *, encoder_config=None, recurrent=False, memory_config=None, shared=False, anchor=None):
     """Construct native networks and updates without creating an environment/replay.
 
     ``args.num_envs`` and the device flags must describe the caller's vector setup.
@@ -36,6 +36,8 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
     """
     if recurrent and (encoder_config is None or args.num_steps != 1 or args.reward_normalization):
         raise ValueError("Recurrent FastDSAC requires Drive, one-step replay and reward_normalization=False")
+    if args.anchor_lambda > 0 and anchor is None:
+        raise ValueError("Enabled BC regularization requires a frozen anchor")
     if shared and not recurrent:
         raise ValueError("Shared FastDSAC requires recurrent=True")
     network = model_spec(args, n_obs, encoder_config, recurrent=recurrent, memory_config=memory_config)
@@ -384,7 +386,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         return logs_dict
 
 
-    def update_pol(data, logs_dict, history=None, inputs=None, prepared=None):
+    def update_pol(data, logs_dict, history=None, inputs=None, prepared=None, anchor_target=None):
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
         ):
@@ -399,10 +401,22 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 # Rebuild after the Q step; only Critic trains the shared memory.
                 with torch.no_grad():
                     features, inverse = shared_features(shared_model.memory, history, inputs, unique=True)
-                new_actions, new_log_prob = sample_actor(actor, _actor_parameters(actor, features), inverse)
+                parameters = _actor_parameters(actor, features)
+                new_actions, new_log_prob = sample_actor(actor, parameters, inverse)
+                if anchor_target is not None:
+                    parameters = tuple(p[inverse] for p in parameters)
             elif prepared is not None:
+                if anchor_target is not None:
+                    parameters = prepared.current
+                    if inputs is not None:
+                        parameters = tuple(p[inputs.batch.learning_inverse] for p in parameters)
                 new_actions, new_log_prob = sample_actor(
                     actor, prepared.current, None if inputs is None else inputs.batch.learning_inverse)
+            elif anchor_target is not None:
+                features = (actor.net(data["observations"]) if history is None else
+                            actor.memory.sequence(history.current_history)[history.current_indices])
+                parameters = _actor_parameters(actor, features)
+                new_actions, new_log_prob = sample_actor(actor, parameters)
             elif history is None:
                 new_actions, new_log_prob = actor(data["observations"])
             else:
@@ -425,6 +439,16 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 qf_value = (qf1_value + qf2_value) / 2.0
             actor_loss = replay_mean(-qf_value + log_alpha.exp().detach() * new_log_prob, per_weights, learning_mask)
             alpha_loss = -log_alpha * replay_mean(new_log_prob.detach() + target_entropy, per_weights, learning_mask)
+            if anchor_target is not None:
+                from .anchor import kl_anchor
+                with autocast(device_type=amp_device_type, enabled=False):
+                    raw_kl = replay_mean(kl_anchor(parameters, anchor_target), per_weights, learning_mask)
+                logs_dict["anchor/base_actor_loss"] = actor_loss.detach()
+                logs_dict["anchor/raw_kl"] = raw_kl.detach()
+                logs_dict["anchor/weighted_kl"] = (args.anchor_lambda * raw_kl).detach()
+                logs_dict["anchor/lambda"] = raw_kl.new_tensor(args.anchor_lambda)
+                actor_loss = actor_loss + args.anchor_lambda * raw_kl
+                logs_dict["anchor/total_actor_loss"] = actor_loss.detach()
             total_loss = actor_loss + alpha_loss
             entropy = replay_mean(-new_log_prob, mask=learning_mask)
         if shared:
@@ -455,7 +479,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         scaler.step(alpha_optimizer)
         scaler.update()
         logs_dict["actor_grad_norm"] = actor_grad_norm.detach()
-        logs_dict["actor_loss"] = actor_loss.detach()
+        logs_dict["actor_loss"] = (logs_dict["anchor/base_actor_loss"] if anchor_target is not None else actor_loss.detach())
         logs_dict["entropy"] = entropy.detach()
         logs_dict["alpha_grad_norm"] = alpha_grad_norm.detach()
         logs_dict["alpha_loss"] = alpha_loss.detach()
@@ -518,6 +542,14 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             data = prioritized.data
         if logs_dict is None:
             logs_dict = TensorDict()
+        anchor_target = None
+        actor_due = (update_index % args.policy_frequency == 1 if args.num_updates > 1
+                     else global_step % args.policy_frequency == 0)
+        if args.anchor_lambda > 0 and actor_due:
+            from .anchor import current_raw, anchor_parameters
+            mask = None if prioritized is None else prioritized.learning_mask
+            raw = current_raw(history, prioritized, data)
+            anchor_target = anchor_parameters(anchor, raw, mask)
         if prioritized is None or not recurrent:
             data["observations"] = normalize_obs(data["observations"])
             data["next"]["observations"] = normalize_obs(
@@ -532,8 +564,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             )
         raw_rewards = data["next"]["rewards"]
         data["next"]["rewards"] = normalize_reward(raw_rewards)
-        update_actor = (update_index % args.policy_frequency == 1 if args.num_updates > 1
-                        else global_step % args.policy_frequency == 0)
+        update_actor = actor_due
         inputs = prepared = None
         if prioritized is not None:
             inputs = per_inputs(prioritized, data, update_actor, args.obs_normalization)
@@ -565,7 +596,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             try:
                 for parameter in parameters:
                     parameter.requires_grad_(False)
-                logs_dict = update_pol(data, logs_dict, history, inputs, prepared)
+                logs_dict = update_pol(data, logs_dict, history, inputs, prepared, anchor_target)
                 if graph_metrics:
                     logs_dict = logs_dict.clone()
             finally:

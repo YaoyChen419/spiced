@@ -37,6 +37,10 @@ class BaseArgs:
     actor_learning_rate_end: float = 3e-4
     weight_decay: float = 0.1
 
+    # Frozen BC anchor (disabled without loading at zero).
+    anchor_path: str = ""
+    anchor_lambda: float = 0.0
+
     # Actor
     std_min: float = 0.001
     std_max: float = 0.4

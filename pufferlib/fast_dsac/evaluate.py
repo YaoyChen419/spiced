@@ -91,8 +91,10 @@ def _evaluate(request, output_dir):
     if config["eval"]["backend"] != "PufferEnv":
         raise ValueError("SPiCED per-scene evaluation currently requires the PufferEnv backend")
     # vector.make(PufferEnv) forwards env_kwargs, but does not forward its seed argument.
-    config["env"]["seed"] = native["seed"]
-    config["vec"]["seed"] = native["seed"]
+    # Match the author's default Drive constructor seed for standard evaluation.
+    # This controls map selection, independently of policy RNG and reset(seed=0).
+    config["env"]["seed"] = 1
+    config["vec"]["seed"] = 1
     config["eval"]["render_human_replay_eval"] &= request["render"]
     config["eval"]["render_self_play_eval"] &= request["render"]
     metrics = {}
@@ -106,7 +108,7 @@ def _evaluate(request, output_dir):
                 continue
             render = config["eval"]["render_" + mode + "_eval"]
             _workdir(output_dir / mode, request["root"], render)
-            env_config["vec"]["seed"] = native["seed"]
+            env_config["vec"]["seed"] = 1
             env = load_env("puffer_drive", env_config)
             try:
                 setattr(evaluator, attr, env)
@@ -121,6 +123,7 @@ def _evaluate(request, output_dir):
     if wosac:
         _seed_evaluation(native)
         cfg = copy.deepcopy(config)
+        cfg["env"]["seed"] = native["seed"]  # Preserve the separate WOSAC protocol.
         if cfg["eval"]["backend"] != "PufferEnv":
             raise ValueError("SPiCED WOSAC requires the PufferEnv backend")
         cfg["env"]["episode_length"] = WOSACEvaluator.NUM_STEPS
@@ -146,7 +149,8 @@ def _evaluate(request, output_dir):
     # Distinguish stochastic samples from mean actions in benchmark exports.
     return {"metrics": metrics, "wosac_metrics": wosac_metrics,
             "protocols": {"standard": standard, "wosac": wosac}, "model_spec": spec, "collection_spec": checkpoint_collection_spec(checkpoint), "policy_mode": config.get("fastdsac_eval_mode", "stochastic"),
-            "seed": native["seed"], "environment_reset_seed": 0, "checkpoint": config["load_model_path"],
+            "seed": native["seed"], "standard_environment_constructor_seed": 1 if standard else None,
+            "policy_rng_seed": native["seed"], "environment_reset_seed": 0, "checkpoint": config["load_model_path"],
             "videos": [str(path) for path in sorted(output_dir.glob("*/*.mp4"))]}
 
 
