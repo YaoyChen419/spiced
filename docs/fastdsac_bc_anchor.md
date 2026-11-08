@@ -46,3 +46,11 @@ CPU contract tests and a real-checkpoint CUDA/BF16/default-compile short update
 passed. The GPU check used a smaller replay batch and does not establish full-batch
 server throughput or learning quality. Continuous Gaussian KL on replay states is
 the FastDSAC adaptation of the author's categorical on-policy PPO regularization.
+
+BC inference now merges duplicate valid PER positions before forwarding, then
+expands only Normal parameters back to the original draw order. Dense batches
+use segment ID and within-segment position because their learning inverse is an
+identity mapping. KL reduction still uses original draw weights and masks.
+The optimization passed CPU output/loss/gradient parity checks and a real-anchor
+CPU learner update. Its GPU throughput benefit remains unmeasured; different GEMM
+batch sizes can produce normal floating-point rounding differences.

@@ -546,10 +546,8 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         actor_due = (update_index % args.policy_frequency == 1 if args.num_updates > 1
                      else global_step % args.policy_frequency == 0)
         if args.anchor_lambda > 0 and actor_due:
-            from .anchor import current_raw, anchor_parameters
-            mask = None if prioritized is None else prioritized.learning_mask
-            raw = current_raw(history, prioritized, data)
-            anchor_target = anchor_parameters(anchor, raw, mask)
+            from .anchor import replay_anchor_parameters
+            anchor_target = replay_anchor_parameters(anchor, history, prioritized, data)
         if prioritized is None or not recurrent:
             data["observations"] = normalize_obs(data["observations"])
             data["next"]["observations"] = normalize_obs(

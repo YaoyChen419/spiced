@@ -11,7 +11,7 @@ import torch
 from torch.distributions import Independent, Normal, kl_divergence
 
 from pufferlib.bc_policy import BCPolicy, save_checkpoint
-from pufferlib.fast_dsac.anchor import load_anchor, anchor_parameters, current_raw, kl_anchor
+from pufferlib.fast_dsac.anchor import load_anchor, anchor_parameters, current_raw, kl_anchor, replay_anchor_parameters
 from pufferlib.fast_dsac.computation import replay_mean
 from pufferlib.fast_dsac.config import BaseArgs
 from pufferlib.fast_dsac.learner import build_fastdsac
@@ -87,6 +87,41 @@ class SyntheticAnchor(torch.nn.Module):
     def get_action_dist_logits(self, obs):
         assert (obs[:, -1] >= 0).all()
         return Normal(obs[:, :3] * .1, torch.ones_like(obs[:, :3]) * .3)
+
+
+@pytest.mark.parametrize('dense,fixed', [(False, False), (False, True), (True, True)])
+def test_unique_anchor_matches_expanded_loss_and_gradients(dense, fixed):
+    buffer = replay()
+    buffer.observations[:, :, 4] = torch.arange(buffer.buffer_size) / 100
+    batch = buffer.sample(256, beta=.4, include_actor=True,
+                          fixed_shape=fixed, dense_history=dense)
+    pool = batch.current_history.observations
+    # Duplicate dense segments must contain identical observations, as real replay does.
+    if not dense:
+        pool[:, 4] = torch.arange(pool.shape[0], dtype=pool.dtype) / 100
+    model = BCPolicy(1125, 4, 31, 7, 128, 7, 12, 8, [], action_type='continuous')
+    model.eval().requires_grad_(False)
+    anchor = (model, (0, 1, 2, 3))
+    raw = current_raw(batch, batch, batch.data)
+    expected = anchor_parameters(anchor, raw, batch.learning_mask)
+    with patch.object(model, 'get_action_dist_logits', wraps=model.get_action_dist_logits) as forward:
+        actual = replay_anchor_parameters(anchor, batch, batch, batch.data)
+    assert forward.call_count == 1
+    inferred = forward.call_args.args[0].shape[0]
+    if not dense:
+        assert inferred == batch.unique_current_indices.numel()
+    valid = raw.shape[0] if batch.learning_mask is None else int(batch.learning_mask.sum())
+    assert inferred < valid
+    for a, b in zip(actual, expected):
+        torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-6)
+    mu = torch.randn_like(actual[0], requires_grad=True)
+    log_std = torch.zeros_like(mu, requires_grad=True)
+    losses = [replay_mean(kl_anchor((mu, log_std.exp()), target),
+                          batch.weights, batch.learning_mask) for target in (actual, expected)]
+    torch.testing.assert_close(*losses, rtol=1e-5, atol=1e-6)
+    grads = [torch.autograd.grad(loss, (mu, log_std)) for loss in losses]
+    for a, b in zip(*grads):
+        torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-6)
 
 
 @pytest.mark.parametrize('dense', [False, True])

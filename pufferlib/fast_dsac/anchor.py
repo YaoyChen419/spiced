@@ -45,14 +45,15 @@ def load_anchor(args, env, device):
                     env.reward_offroad_obs_idx, env.reward_goal_obs_idx)), spec
 
 
-def current_raw(history, batch, data):
+def current_raw(history, batch, data, *, unique=False):
     if history is None:
-        return data["observations"]
+        return batch.unique_data["observations"] if unique and batch is not None else data["observations"]
     context = history.current_history
     indices = history.current_indices
     if batch is not None:
         context = batch.current_history
-        indices = batch.unique_current_indices[batch.learning_inverse]
+        indices = (batch.unique_current_indices if unique else
+                   batch.unique_current_indices[batch.learning_inverse])
     # Reconstruct the same node ordering as ObservationMemory.sequence, without encoding.
     if context.sequence_plan is None:
         from pufferlib.observation_history import history_sequence_plan
@@ -80,6 +81,38 @@ def anchor_parameters(anchor, observations, mask):
     mu, std = torch.zeros_like(observations[:, :3]), torch.ones_like(observations[:, :3])
     mu[mask], std[mask] = dist.loc, dist.scale
     return mu, std
+
+
+def replay_anchor_parameters(anchor, history, batch, data):
+    if batch is None:
+        return anchor_parameters(anchor, current_raw(history, None, data), None)
+    if batch.dense_history:
+        mask = batch.learning_mask
+        positions = torch.arange(mask.numel(), device=mask.device)[mask]
+        length = mask.numel() // batch.sample.segment_ids.numel()
+        keys = (batch.sample.segment_ids[batch.position_to_segment] * length +
+                batch.position_in_segment)[positions]
+        unique, inverse = torch.unique(keys, sorted=True, return_inverse=True)
+        first = torch.full_like(unique, mask.numel())
+        first.scatter_reduce_(0, inverse, positions, reduce="amin", include_self=True)
+        # Dense learning nodes are identity-ordered. Gather only BC representatives.
+        from dataclasses import replace
+        selected = replace(batch, unique_current_indices=batch.unique_current_indices[first])
+        raw = current_raw(history, selected, data, unique=True)
+        parameters = anchor_parameters(anchor, raw, None)
+        mu = parameters[0].new_zeros((mask.numel(), 3))
+        std = parameters[1].new_ones((mask.numel(), 3))
+        mu[positions], std[positions] = (p[inverse] for p in parameters)
+        return mu, std
+    # Unique positions are valid replay states. Infer before expanding PER draws.
+    raw = current_raw(history, batch, data, unique=True)
+    parameters = anchor_parameters(anchor, raw, None)
+    expanded = tuple(p[batch.learning_inverse] for p in parameters)
+    if batch.learning_mask is None:
+        return expanded
+    mask = batch.learning_mask[:, None]
+    return tuple(torch.where(mask, p, p.new_tensor(fill))
+                 for p, fill in zip(expanded, (0, 1)))
 
 
 def kl_anchor(parameters, target):
