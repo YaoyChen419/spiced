@@ -365,10 +365,10 @@ def build_env_args(dynamics_model, num_maps, action_type="discrete"):
 _cumulative_unique_hashes: set = set()
 
 
-def load_data(driver_env):
+def load_data(driver_env, sequence_length=0):
     driver_env.resample_maps()
     continuous = driver_env._action_type_flag == 1
-    total_samples, unique_samples = driver_env._prepare_human_data(continuous=continuous)
+    total_samples, unique_samples = driver_env._prepare_human_data(continuous=continuous, sequence_length=sequence_length)
     expert_actions = driver_env.expert_actions_continuous if continuous else driver_env.expert_actions_discrete
 
     obs_np = driver_env.expert_observations_full.numpy()
@@ -744,7 +744,7 @@ def record_rollout_video(policy, dynamics_model, device, video_dir="bc_eval_vide
 def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = None,
           action_type="discrete", learning_rate=None, seed=None, run_name=None,
           batch_size=None, epochs=None, val_patience=None, eval_frequency=None,
-          samples_per_epoch=None, log_std_min=None):
+          samples_per_epoch=None, log_std_min=None, steering_weight=0.0):
     output_sizes = get_output_sizes(dynamics_model)
     if seed is not None:
         random.seed(seed)
@@ -775,6 +775,14 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
         if samples_per_epoch <= 0 or samples_per_epoch % effective_batch:
             raise ValueError("samples_per_epoch must be positive and divisible by batch_size")
         run_config["samples_per_epoch"] = samples_per_epoch
+    if not np.isfinite(steering_weight) or steering_weight < 0:
+        raise ValueError("steering_weight must be finite and nonnegative")
+    if steering_weight:
+        if action_type != "continuous" or dynamics_model != "delta_local":
+            raise ValueError("Steering sequence loss requires continuous delta_local")
+        run_config.update(steering_weight=steering_weight, steering_horizon=10,
+                          steering_sequences_per_update=32,
+                          steering_lateral_scale_m=0.2, steering_heading_scale_deg=2.0)
     if log_std_min is not None:
         if not np.isfinite(log_std_min) or log_std_min >= 0.4:
             raise ValueError("log_std_min must be finite and below 0.4")
@@ -855,9 +863,12 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
     optimizer = Adam(policy.parameters(), lr=lr)
 
     sampling_rng = np.random.default_rng(seed)
+    sequence_rng = np.random.default_rng(seed)
+    if steering_weight:
+        from pufferlib.bc_steering import sample_sequences, steering_consistency
 
     def load_training_data():
-        dataset = load_data(driver_env)
+        dataset = load_data(driver_env, sequence_length=10 if steering_weight else 0)
         if samples_per_epoch is not None:
             if len(dataset) < samples_per_epoch:
                 raise ValueError("Collected dataset is smaller than samples_per_epoch")
@@ -874,7 +885,7 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
     data_iter = iter(dataloader)
 
     # Validation data
-    val_dataset = load_data(val_driver_env)
+    val_dataset = load_data(val_driver_env, sequence_length=10 if steering_weight else 0)
     val_dataloader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
 
     best_avg_loss = float("inf")
@@ -888,6 +899,7 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
 
     # Early stopping state (tracked in units of eval checks, not epochs)
     best_val_loss = float("inf")
+    best_steering_loss = float("inf")
     val_patience_counter = 0
     stop_training = False
 
@@ -910,6 +922,19 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
             batch_actions = batch_actions.to(device)
 
             loss = -policy._log_prob(batch_obs, batch_actions.float())
+            steering_metrics = {}
+            if steering_weight:
+                seq_obs, seq_actions = sample_sequences(
+                    driver_env.expert_sequence_data, 32, 10, sequence_rng, device)
+                means = policy(seq_obs.flatten(0, 1), deterministic=True).reshape(32, 10, 3)
+                sequence_loss, lateral_error, heading_error = steering_consistency(means, seq_actions)
+                steering_metrics = {
+                    "steering_sequence_loss": sequence_loss.detach().item(),
+                    "steering_lateral_error_m": lateral_error.item(),
+                    "steering_heading_error_rad": heading_error.item(),
+                    "nll_loss": loss.detach().item(),
+                }
+                loss = loss + steering_weight * sequence_loss
             entropy = policy._entropy(batch_obs)
 
             optimizer.zero_grad()
@@ -928,6 +953,7 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
                     f"train/{k}": v
                     for k, v in {
                         "loss": loss.item(),
+                        **steering_metrics,
                         "accuracy": accuracy,
                         "epoch": epoch,
                         "global_step": global_step,
@@ -953,6 +979,29 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
         # ------------------------------------------------------------------
         if epoch % eval_frequency == 0 or stop_training:
             val_metrics = evaluate(policy, val_dataloader, device)
+            if steering_weight:
+                policy.eval()
+                with torch.no_grad():
+                    seq_obs, seq_actions = sample_sequences(
+                        val_driver_env.expert_sequence_data, 128, 10,
+                        np.random.default_rng(seed), device)
+                    means = policy(seq_obs.flatten(0, 1), deterministic=True).reshape(128, 10, 3)
+                    sequence_loss, lateral_error, heading_error = steering_consistency(means, seq_actions)
+                policy.train()
+                if not torch.isfinite(sequence_loss):
+                    raise RuntimeError("Non-finite validation steering loss")
+                val_metrics.update(steering_sequence_loss=sequence_loss.item(),
+                                   steering_lateral_error_m=lateral_error.item(),
+                                   steering_heading_error_rad=heading_error.item())
+                if sequence_loss.item() < best_steering_loss:
+                    best_steering_loss = sequence_loss.item()
+                    save_checkpoint(checkpoint_path[:-3] + "_steering_best.pt", policy, {
+                        "num_maps": num_maps, "epoch": epoch + 1, "gradient_steps": global_step,
+                        "val_loss": val_metrics["loss"], "val_accuracy": val_metrics["accuracy"],
+                        "steering_sequence_loss": best_steering_loss,
+                        "steering_lateral_error_m": lateral_error.item(),
+                        "steering_heading_error_rad": heading_error.item(),
+                    })
             last_val_loss = val_metrics["loss"]
             if not np.isfinite(last_val_loss):
                 raise RuntimeError("Non-finite validation NLL")
@@ -1040,7 +1089,10 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
     save_checkpoint(checkpoint_path, policy, checkpoint_metrics)
     # Public SwanLab has no model-file upload API. Preserve the checkpoint in
     # both its original location and the local experiment directory.
-    for saved_path in (checkpoint_path, best_checkpoint):
+    saved_paths = [checkpoint_path, best_checkpoint]
+    if steering_weight:
+        saved_paths.append(checkpoint_path[:-3] + "_steering_best.pt")
+    for saved_path in saved_paths:
         shutil.copy2(saved_path, os.path.join(str(run.dir), os.path.basename(saved_path)))
     print(
         f"Saved final checkpoint: {checkpoint_path}\n"
@@ -1159,6 +1211,7 @@ def parse_args():
             p.add_argument("--num-maps", type=int, default=None, help="Override num_maps")
             p.add_argument("--val-patience", type=int, default=None, help="Override val_patience")
             p.add_argument("--samples-per-epoch", type=int, default=None)
+            p.add_argument("--steering-weight", type=float, default=0.0)
             p.add_argument("--log-std-min", type=float, default=None)
             p.add_argument("--run-name", default=None)
             p.add_argument("--batch-size", type=int, default=None)
@@ -1215,6 +1268,7 @@ if __name__ == "__main__":
             eval_frequency=args.eval_frequency,
             samples_per_epoch=args.samples_per_epoch,
             log_std_min=args.log_std_min,
+            steering_weight=args.steering_weight,
             run_name=args.run_name,
         )
 

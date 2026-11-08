@@ -594,7 +594,7 @@ class Drive(pufferlib.PufferEnv):
 
         return bc_anchor, data
 
-    def _prepare_human_data(self, max_samples=16_384, continuous=False):
+    def _prepare_human_data(self, max_samples=16_384, continuous=False, sequence_length=0):
         """Prepare human demonstrations."""
         trajectory_length = 91
 
@@ -626,6 +626,20 @@ class Drive(pufferlib.PufferEnv):
             invalid_action_mask = expert_actions_discrete[:, :, 0] == -1.0
         else:
             invalid_action_mask = (expert_actions_discrete == -1.0).squeeze(-1)
+
+        if sequence_length:
+            if not continuous or not 1 <= sequence_length <= trajectory_length:
+                raise ValueError("Expert sequences require continuous actions and a valid horizon")
+            windows = np.lib.stride_tricks.sliding_window_view(
+                ~invalid_action_mask, sequence_length, axis=0).all(axis=-1)
+            starts, agents = np.where(windows)
+            if not len(starts):
+                raise ValueError("No contiguous valid expert sequences")
+            self.expert_sequence_data = (
+                torch.from_numpy(expert_observations_full),
+                torch.from_numpy(expert_actions_discrete),
+                torch.from_numpy(starts), torch.from_numpy(agents),
+            )
 
         actions = torch.Tensor(expert_actions_discrete[~invalid_action_mask])
         if continuous:
