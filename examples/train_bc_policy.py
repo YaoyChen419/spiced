@@ -574,7 +574,7 @@ def save_action_distribution_plot(policy, dataset, dynamics_model, num_maps, run
 
 def evaluate(policy, dataloader, device, bin_tolerance=5):
     policy.eval()
-    losses, accuracies = [], []
+    losses, accuracies, counts = [], [], []
     entropy_accum = {}
     head_metrics_accum = {}
 
@@ -588,6 +588,7 @@ def evaluate(policy, dataloader, device, bin_tolerance=5):
             entropy = policy._entropy(batch_obs)
             head_metrics = compute_head_metrics(policy, batch_obs, batch_actions, bin_tolerance)
 
+            counts.append(len(batch_obs))
             losses.append(loss.item())
             accuracies.append(accuracy)
             if isinstance(entropy, dict):
@@ -600,10 +601,10 @@ def evaluate(policy, dataloader, device, bin_tolerance=5):
 
     policy.train()
     return {
-        "loss": np.mean(losses),
-        "accuracy": np.mean(accuracies),
-        **{k: np.mean(v) for k, v in entropy_accum.items()},
-        **{k: np.mean(v) for k, v in head_metrics_accum.items()},
+        "loss": np.average(losses, weights=counts),
+        "accuracy": np.average(accuracies, weights=counts),
+        **{k: np.average(v, weights=counts) for k, v in entropy_accum.items()},
+        **{k: np.average(v, weights=counts) for k, v in head_metrics_accum.items()},
     }
 
 
@@ -730,7 +731,8 @@ def record_rollout_video(policy, dynamics_model, device, video_dir="bc_eval_vide
 # ---------------------------------------------------------------------------
 def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = None,
           action_type="discrete", learning_rate=None, seed=None, run_name=None,
-          batch_size=None, epochs=None, val_patience=None, eval_frequency=None):
+          batch_size=None, epochs=None, val_patience=None, eval_frequency=None,
+          samples_per_epoch=None):
     output_sizes = get_output_sizes(dynamics_model)
     if seed is not None:
         random.seed(seed)
@@ -756,6 +758,11 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
             if value <= 0:
                 raise ValueError(f"{key} must be positive")
             run_config[key] = value
+    if samples_per_epoch is not None:
+        effective_batch = run_config["batch_size"]
+        if samples_per_epoch <= 0 or samples_per_epoch % effective_batch:
+            raise ValueError("samples_per_epoch must be positive and divisible by batch_size")
+        run_config["samples_per_epoch"] = samples_per_epoch
     if seed is not None:
         run_config["seed"] = seed
     run = swanlab.init(
@@ -830,9 +837,22 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
 
     optimizer = Adam(policy.parameters(), lr=lr)
 
+    sampling_rng = np.random.default_rng(seed)
+
+    def load_training_data():
+        dataset = load_data(driver_env)
+        if samples_per_epoch is not None:
+            if len(dataset) < samples_per_epoch:
+                raise ValueError("Collected dataset is smaller than samples_per_epoch")
+            indices = sampling_rng.choice(len(dataset), samples_per_epoch, replace=False)
+            dataset = TensorDataset(*(tensor[indices] for tensor in dataset.tensors))
+        return dataset
+
     # Train data
-    dataset = load_data(driver_env)
+    dataset = load_training_data()
     minibatches = len(dataset) // batch_size
+    if minibatches == 0:
+        raise ValueError("Training dataset must contain at least one full batch")
     dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
     data_iter = iter(dataloader)
 
@@ -856,7 +876,7 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
 
     for epoch in range(epochs):
         if epoch > 0 and epoch % resample_every == 0:
-            dataset = load_data(driver_env)
+            dataset = load_training_data()
             dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
             data_iter = iter(dataloader)
 
@@ -917,6 +937,8 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
         if epoch % eval_frequency == 0 or stop_training:
             val_metrics = evaluate(policy, val_dataloader, device)
             last_val_loss = val_metrics["loss"]
+            if not np.isfinite(last_val_loss):
+                raise RuntimeError("Non-finite validation NLL")
             last_val_accuracy = val_metrics["accuracy"]
 
             if last_val_loss < best_val_loss:
@@ -976,6 +998,8 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
     # Final validation pass so saved metrics always reflect the last weights
     final_val_metrics = evaluate(policy, val_dataloader, device)
     last_val_loss = final_val_metrics["loss"]
+    if not np.isfinite(last_val_loss):
+        raise RuntimeError("Non-finite final validation NLL")
     last_val_accuracy = final_val_metrics["accuracy"]
 
     # ------------------------------------------------------------------
@@ -983,6 +1007,7 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
     # ------------------------------------------------------------------
     checkpoint_metrics = {
         "epoch": epoch + 1,
+        "gradient_steps": global_step,
         "num_maps": num_maps,
         "val_accuracy": last_val_accuracy,
         "train_accuracy": last_train_accuracy,
@@ -1033,7 +1058,9 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
     swanlab.finish()
     return {"run_id": run.id, "learning_rate": lr, "seed": seed,
             "best_val_loss": float(best_val_loss),
-            "best_checkpoint": checkpoint_path[:-3] + "_best.pt" if action_type == "continuous" else checkpoint_path,
+            "best_checkpoint": best_checkpoint, "batch_size": batch_size,
+            "epochs_completed": epoch + 1, "gradient_steps": global_step,
+            "samples_per_epoch": samples_per_epoch,
             "final_val_loss": float(last_val_loss)}
 
 
@@ -1068,6 +1095,37 @@ def lr_sweep(args):
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
+def batch_sweep(args):
+    sizes = args.batch_sizes
+    if (len(set(sizes)) != len(sizes) or any(size <= 0 for size in sizes)
+            or args.samples_per_epoch <= 0
+            or any(args.samples_per_epoch % size for size in sizes)
+            or not np.isfinite(args.learning_rate) or args.learning_rate <= 0
+            or min(args.epochs, args.eval_frequency, args.val_patience) <= 0):
+        raise ValueError("Invalid batch sweep parameters; sample budget must divide into full batches")
+    output = Path(args.output)
+    output.mkdir(parents=True, exist_ok=False)
+    results = {"learning_rate": args.learning_rate, "seed": args.seed,
+               "batch_sizes": sizes, "samples_per_epoch": args.samples_per_epoch,
+               "max_epochs": args.epochs, "eval_frequency": args.eval_frequency,
+               "val_patience": args.val_patience,
+               "selection": "minimum_best_validation_nll", "trials": []}
+    result_path = output / "results.json"
+    result_path.write_text(json.dumps(results, indent=2))
+    for size in sizes:
+        result = train(
+            "delta_local", map_dir=args.map_dir, num_maps_override=200,
+            action_type="continuous", learning_rate=args.learning_rate, seed=args.seed,
+            run_name=f"anchor30-batch-{output.name}-bs{size}-seed{args.seed}",
+            batch_size=size, epochs=args.epochs, val_patience=args.val_patience,
+            eval_frequency=args.eval_frequency, samples_per_epoch=args.samples_per_epoch,
+        )
+        results["trials"].append(result)
+        results["best"] = min(results["trials"], key=lambda row: row["best_val_loss"])
+        result_path.write_text(json.dumps(results, indent=2))
+    print("Best tested batch candidate:", json.dumps(results["best"], indent=2), flush=True)
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="BC policy training")
     sub = parser.add_subparsers(dest="mode", required=True)
@@ -1083,6 +1141,7 @@ def parse_args():
             p.add_argument("--map-dir", type=str, default=None, help="Override map_dir")
             p.add_argument("--num-maps", type=int, default=None, help="Override num_maps")
             p.add_argument("--val-patience", type=int, default=None, help="Override val_patience")
+            p.add_argument("--samples-per-epoch", type=int, default=None)
             p.add_argument("--batch-size", type=int, default=None)
             p.add_argument("--epochs", type=int, default=None)
             p.add_argument("--eval-frequency", type=int, default=None)
@@ -1098,6 +1157,16 @@ def parse_args():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--map-dir", default=None)
     p.add_argument("--output", required=True, help="New directory for the trial plan and best result")
+    p = sub.add_parser("batch-sweep", help="Controlled anchor30 batch-size trials")
+    p.add_argument("--learning-rate", type=float, required=True)
+    p.add_argument("--batch-sizes", type=int, nargs="+", default=[512, 1024, 2048])
+    p.add_argument("--samples-per-epoch", type=int, default=10240)
+    p.add_argument("--epochs", type=int, default=2000)
+    p.add_argument("--eval-frequency", type=int, default=100)
+    p.add_argument("--val-patience", type=int, default=3)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--map-dir", default=None)
+    p.add_argument("--output", required=True)
     return parser.parse_args()
 
 
@@ -1107,7 +1176,10 @@ if __name__ == "__main__":
     args = parse_args()
     sys.argv = sys.argv[:1]  # strip before load_config sees them
 
-    if args.mode == "lr-sweep":
+    if args.mode == "batch-sweep":
+        batch_sweep(args)
+
+    elif args.mode == "lr-sweep":
         lr_sweep(args)
 
     elif args.mode == "train":
@@ -1122,6 +1194,7 @@ if __name__ == "__main__":
             epochs=args.epochs,
             val_patience=args.val_patience,
             eval_frequency=args.eval_frequency,
+            samples_per_epoch=args.samples_per_epoch,
         )
 
     elif args.mode == "multi":
