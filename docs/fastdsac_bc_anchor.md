@@ -156,3 +156,21 @@ results under pareto_recovery/author_90_v1/. Results from full_episode_v1 or
 previous unversioned recovery directories are not reused. Only after validating
 all objectives is the pending observation committed to state.json.
 Original logs remain unchanged and training is not repeated.
+
+
+### Explicit manual early stop
+
+Stop the running sweep gracefully with Ctrl+C and wait for its shell prompt.
+Then run `python -m pufferlib.fast_dsac.skip_pareto --search-dir
+runs/shared-joint4-pareto --trial-dir experiments/<interrupted-trial-directory>
+--reason "manual budget decision"`. The command verifies the pending suggestion
+against a saved evaluation request, requires an incomplete budget, backs up the
+state and archives parameters, actual steps and partial evaluations. It refuses
+to operate while the search lock exists. No completed result is overwritten.
+Rerun the same sweep command to advance to the next trial number.
+
+A manually stopped trial counts against the attempted-trial budget, but has no
+fabricated 200M objectives and is excluded from the GP and Pareto frontier.
+Partial evaluations remain available for manual analysis; the current optimizer
+does not learn a censored final score from them. Trials 2-8 remain predefined
+stratified suggestions. Bayesian selection needs at least two completed trials.

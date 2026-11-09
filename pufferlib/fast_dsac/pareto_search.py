@@ -38,6 +38,7 @@ def objectives(logs):
 
 
 def frontier(records):
+    records = [r for r in records if "values" in r]
     return [r for r in records if not any(
         all(a >= b for a, b in zip(other["values"], r["values"]))
         and any(a > b for a, b in zip(other["values"], r["values"]))
@@ -51,6 +52,9 @@ def save(path, value):
 
 
 def suggest(records, dimensions, seed):
+    records = [r for r in records if "values" in r]
+    if len(records) < 2:
+        raise ValueError("Bayesian selection needs at least two completed trials; too many initial trials were skipped")
     import torch
     from botorch.models import SingleTaskGP
     from botorch.fit import fit_gpytorch_mll
@@ -174,7 +178,7 @@ def sweep(env_name, args, *, train_fn):
             state["pending"] = None
             save(path, state)
             save(root / "pareto.json", frontier(state["records"]))
-            best = [max(r["values"][j] for r in state["records"]) for j in range(4)]
+            best = [max(r["values"][j] for r in state["records"] if "values" in r) for j in range(4)]
             print(f"Trial {index + 1}: {dict(zip(OBJECTIVES, values))}")
             print(f"Best per objective so far (may be different trials): {dict(zip(OBJECTIVES, best))}")
         # Regenerate the derived archive if interrupted between the two atomic writes.
