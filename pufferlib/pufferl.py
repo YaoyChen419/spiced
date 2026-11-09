@@ -554,20 +554,26 @@ class PuffeRL:
                     # Classic: [logits_joint]. Delta_local: [logits_dx, logits_dy, logits_yaw].
                     anchor_logits_list = self.bc_anchor.get_action_dist_logits(bc_anchor_obs)
 
-                # Compute per-sample KL summed across all independent action heads
-                num_heads = len(anchor_logits_list)
-                per_sample_kl = torch.zeros(anchor_obs.shape[0], device=device)
-                anchor_entropy_accum = 0.0
+                if isinstance(logits, torch.distributions.Normal):
+                    # Same normalized continuous command space; BC || current PPO.
+                    per_sample_kl = torch.distributions.kl_divergence(anchor_logits_list, logits).sum(-1)
+                    num_heads = 3
+                    anchor_entropy_accum = anchor_logits_list.entropy().mean().item() * num_heads
+                else:
+                    # Compute per-sample KL summed across all independent action heads
+                    num_heads = len(anchor_logits_list)
+                    per_sample_kl = torch.zeros(anchor_obs.shape[0], device=device)
+                    anchor_entropy_accum = 0.0
 
-                for h in range(num_heads):
-                    with torch.no_grad():
-                        anchor_lp = torch.log_softmax(anchor_logits_list[h], dim=-1)
-                        anchor_entropy_accum += pufferlib.pytorch.entropy(anchor_lp).mean().item()
+                    for h in range(num_heads):
+                        with torch.no_grad():
+                            anchor_lp = torch.log_softmax(anchor_logits_list[h], dim=-1)
+                            anchor_entropy_accum += pufferlib.pytorch.entropy(anchor_lp).mean().item()
 
-                    cur_lp = torch.log_softmax(logits[h].reshape(-1, logits[h].shape[-1]), dim=-1)
-                    per_sample_kl = per_sample_kl + torch.nn.functional.kl_div(
-                        cur_lp, anchor_lp, reduction="none", log_target=True
-                    ).sum(dim=-1)
+                        cur_lp = torch.log_softmax(logits[h].reshape(-1, logits[h].shape[-1]), dim=-1)
+                        per_sample_kl = per_sample_kl + torch.nn.functional.kl_div(
+                            cur_lp, anchor_lp, reduction="none", log_target=True
+                        ).sum(dim=-1)
 
                 self.sampled_lambdas = anchor_obs[:, self.lambda_obs_idx].unsqueeze(-1)  # [B, 1]
                 self.sampled_collision_rewards = anchor_obs[:, self.reward_veh_obs_idx].unsqueeze(-1)  # [B, 1]

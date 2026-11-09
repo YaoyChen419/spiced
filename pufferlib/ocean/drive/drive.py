@@ -534,6 +534,7 @@ class Drive(pufferlib.PufferEnv):
                 hidden_size=512,
                 output_sizes=output_sizes,
                 device=device,
+                action_type="continuous" if self._action_type_flag == 1 else "discrete",
             )
 
             # Open-loop checkpoint metrics

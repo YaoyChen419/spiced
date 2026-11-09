@@ -91,3 +91,43 @@ class ContinuousBC(unittest.TestCase):
     self.assertEqual(log.call_args_list[2].args,(summary,));self.assertEqual(log.call_args_list[2].kwargs,{'step':1})
     self.assertEqual(json.loads((Path(d)/'bc_summary.json').read_text()),summary)
     finish.assert_called_once()
+
+
+ def test_ppo_anchor_kl_dispatch(self):
+  import ast
+  source=ast.parse(Path('pufferlib/pufferl.py').read_text())
+  node=next(n for n in ast.walk(source) if isinstance(n,ast.If)
+            and n.lineno in range(500,600) and ast.unparse(n.test)=='isinstance(logits, torch.distributions.Normal)')
+  mu=torch.randn(6,3,requires_grad=True)
+  scale=torch.zeros(6,3,requires_grad=True)
+  current=torch.distributions.Normal(mu,torch.nn.functional.softplus(scale)+1e-4)
+  anchor=torch.distributions.Normal(torch.zeros(6,3),torch.ones(6,3)*.3)
+  scope=dict(torch=torch,logits=current,anchor_logits_list=anchor)
+  exec(compile(ast.Module(body=[node],type_ignores=[]),'<actual PPO KL branch>','exec'),scope)
+  expected=torch.distributions.kl_divergence(
+      torch.distributions.Independent(anchor,1),torch.distributions.Independent(current,1))
+  torch.testing.assert_close(scope['per_sample_kl'],expected)
+  scope['per_sample_kl'].mean().backward()
+  self.assertGreater(float(mu.grad.abs().sum()),0)
+  self.assertGreater(float(scale.grad.abs().sum()),0)
+  self.assertTrue(torch.isfinite(mu.grad).all())
+  old=[torch.randn(6,4),torch.randn(6,5)]
+  ref=[torch.randn(6,4),torch.randn(6,5)]
+  scope=dict(torch=torch,pufferlib=__import__('pufferlib'),logits=old,
+             anchor_logits_list=ref,anchor_obs=torch.zeros(6,1125),device='cpu')
+  exec(compile(ast.Module(body=[node],type_ignores=[]),'<actual discrete KL branch>','exec'),scope)
+  expected=sum(torch.distributions.kl_divergence(
+      torch.distributions.Categorical(logits=a),torch.distributions.Categorical(logits=b))
+      for a,b in zip(ref,old))
+  torch.testing.assert_close(scope['per_sample_kl'],expected)
+
+ def test_environment_selects_continuous_anchor_loader(self):
+  from types import SimpleNamespace
+  from unittest.mock import patch
+  from pufferlib.ocean.drive.drive import Drive,RegMode
+  env=SimpleNamespace(reg_mode=RegMode.KL_ANCHOR,dynamics_model='delta_local',
+      _action_type_flag=1,anchor_cpt_path='continuous.pt',num_obs=1125,
+      max_partner_objects=31,partner_features=7,max_road_objects=128,road_features=7,ego_features=12)
+  with patch('examples.train_bc_policy.load_bc_policy',return_value=(object(),{})) as load:
+   Drive._init_regularization_strategy(env,device='cpu')
+  self.assertEqual(load.call_args.kwargs['action_type'],'continuous')

@@ -10,7 +10,7 @@
 
 SwanLab项目delta_bc_corl_26。权重models/anchors/bc_delta_local_200maps_<runid>_gaussian.pt，含action_type与action_schema，不能与原离散anchor混用。当前脚本保留作者周期/最终保存行为；最终文件不保证恰为验证集最优epoch，需结合记录选择checkpoint。
 
-本阶段只产出连续BC权重；尚未实现ppo-continue训练器中连续Gaussian KL分支。不能把新权重直接交给仍仅支持分类KL的PPO训练分支而声称anchor已启用。
+连续Gaussian anchor现已接通：环境按continuous加载BC，PPO使用解析KL(BC || 当前策略)，三维求和，沿用作者逐样本lambda加权和batch mean。离散KL路径保留。
 
 本地验证仅包含高斯loss/梯度与checkpoint保存加载；不代表服务器数据闭环和长期BC效果已验证。运行前由用户确认GPU空闲、training/validation指向正确的50k/10k包；助手不操作服务器。
 
