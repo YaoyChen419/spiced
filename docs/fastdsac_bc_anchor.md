@@ -95,7 +95,7 @@ Shared and temperature LR coupling follows the existing learner implementation.
 
 ### Four-objective Pareto search (opt-in)
 
-Install `botorch==0.18.1` with its dependencies in the training environment.
+Install `botorch==0.16.1` with its dependencies in the training environment.
 Use `scripts/fastdsac_shared_pareto.sh` for the complete command. It selects
 `shared_pareto_search.json`: Actor LR 1e-5 to 5e-4, Critic LR 3e-4 to 5e-3
 (log coordinates), log_std_init -3.5 to -0.5, and std_min -8 to -4
