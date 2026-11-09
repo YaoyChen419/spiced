@@ -1886,6 +1886,10 @@ def load_config(env_name, config_dir=None):
                         help="Explicit JSON sweep/controlled_exp spaces using the platform schema")
     parser.add_argument("--fastdsac-sweep-initial-samples", type=int, default=0,
                         help="Protein: full-range stratified samples after the center, before model suggestions")
+    parser.add_argument("--fastdsac-eval-agent-steps", type=int, nargs="+", default=None,
+                        help="Additional standard evaluation checkpoints in agent steps")
+    parser.add_argument("--fastdsac-pareto-dir", type=str, default=None,
+                        help="Opt-in persistent multi-objective search directory")
     parser.add_argument("--fastdsac-platform-keys", nargs="+", default=None,
                         help="Explicit dotted platform fields to project from INI/programmatic configuration")
     parser.add_argument("--load-model-path", type=str, default=None, help="Path to a pretrained checkpoint")

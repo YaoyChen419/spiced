@@ -294,6 +294,12 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             raise ValueError("train_interval_agent_steps must be a nonnegative integer")
         collected_since_update = 0
         total_agent_slots = args.total_timesteps * args.num_envs
+        eval_points = config.get("fastdsac_eval_agent_steps") or []
+        if (not isinstance(eval_points, (list, tuple))
+                or any(type(p) is not int or p <= 0 or p > total_agent_slots for p in eval_points)
+                or list(eval_points) != sorted(set(eval_points))
+                or any(b - a < args.num_envs for a, b in zip(eval_points, eval_points[1:]))):
+            raise ValueError("Evaluation agent steps must be sorted, unique, in budget, and at least one vector step apart")
         profile = Profile()
         start_time = last_log_time = time.time()
         last_log_step = agent_steps
@@ -301,6 +307,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
         if _profiler is not None:
             _profiler.start(device, directory, q_updates)
         for collection_step, global_step in enumerate(range(start_step, args.total_timesteps)):
+            previous_agent_steps = agent_steps
             mark_step()
             profile("eval", global_step)
             # Match native SPiCED recv/send batches. Each returned group is
@@ -402,6 +409,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             done = next_step == args.total_timesteps
             due = lambda interval: _profiler is None and interval > 0 and (next_step % interval == 0 or done)
             evaluate_due, render_due = due(args.eval_interval), due(args.render_interval)
+            scheduled_eval = [p for p in eval_points if previous_agent_steps < p <= agent_steps]
+            evaluate_due = evaluate_due or (_profiler is None and bool(scheduled_eval))
             checkpoint_due = _profiler is None and (due(args.save_interval) or done)
             wosac_due = checkpoint_due and config["eval"]["wosac_realism_eval"]
             evaluation_logs = {}
@@ -425,6 +434,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                 mode = result["policy_mode"]
                 evaluation_logs = {key if mode == "stochastic" else key.replace("eval/", "eval/mean/", 1): value
                                    for key, value in result["metrics"].items()}
+                if scheduled_eval:
+                    evaluation_logs["eval/requested_agent_steps"] = scheduled_eval[0]
                 if hasattr(logger, "wandb") or hasattr(logger, "swanlab"):
                     video_counts = defaultdict(int)
                     for video in result["videos"]:

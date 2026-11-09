@@ -119,6 +119,12 @@ def _evaluate(request, output_dir):
             finally:
                 env.close()
         metrics = evaluator.collect_stats()
+        for prefix, records in (("hr", evaluator.human_replay_stats), ("sp", evaluator.self_play_stats)):
+            if records is not None:
+                populated = [row for row in records if row and row.get("n", 0) > 0]
+                metrics[f"eval/{prefix}_scene_slots"] = len(records)
+                metrics[f"eval/{prefix}_populated_scenes"] = len(populated)
+                metrics[f"eval/{prefix}_logged_agents"] = float(sum(row["n"] for row in populated))
     wosac_metrics = None
     if wosac:
         _seed_evaluation(native)

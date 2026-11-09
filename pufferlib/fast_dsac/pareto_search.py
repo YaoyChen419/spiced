@@ -1,0 +1,178 @@
+"""Opt-in four-objective Bayesian search; atomic state and pending-trial replay."""
+from copy import deepcopy
+import json
+import math
+from pathlib import Path
+
+POINTS = [25_000_000, 50_000_000, 75_000_000, 200_000_000]
+OBJECTIVES = ["early_sp", "final_sp", "final_hr", "negative_hr_collision"]
+
+
+def objectives(logs):
+    rows = []
+    for point in POINTS:
+        matches = [r for r in logs if r.get("eval/requested_agent_steps") == point]
+        if len(matches) != 1:
+            raise ValueError(f"Expected one scheduled evaluation at {point}")
+        row = matches[0]
+        if row["agent_steps"] < point:
+            raise ValueError("Evaluation precedes requested step")
+        for mode in ("hr", "sp"):
+            if (row.get(f"eval/{mode}_populated_scenes", 0) <= 0
+                    or row.get(f"eval/{mode}_populated_scenes") != row.get(f"eval/{mode}_scene_slots")
+                    or row.get(f"eval/{mode}_logged_agents", 0) <= 0):
+                raise ValueError(f"Incomplete {mode} evaluation coverage at {point}")
+        rows.append({k: v for k, v in row.items() if k.startswith("eval/") or k == "agent_steps"})
+    values = [sum(r["eval/sp_score"] for r in rows[:3]) / 3,
+              rows[-1]["eval/sp_score"], rows[-1]["eval/hr_score"],
+              -rows[-1]["eval/hr_mean_did_collide"]]
+    if not all(math.isfinite(v) for v in values):
+        raise ValueError("Nonfinite Pareto objective")
+    return values, rows
+
+
+def frontier(records):
+    return [r for r in records if not any(
+        all(a >= b for a, b in zip(other["values"], r["values"]))
+        and any(a > b for a, b in zip(other["values"], r["values"]))
+        for other in records)]
+
+
+def save(path, value):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value, indent=2, allow_nan=False), encoding="utf-8")
+    temporary.replace(path)
+
+
+def suggest(records, dimensions, seed):
+    import torch
+    from botorch.models import SingleTaskGP
+    from botorch.fit import fit_gpytorch_mll
+    from gpytorch.mlls import ExactMarginalLogLikelihood
+    from botorch.acquisition.multi_objective.logei import qLogExpectedHypervolumeImprovement
+    from botorch.utils.multi_objective.box_decompositions.non_dominated import NondominatedPartitioning
+    from botorch.sampling.normal import SobolQMCNormalSampler
+    from botorch.optim import optimize_acqf
+
+    # Scale each objective separately; never collapse them into a weighted score.
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        x = torch.tensor([r["unit"] for r in records], dtype=torch.double)
+        y = torch.tensor([r["values"] for r in records], dtype=torch.double)
+        y = (y - y.mean(0)) / y.std(0).clamp_min(1e-6)
+        model = SingleTaskGP(x, y)
+        fit_gpytorch_mll(ExactMarginalLogLikelihood(model.likelihood, model))
+        ref = y.min(0).values - 0.1
+        acquisition = qLogExpectedHypervolumeImprovement(
+            model, ref.tolist(), NondominatedPartitioning(ref_point=ref, Y=y),
+            sampler=SobolQMCNormalSampler(torch.Size([128]), seed=seed))
+        candidate, _ = optimize_acqf(acquisition,
+            bounds=torch.stack([torch.zeros(dimensions), torch.ones(dimensions)]).double(),
+            q=1, num_restarts=8, raw_samples=256)
+        return candidate.detach()[0].tolist()
+
+
+def sweep(env_name, args, *, train_fn):
+    import numpy as np
+    from .tools import (suite_configuration, _space_paths, initialize_suite, _read,
+                        _write, prepare_trial, _train_trial)
+    from .settings import explicit_keys
+
+    try:
+        from botorch.models import SingleTaskGP  # noqa: F401
+        from botorch.acquisition.multi_objective.logei import qLogExpectedHypervolumeImprovement  # noqa: F401
+        from botorch.fit import fit_gpytorch_mll  # noqa: F401
+        from botorch.optim import optimize_acqf  # noqa: F401
+    except ImportError as exc:
+        raise RuntimeError("Pareto search requires botorch and its dependencies in the training environment") from exc
+    declared = explicit_keys(args)
+    if "max_runs" not in declared or "train.total_timesteps" not in declared:
+        raise ValueError("Pareto search requires explicit max-runs and train.total-timesteps")
+    if type(args["max_runs"]) is not int or args["max_runs"] <= 0:
+        raise ValueError("max-runs must be positive")
+    template = suite_configuration(args, "sweep")
+    if template["train"]["total_timesteps"] != POINTS[-1]:
+        raise ValueError("Four-objective Pareto protocol requires a 200M agent-step budget")
+    if template.get("fastdsac_eval_mode", "stochastic") != "stochastic":
+        raise ValueError("Pareto protocol requires stochastic evaluation")
+    if not all(template["eval"].get(k) for k in ("human_replay_eval", "self_play_eval")):
+        raise ValueError("Pareto protocol requires both HR and SP evaluation")
+    if not any(template.get(k) for k in ("swanlab", "wandb", "neptune")):
+        raise ValueError("Sweeps require an experiment logger")
+    paths = _space_paths(template["sweep"])
+    if not paths or any(not p.startswith("fastdsac.") for p in paths):
+        raise ValueError("Pareto search requires native FastDSAC parameter paths")
+    initialize_suite(template, paths)
+    nodes = [template["sweep"]["fastdsac"][p.split(".")[1]] for p in paths]
+    for node in nodes:
+        if node["distribution"] not in ("uniform", "log_normal") or not node["min"] < node["max"]:
+            raise ValueError("Unsupported Pareto search bounds")
+        if node["distribution"] == "log_normal" and node["min"] <= 0:
+            raise ValueError("Logarithmic search bounds must be positive")
+    initial = template.get("fastdsac_sweep_initial_samples", 0)
+    if type(initial) is not int or initial < 1 or initial >= template["max_runs"]:
+        raise ValueError("Pareto search requires positive initial samples below max-runs")
+    template["fastdsac_eval_agent_steps"] = POINTS
+    # max-runs may grow when resuming; all scientific settings must match.
+    identity = deepcopy(template)
+    for key in ("max_runs", "fastdsac_pareto_dir"):
+        identity.pop(key, None)
+    identity = json.loads(json.dumps(identity))
+    root = Path(args["fastdsac_pareto_dir"])
+    root.mkdir(parents=True, exist_ok=True)
+    lock = root / "search.lock"
+    with lock.open("x"):
+        pass
+    try:
+        path = root / "state.json"
+        state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {
+            "version": 1, "identity": identity, "objectives": OBJECTIVES, "records": [], "pending": None}
+        if state["identity"] != identity or state["objectives"] != OBJECTIVES:
+            raise ValueError("Search directory belongs to a different configuration")
+        rng = np.random.default_rng(42)
+        strata = np.stack([(rng.permutation(initial) + rng.random(initial)) / initial
+                           for _ in paths], axis=1).tolist()
+        def coordinate(node, u=None):
+            low, high = node["min"], node["max"]
+            if u is None:
+                value = node["mean"]
+                return ((math.log(value / low) / math.log(high / low))
+                        if node["distribution"] == "log_normal" else (value - low) / (high - low))
+            return (low * (high / low) ** u if node["distribution"] == "log_normal"
+                    else low + (high - low) * u)
+        while len(state["records"]) < template["max_runs"]:
+            index = len(state["records"])
+            if state["pending"] is None:
+                unit = ([coordinate(n) for n in nodes] if index == 0 else
+                        strata[index - 1] if index <= initial else
+                        suggest(state["records"], len(paths), 42 + index))
+                state["pending"] = {"index": index, "unit": unit}
+                save(path, state)
+            unit = state["pending"]["unit"]
+            trial = deepcopy(template)
+            for parameter, node, u in zip(paths, nodes, unit):
+                _write(trial, parameter, coordinate(node, u))
+            trial_paths = list(paths)
+            for role in ("actor", "critic"):
+                start = f"fastdsac.{role}_learning_rate"
+                end = start + "_end"
+                if start in paths and end not in paths and end not in declared:
+                    _write(trial, end, _read(trial, start))
+                    trial_paths.append(end)
+            prepare_trial(trial, trial_paths, "sweep")
+            name = f"{template.get('swanlab_run_name') or 'FastDSAC-pareto'}-trial-{index + 1:03d}"
+            trial["swanlab_run_name"] = name
+            values, rows = objectives(_train_trial(train_fn, env_name, trial))
+            state["records"].append(dict(index=index, name=name, unit=unit, values=values,
+                parameters=trial["fastdsac_experiment"]["parameters"], evaluations=rows))
+            state["pending"] = None
+            save(path, state)
+            save(root / "pareto.json", frontier(state["records"]))
+            best = [max(r["values"][j] for r in state["records"]) for j in range(4)]
+            print(f"Trial {index + 1}: {dict(zip(OBJECTIVES, values))}")
+            print(f"Best per objective so far (may be different trials): {dict(zip(OBJECTIVES, best))}")
+        # Regenerate the derived archive if interrupted between the two atomic writes.
+        save(root / "pareto.json", frontier(state["records"]))
+        return state["records"]
+    finally:
+        lock.unlink()

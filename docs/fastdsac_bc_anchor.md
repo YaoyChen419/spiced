@@ -92,3 +92,44 @@ searcher. Without this opt-in flag, existing search behavior is preserved.
 The objective is final eval/sp_score. Every trial is independent, with an explicit
 200M agent-step budget and constant Actor/Critic rates (start/end tied).
 Shared and temperature LR coupling follows the existing learner implementation.
+
+### Four-objective Pareto search (opt-in)
+
+Install `botorch==0.18.1` with its dependencies in the training environment.
+Use `scripts/fastdsac_shared_pareto.sh` for the complete command. It selects
+`shared_pareto_search.json`: Actor LR 1e-5 to 5e-4, Critic LR 3e-4 to 5e-3
+(log coordinates), log_std_init -3.5 to -0.5, and std_min -8 to -4
+(linear coordinates). The earlier narrow Protein space stays available.
+Start with `GPU=2 bash scripts/fastdsac_shared_pareto.sh 8` (one center plus
+seven stratified trials). Review results, then use the SAME directory and
+`GPU=2 bash scripts/fastdsac_shared_pareto.sh 10` to append two Bayesian trials;
+subsequent totals are 12, 14, etc. Each trial has a 200M agent-step budget.
+Install dependencies first with
+`python -m pip install -r configs/fastdsac/requirements-pareto.txt`.
+The launcher fixes shared/dense, tau=weight_decay=0.1, anchor=0 and the
+existing PER configuration; both HR and SP stochastic evaluation are enabled.
+
+This route replaces Protein selection with BoTorch qLogEHVI: one center,
+seven Latin-hypercube samples, then Bayesian suggestions as the budget grows. Each trial
+keeps its parameters fixed. Evaluations are added at the first vector boundary
+crossing 25M, 50M, 75M and 200M agent steps. Requested and actual steps are logged.
+The four maximization objectives are early SP mean (25M/50M/75M), final SP,
+final HR, and negative final HR collision rate (`eval/hr_mean_did_collide`).
+Objectives are scaled separately, without a weighted sum. SP collision metrics
+and evaluation coverage remain in the saved evaluation records.
+
+All scene slots must have populated statistics in both protocols at each
+milestone. Missing/incomplete evaluations fail the trial observation rather
+than substituting training scores or zero collision rates. This checks populated
+scene slots, not unique map identity or generalization to unseen scenes.
+No numeric safety threshold or automatic early stopping is imposed.
+
+`state.json` atomically stores completed observations and the next pending
+suggestion; `pareto.json` contains all nondominated completed candidates.
+Rerunning the same command reuses completed results and starts any interrupted
+trial from scratch with the same parameters. The configuration must match;
+only max-runs and directory spelling may change. Use one process per directory.
+After a hard crash, remove `search.lock` only after confirming its process has
+exited. This resumes the search, not a partial learner checkpoint.
+Candidate advantages still require independent seed reruns before freezing the
+RL baseline for BC tuning.

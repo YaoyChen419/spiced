@@ -293,6 +293,9 @@ class CarbsInterface:
 
 
 def sweep(env_name, args, *, train_fn, downsample_fn):
+    if args.get("fastdsac_pareto_dir"):
+        from .pareto_search import sweep as pareto_sweep
+        return pareto_sweep(env_name, args, train_fn=train_fn)
     import pufferlib.sweep
     if not any(args.get(name) for name in ("wandb", "neptune", "swanlab")):
         raise pufferlib.APIUsageError("Sweeps require SwanLab, wandb or neptune")
