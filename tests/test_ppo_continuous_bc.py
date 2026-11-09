@@ -149,3 +149,27 @@ class ContinuousBC(unittest.TestCase):
   torch.testing.assert_close(dist.scale,expected.scale,rtol=0,atol=0)
   torch.testing.assert_close(obs,original,rtol=0,atol=0)
   self.assertEqual(value.shape,(4,1))
+
+
+ def test_author_evaluator_without_rendering(self):
+  import numpy as np
+  from types import SimpleNamespace
+  from unittest.mock import Mock
+  from pufferlib.ocean.benchmark.evaluator import Evaluator
+  observations=np.zeros((4,1125),dtype=np.float32)
+  info=[{'n':4,'score':.5,'collision_rate':.25,'collisions_per_agent':.25}]
+  driver=SimpleNamespace(render=Mock(side_effect=AssertionError('render disabled')))
+  env=SimpleNamespace(driver_env=driver,
+      observation_space=SimpleNamespace(shape=(4,1125)),
+      action_space=SimpleNamespace(shape=(4,3),low=np.full((4,3),-1),high=np.ones((4,3))),
+      reset=lambda:(observations,{}),
+      step=lambda actions,per_env_logs:(observations,np.zeros(4),np.zeros(4,dtype=bool),
+                                       np.ones(4,dtype=bool),info))
+  policy=SimpleNamespace(forward_eval=lambda obs,state:
+      (torch.distributions.Normal(torch.zeros(4,3),torch.ones(4,3)),torch.zeros(4,1)))
+  evaluator=Evaluator.__new__(Evaluator)
+  evaluator.configs={'train':{'device':'cpu','use_rnn':False}}
+  evaluator.sim_steps=1
+  for mode in ('human_replay','self_play'):
+   self.assertIs(evaluator._run_rollout(policy,env,mode,render_env_idx=None,per_env_logs=True),info)
+  driver.render.assert_not_called()
