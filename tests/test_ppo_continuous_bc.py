@@ -131,3 +131,21 @@ class ContinuousBC(unittest.TestCase):
   with patch('examples.train_bc_policy.load_bc_policy',return_value=(object(),{})) as load:
    Drive._init_regularization_strategy(env,device='cpu')
   self.assertEqual(load.call_args.kwargs['action_type'],'continuous')
+
+
+ def test_standalone_bc_evaluator_adapter(self):
+  from types import SimpleNamespace
+  from scripts.evaluate_ppo_bc_policy import BCAdapter
+  model=BCPolicy(obs_dim=1125,input_size=128,max_partner_objects=31,partner_features=7,
+      max_road_objects=128,road_features=7,ego_dim=12,hidden_size=512,
+      output_sizes=[],action_type='continuous').eval().requires_grad_(False)
+  driver=SimpleNamespace(lambda_obs_idx=0,reward_veh_obs_idx=1,
+                         reward_offroad_obs_idx=2,reward_goal_obs_idx=3)
+  obs=torch.zeros(4,1125);original=obs.clone()
+  dist,value=BCAdapter(model,driver).forward_eval(obs)
+  expected_obs=obs.clone();expected_obs[:,:4]=torch.tensor([0.,-1.,-1.,1.])
+  expected=model.get_action_dist_logits(expected_obs)
+  torch.testing.assert_close(dist.loc,expected.loc,rtol=0,atol=0)
+  torch.testing.assert_close(dist.scale,expected.scale,rtol=0,atol=0)
+  torch.testing.assert_close(obs,original,rtol=0,atol=0)
+  self.assertEqual(value.shape,(4,1))
