@@ -1884,6 +1884,8 @@ def load_config(env_name, config_dir=None):
                         help="Maximum complete vector iterations in FastDSAC profile mode; includes collection warmup")
     parser.add_argument("--fastdsac-experiments-config", type=str, default=None,
                         help="Explicit JSON sweep/controlled_exp spaces using the platform schema")
+    parser.add_argument("--fastdsac-sweep-initial-samples", type=int, default=0,
+                        help="Protein: full-range stratified samples after the center, before model suggestions")
     parser.add_argument("--fastdsac-platform-keys", nargs="+", default=None,
                         help="Explicit dotted platform fields to project from INI/programmatic configuration")
     parser.add_argument("--load-model-path", type=str, default=None, help="Path to a pretrained checkpoint")

@@ -76,3 +76,19 @@ anchor path. Omit `--fastdsac.anchor-lambda` so the searcher owns that field.
 Temperature adaptation remains unchanged. Final SP score is the search objective;
 training progress, HR score and collision must still be reviewed alongside it.
 The sweep tests simulate training to check configuration semantics only.
+
+## Shared no-anchor joint search
+
+The shared_joint_search.json space jointly varies Actor LR (7e-5 to 1.2e-4),
+Critic LR (0.0017 to 0.0028), log_std_init (-2.5 to -1.7), and std_min (-6 to -4).
+LR coordinates are logarithmic. Log-standard-deviation coordinates are linear.
+Pass tau=0.1, weight_decay=0.1 and anchor_lambda=0 explicitly. This center differs
+from historical LR003's weight decay 0.131730523158611.
+
+With max-runs=20 and fastdsac-sweep-initial-samples=8, Protein evaluates the
+configured center first, then eight Latin-hypercube samples spanning the full
+normalized bounds, then eleven model suggestions. All observations go to the same
+searcher. Without this opt-in flag, existing search behavior is preserved.
+The objective is final eval/sp_score. Every trial is independent, with an explicit
+200M agent-step budget and constant Actor/Critic rates (start/end tied).
+Shared and temperature LR coupling follows the existing learner implementation.

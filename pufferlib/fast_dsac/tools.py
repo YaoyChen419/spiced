@@ -323,11 +323,30 @@ def sweep(env_name, args, *, train_fn, downsample_fn):
     torch.manual_seed(42)
     searcher = (CarbsInterface(space, paths, template["max_suggestion_cost"]) if method == "Carbs"
                 else getattr(pufferlib.sweep, method)(search_config))
+    initial_count = args.get("fastdsac_sweep_initial_samples", 0)
+    if (type(initial_count) is not int or initial_count < 0
+            or initial_count >= template["max_runs"]):
+        raise pufferlib.APIUsageError("Initial samples must be nonnegative and leave room for the center")
+    if initial_count and method != "Protein":
+        raise pufferlib.APIUsageError("Stratified initialization is supported only for Protein")
+    initial = None
+    if initial_count:
+        hp = searcher.hyperparameters
+        rng = np.random.default_rng(42)
+        unit = np.stack([(rng.permutation(initial_count) + rng.random(initial_count)) / initial_count
+                         for _ in range(hp.num)], axis=1)
+        initial = hp.min_bounds + unit * (hp.max_bounds - hp.min_bounds)
     for index in range(template["max_runs"]):
         trial = deepcopy(template)
         for path in paths:
             _write(trial, path, None)
-        searcher.suggest(trial)
+        if initial is not None and 1 <= index <= initial_count:
+            searcher.hyperparameters.to_dict(initial[index - 1], trial)
+        else:
+            searcher.suggest(trial)
+        if initial is not None:
+            trial["fastdsac_search_phase"] = ("center" if index == 0 else
+                                             "stratified" if index <= initial_count else "protein")
         trial_paths = list(paths)
         # Searching a start rate alone must not silently add LR annealing.
         for role in ("actor", "critic"):
