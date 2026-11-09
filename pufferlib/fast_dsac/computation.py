@@ -81,6 +81,15 @@ def _actor_parameters(actor, features):
 def prepare_actor(actor, inputs, update_actor, obs_normalization):
     """No random draws here; keep current Actor gradients only when due."""
     batch = inputs.batch
+    if batch.dense_history:
+        current = None
+        if update_actor:
+            features = actor.memory.sequence(batch.current_history)[batch.unique_current_indices]
+            current = _actor_parameters(actor, features)
+        with torch.no_grad():
+            features = actor.memory.sequence(batch.successor_history)[inputs.successor_indices]
+            successor = _actor_parameters(actor, features)
+        return PreparedActor(current, successor)
     if batch.actor_history is not None:
         if update_actor:
             history = batch.actor_history

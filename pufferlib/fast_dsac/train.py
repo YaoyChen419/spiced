@@ -174,8 +174,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
         replay_config = config["fastdsac_replay_spec"]
         use_per = replay_config["prioritized_replay"]
         dense_history = config.get("fastdsac_dense_history", False)
-        if dense_history and not (shared and use_per and memory_config["timeout_bootstrap"] == "ppo_proxy"):
-            raise pufferlib.APIUsageError("Dense history requires drive_lstm_shared, PER and ppo_proxy")
+        if dense_history and not (recurrent and use_per and memory_config["timeout_bootstrap"] == "ppo_proxy"):
+            raise pufferlib.APIUsageError("Dense history requires a recurrent Drive network, PER and ppo_proxy")
         global_learning_positions = learning_budget(replay_config, args, memory_config)
         if config["fastdsac_network"] != "native_mlp":
             encoder_config = drive_encoder_config(vecenv.driver_env,
