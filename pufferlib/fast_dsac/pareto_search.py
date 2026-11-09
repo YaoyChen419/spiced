@@ -2,6 +2,7 @@
 from copy import deepcopy
 import json
 import math
+import warnings
 from pathlib import Path
 
 POINTS = [25_000_000, 50_000_000, 75_000_000, 200_000_000]
@@ -19,9 +20,14 @@ def objectives(logs):
             raise ValueError("Evaluation precedes requested step")
         for mode in ("hr", "sp"):
             if (row.get(f"eval/{mode}_populated_scenes", 0) <= 0
-                    or row.get(f"eval/{mode}_populated_scenes") != row.get(f"eval/{mode}_scene_slots")
                     or row.get(f"eval/{mode}_logged_agents", 0) <= 0):
-                raise ValueError(f"Incomplete {mode} evaluation coverage at {point}")
+                raise ValueError(f"No valid {mode} evaluation statistics at {point}")
+            populated = row[f"eval/{mode}_populated_scenes"]
+            slots = row[f"eval/{mode}_scene_slots"]
+            if populated < slots:
+                warnings.warn(f"Author 90-step evaluation at {point}: {mode} has statistics for "
+                              f"{populated}/{slots} scene slots; score uses only populated scenes",
+                              RuntimeWarning)
         rows.append({k: v for k, v in row.items() if k.startswith("eval/") or k == "agent_steps"})
     values = [sum(r["eval/sp_score"] for r in rows[:3]) / 3,
               rows[-1]["eval/sp_score"], rows[-1]["eval/hr_score"],

@@ -118,10 +118,12 @@ final HR, and negative final HR collision rate (`eval/hr_mean_did_collide`).
 Objectives are scaled separately, without a weighted sum. SP collision metrics
 and evaluation coverage remain in the saved evaluation records.
 
-All scene slots must have populated statistics in both protocols at each
-milestone. Missing/incomplete evaluations fail the trial observation rather
-than substituting training scores or zero collision rates. This checks populated
-scene slots, not unique map identity or generalization to unseen scenes.
+The author standard protocol runs 90 steps with episode_length=130 and averages
+only populated scene statistics. Partial coverage is recorded and warned about,
+but does not reject the trial. Missing metrics, zero populated coverage, and
+nonfinite objectives still fail. No training scores or zero collision rates are
+substituted for missing evaluation data. Coverage counts refer to scene slots,
+not unique map identities.
 No numeric safety threshold or automatic early stopping is imposed.
 
 `state.json` atomically stores completed observations and the next pending
@@ -133,3 +135,24 @@ After a hard crash, remove `search.lock` only after confirming its process has
 exited. This resumes the search, not a partial learner checkpoint.
 Candidate advantages still require independent seed reruns before freezing the
 RL baseline for BC tuning.
+
+### Author standard evaluation and recovery
+
+Use the original Evaluator directly: sim_steps=90, episode_length=130,
+termination_mode=1, async_resets=False and the original per-step statistics reads.
+The paper states that scenarios span 9 seconds / 90 steps and defines metrics
+per controlled-agent episode, but does not specify extending this loop to 130.
+Source basis: Emerge-Lab/spiced_self_play, evaluator.py at upstream b930fd66.
+The full-episode override from e7857830 is withdrawn because it changes the
+standard protocol. Full coverage at 130 steps does not establish fidelity to
+the author's 90-step evaluation. Incomplete coverage at 90 remains a limitation
+of that protocol; it is not silently redefined as failure score zero.
+
+For a pending trial that completed 200M, use
+`python -m pufferlib.fast_dsac.recover_pareto --search-dir
+runs/shared-joint4-pareto --trial-dir experiments/<trial-directory>`.
+It re-evaluates four saved checkpoints under the author protocol and stores
+results under pareto_recovery/author_90_v1/. Results from full_episode_v1 or
+previous unversioned recovery directories are not reused. Only after validating
+all objectives is the pending observation committed to state.json.
+Original logs remain unchanged and training is not repeated.

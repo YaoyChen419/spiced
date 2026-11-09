@@ -154,6 +154,7 @@ def _evaluate(request, output_dir):
             env.close()
     # Distinguish stochastic samples from mean actions in benchmark exports.
     return {"metrics": metrics, "wosac_metrics": wosac_metrics,
+            "standard_statistics_protocol": "author_90_v1" if standard else None,
             "protocols": {"standard": standard, "wosac": wosac}, "model_spec": spec, "collection_spec": checkpoint_collection_spec(checkpoint), "policy_mode": config.get("fastdsac_eval_mode", "stochastic"),
             "seed": native["seed"], "standard_environment_constructor_seed": 1 if standard else None,
             "policy_rng_seed": native["seed"], "environment_reset_seed": 0, "checkpoint": config["load_model_path"],
