@@ -63,6 +63,8 @@ def suggest(records, dimensions, seed):
     from botorch.utils.multi_objective.box_decompositions.non_dominated import NondominatedPartitioning
     from botorch.sampling.normal import SobolQMCNormalSampler
     from botorch.optim import optimize_acqf
+    from botorch.optim.initializers import initialize_q_batch
+    from botorch.utils.sampling import draw_sobol_samples
 
     # Scale each objective separately; never collapse them into a weighted score.
     with torch.random.fork_rng(devices=[]):
@@ -76,9 +78,15 @@ def suggest(records, dimensions, seed):
         acquisition = qLogExpectedHypervolumeImprovement(
             model, ref.tolist(), NondominatedPartitioning(ref_point=ref, Y=y),
             sampler=SobolQMCNormalSampler(torch.Size([128]), seed=seed))
-        candidate, _ = optimize_acqf(acquisition,
-            bounds=torch.stack([torch.zeros(dimensions), torch.ones(dimensions)]).double(),
-            q=1, num_restarts=8, raw_samples=256)
+        bounds = torch.stack([torch.zeros(dimensions), torch.ones(dimensions)]).double()
+        # Avoid the automatic initializer's split keyword call that failed on
+        # the server. Keep BoTorch's Sobol sampling and restart selection, without
+        # its batching wrapper or any patch to the installed Torch/BoTorch.
+        with torch.no_grad():
+            raw = draw_sobol_samples(bounds=bounds, n=256, q=1, seed=seed)
+            starts, _ = initialize_q_batch(X=raw, acq_vals=acquisition(raw), n=8)
+        candidate, _ = optimize_acqf(acquisition, bounds=bounds,
+            q=1, num_restarts=8, raw_samples=None, batch_initial_conditions=starts)
         return candidate.detach()[0].tolist()
 
 
@@ -197,3 +205,35 @@ def sweep(env_name, args, *, train_fn):
         return state["records"]
     finally:
         lock.unlink()
+
+
+def check_suggestion(search_dir):
+    """Exercise real Bayesian selection in the installed environment, read-only."""
+    import torch
+    import botorch
+    import warnings
+    from .tools import _space_paths
+
+    path = Path(search_dir) / "state.json"
+    before = path.read_bytes()
+    state = json.loads(before)
+    paths = _space_paths(state["identity"]["sweep"])
+    print(f"Installed Torch: {torch.__version__}; BoTorch: {botorch.__version__}", flush=True)
+    print(f"Complete observations: {sum('values' in r for r in state['records'])}; "
+          f"attempted trials: {len(state['records'])}", flush=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)  # Match the pufferl CLI.
+        unit = suggest(state["records"], len(paths), 42 + len(state["records"]))
+    if len(unit) != len(paths) or not all(math.isfinite(u) and 0 <= u <= 1 for u in unit):
+        raise ValueError("Candidate is nonfinite or outside search bounds")
+    if path.read_bytes() != before:
+        raise ValueError("Search state changed during validation; stop concurrent work and retry")
+    print(f"Validated normalized candidate: {dict(zip(paths, unit))}", flush=True)
+    print("Bayesian selection check passed; search state was not modified.", flush=True)
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check-suggestion", required=True, metavar="SEARCH_DIR")
+    check_suggestion(parser.parse_args().check_suggestion)

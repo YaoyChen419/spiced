@@ -188,3 +188,23 @@ its protocol is author_90_v1 and its checkpoint path matches request.json;
 otherwise it uses a matching recovery result or re-evaluates the checkpoint.
 This permits accepting a completed trial after an outer sweep validation error
 without repeating training or already-saved compatible evaluation work.
+
+
+### Existing-environment acquisition initialization
+
+Keep the server's installed dependencies. qLogEHVI still uses the complete
+four-objective observation vectors and the same bounded optimize_acqf solver.
+The application supplies 256 Sobol candidates and selects eight restart points
+with BoTorch initialize_q_batch, then passes them as batch_initial_conditions.
+This avoids gen_batch_initial_conditions' Tensor.split keyword call seen in the
+server traceback, without patching installed libraries or reverting to random
+parameter suggestions. Restart sampling is explicitly seeded.
+
+Before resuming a long sweep, run in the original server environment:
+`PYTHONPATH="$PWD" python -m pufferlib.fast_dsac.pareto_search
+--check-suggestion runs/shared-joint4-pareto`.
+This fits the real observations, optimizes an acquisition candidate and checks
+bounds without writing state, consuming a trial, or starting training. It prints
+installed Torch/BoTorch versions. Local validation used Torch2.6.0+cpu,
+TensorDict0.7.2, BoTorch0.16.1 and actual trial001/003 four-dimensional records;
+it does not substitute for this check on the original server environment.
