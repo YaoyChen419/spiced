@@ -179,3 +179,12 @@ Partial evaluations remain available for manual analysis; the current optimizer
 does not learn a censored final score from them. With trial 002 stopped, trial 003 supplies the second complete observation;
 trial 004 and later use Bayesian suggestions. Bayesian selection needs at least
 two completed trials. Stopped trials remain archived and excluded from fitting.
+
+
+Coverage notices use ordinary logging, not warnings.warn(RuntimeWarning): the
+pufferl CLI treats RuntimeWarning as an exception. Numerical warning policy is
+unchanged. Recovery first reuses original eval_<vector-step>/result.json when
+its protocol is author_90_v1 and its checkpoint path matches request.json;
+otherwise it uses a matching recovery result or re-evaluates the checkpoint.
+This permits accepting a completed trial after an outer sweep validation error
+without repeating training or already-saved compatible evaluation work.

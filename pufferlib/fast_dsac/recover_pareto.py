@@ -50,9 +50,16 @@ def recover(search_dir, trial_dir):
                 f"-trial-{pending['index'] + 1:03d}"):
                 raise ValueError("Checkpoint request belongs to another trial")
             destination = trial / "pareto_recovery" / "author_90_v1" / str(point)
+            original_file = source.parent / "result.json"
+            original = json.loads(original_file.read_text()) if original_file.exists() else None
             # A completed recovery evaluation can be reused after interruption.
             result_file = destination / "result.json"
-            if result_file.exists():
+            if (original is not None
+                    and original.get("standard_statistics_protocol") == "author_90_v1"
+                    and original.get("checkpoint") == config["load_model_path"]):
+                result = original
+                print(f"Reusing saved author-90 evaluation at {point}", flush=True)
+            elif result_file.exists():
                 result = json.loads(result_file.read_text())
             else:
                 if destination.exists():
