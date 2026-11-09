@@ -100,8 +100,7 @@ Use `scripts/fastdsac_shared_pareto.sh` for the complete command. It selects
 `shared_pareto_search.json`: Actor LR 1e-5 to 5e-4, Critic LR 3e-4 to 5e-3
 (log coordinates), log_std_init -3.5 to -0.5, and std_min -8 to -4
 (linear coordinates). The earlier narrow Protein space stays available.
-Start with `GPU=2 bash scripts/fastdsac_shared_pareto.sh 8` (one center plus
-seven stratified trials). Review results, then use the SAME directory and
+Start with `GPU=2 bash scripts/fastdsac_shared_pareto.sh 8` (eight total attempts). Review results, then use the SAME directory and
 `GPU=2 bash scripts/fastdsac_shared_pareto.sh 10` to append two Bayesian trials;
 subsequent totals are 12, 14, etc. Each trial has a 200M agent-step budget.
 Install dependencies first with
@@ -109,8 +108,13 @@ Install dependencies first with
 The launcher fixes shared/dense, tau=weight_decay=0.1, anchor=0 and the
 existing PER configuration; both HR and SP stochastic evaluation are enabled.
 
-This route replaces Protein selection with BoTorch qLogEHVI: one center,
-seven Latin-hypercube samples, then Bayesian suggestions as the budget grows. Each trial
+This route replaces Protein selection with BoTorch qLogEHVI. Start at the
+center, then bootstrap from the seeded stratified pool until two trials have
+completed. Every new suggestion after that uses all completed observations.
+Thus a fresh uninterrupted eight-attempt sweep has two bootstrap observations
+and six Bayesian suggestions. The initial-samples flag sizes the fallback pool,
+not a mandatory fixed prelude. Pending suggestions retain their parameters on
+resume; the scientific configuration identity is unchanged. Each trial
 keeps its parameters fixed. Evaluations are added at the first vector boundary
 crossing 25M, 50M, 75M and 200M agent steps. Requested and actual steps are logged.
 The four maximization objectives are early SP mean (25M/50M/75M), final SP,
@@ -172,5 +176,6 @@ Rerun the same sweep command to advance to the next trial number.
 A manually stopped trial counts against the attempted-trial budget, but has no
 fabricated 200M objectives and is excluded from the GP and Pareto frontier.
 Partial evaluations remain available for manual analysis; the current optimizer
-does not learn a censored final score from them. Trials 2-8 remain predefined
-stratified suggestions. Bayesian selection needs at least two completed trials.
+does not learn a censored final score from them. With trial 002 stopped, trial 003 supplies the second complete observation;
+trial 004 and later use Bayesian suggestions. Bayesian selection needs at least
+two completed trials. Stopped trials remain archived and excluded from fitting.

@@ -139,6 +139,7 @@ def sweep(env_name, args, *, train_fn):
             "version": 1, "identity": identity, "objectives": OBJECTIVES, "records": [], "pending": None}
         if state["identity"] != identity or state["objectives"] != OBJECTIVES:
             raise ValueError("Search directory belongs to a different configuration")
+        state["selection_policy"] = "adaptive_after_two_completed_v1"
         rng = np.random.default_rng(42)
         strata = np.stack([(rng.permutation(initial) + rng.random(initial)) / initial
                            for _ in paths], axis=1).tolist()
@@ -153,13 +154,22 @@ def sweep(env_name, args, *, train_fn):
         while len(state["records"]) < template["max_runs"]:
             index = len(state["records"])
             if state["pending"] is None:
-                unit = ([coordinate(n) for n in nodes] if index == 0 else
-                        strata[index - 1] if index <= initial else
-                        suggest(state["records"], len(paths), 42 + index))
-                state["pending"] = {"index": index, "unit": unit}
+                completed = [r for r in state["records"] if "values" in r]
+                if index == 0:
+                    phase, unit = "center", [coordinate(n) for n in nodes]
+                elif len(completed) >= 2:
+                    phase = "bayesian"
+                    unit = suggest(completed, len(paths), 42 + index)
+                elif index <= initial:
+                    phase, unit = "bootstrap", strata[index - 1]
+                else:
+                    raise ValueError("Bootstrap pool exhausted before two trials completed")
+                state["pending"] = {"index": index, "unit": unit, "phase": phase}
                 save(path, state)
             unit = state["pending"]["unit"]
             trial = deepcopy(template)
+            trial["fastdsac_search_phase"] = state["pending"].get("phase", "resumed_pending")
+            print(f"Trial {index + 1} selection: {trial['fastdsac_search_phase']}", flush=True)
             for parameter, node, u in zip(paths, nodes, unit):
                 _write(trial, parameter, coordinate(node, u))
             trial_paths = list(paths)
@@ -174,7 +184,8 @@ def sweep(env_name, args, *, train_fn):
             trial["swanlab_run_name"] = name
             values, rows = objectives(_train_trial(train_fn, env_name, trial))
             state["records"].append(dict(index=index, name=name, unit=unit, values=values,
-                parameters=trial["fastdsac_experiment"]["parameters"], evaluations=rows))
+                parameters=trial["fastdsac_experiment"]["parameters"], evaluations=rows,
+                selection_phase=trial["fastdsac_search_phase"]))
             state["pending"] = None
             save(path, state)
             save(root / "pareto.json", frontier(state["records"]))
