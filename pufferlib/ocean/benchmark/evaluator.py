@@ -926,14 +926,16 @@ class Evaluator:
         )
 
         if not env_statistics:
-            raise ValueError(f"{mode} produced no completed-episode logs in {self.sim_steps} evaluation steps; inspect scene termination and report_interval")
+            print(f"{mode}: no completed-episode logs in {self.sim_steps} evaluation steps; scores unavailable")
 
         if mode == "self_play":
             self.self_play_stats = env_statistics
-            self.self_play_stats[0]["render_env_idx"] = render_env_idx
+            if env_statistics:
+                self.self_play_stats[0]["render_env_idx"] = render_env_idx
         elif mode == "human_replay":
             self.human_replay_stats = env_statistics
-            self.human_replay_stats[0]["render_env_idx"] = render_env_idx
+            if env_statistics:
+                self.human_replay_stats[0]["render_env_idx"] = render_env_idx
 
     def _run_rollout(self, policy, env, mode, render_env_idx=None, per_env_logs=False, view_mode=None):
         """Run a single rollout. If render_env_idx is not None, render that env."""
@@ -1122,6 +1124,7 @@ class Evaluator:
 
         if self.human_replay_stats is not None:
             populated = [log for log in self.human_replay_stats if log and log.get("n", 0) > 0]
+            stats["eval/hr_completed_scenes"] = len(populated)
             if populated:
                 collisions_per_agent = np.array([log["collisions_per_agent"] for log in populated])
                 did_collide = np.array([log["collision_rate"] for log in populated])
@@ -1131,6 +1134,7 @@ class Evaluator:
 
         if self.self_play_stats is not None:
             populated = [log for log in self.self_play_stats if log and log.get("n", 0) > 0]
+            stats["eval/sp_completed_scenes"] = len(populated)
             if populated:
                 collisions_per_agent = np.array([log["collisions_per_agent"] for log in populated])
                 did_collide = np.array([log["collision_rate"] for log in populated])
