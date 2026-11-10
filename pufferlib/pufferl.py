@@ -1963,6 +1963,14 @@ def load_config(env_name, config_dir=None):
             default = argparse.SUPPRESS if section in algorithm_sections else puffer_type(p[section][key])
             parser.add_argument(fmt.replace("_", "-"), default=default, type=puffer_type)
 
+    if args.agent == "fastdsac":
+        # Native JSON profiles may contain lifecycle fields absent from the INI.
+        # Register overrides without injecting defaults over the selected profile.
+        for key in ("eval_interval", "render_interval", "save_interval"):
+            if not p.has_option("fastdsac", key):
+                parser.add_argument("--fastdsac." + key.replace("_", "-"),
+                                    type=int, default=argparse.SUPPRESS)
+
     parser.add_argument(
         "-h", "--help", default=argparse.SUPPRESS, action="help", help="Show this help message and exit"
     )
