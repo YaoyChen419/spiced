@@ -93,7 +93,7 @@ The objective is final eval/sp_score. Every trial is independent, with an explic
 200M agent-step budget and constant Actor/Critic rates (start/end tied).
 Shared and temperature LR coupling follows the existing learner implementation.
 
-### Four-objective Pareto search (opt-in)
+### Final-objective Pareto search (opt-in)
 
 Install `botorch==0.16.1` with its dependencies in the training environment.
 Use `scripts/fastdsac_shared_pareto.sh` for the complete command. It selects
@@ -117,8 +117,9 @@ not a mandatory fixed prelude. Pending suggestions retain their parameters on
 resume; the scientific configuration identity is unchanged. Each trial
 keeps its parameters fixed. Evaluations are added at the first vector boundary
 crossing 25M, 50M, 75M and 200M agent steps. Requested and actual steps are logged.
-The four maximization objectives are early SP mean (25M/50M/75M), final SP,
-final HR, and negative final HR collision rate (`eval/hr_mean_did_collide`).
+The three maximization objectives are final SP, final HR, and negative final HR
+collision rate (`eval/hr_mean_did_collide`), all at 200M. Early evaluations are
+retained for inspection but do not enter the GP, Pareto frontier or trial acceptance.
 Objectives are scaled separately, without a weighted sum. SP collision metrics
 and evaluation coverage remain in the saved evaluation records.
 
@@ -208,3 +209,13 @@ bounds without writing state, consuming a trial, or starting training. It prints
 installed Torch/BoTorch versions. Local validation used Torch2.6.0+cpu,
 TensorDict0.7.2, BoTorch0.16.1 and actual trial001/003 four-dimensional records;
 it does not substitute for this check on the original server environment.
+
+
+To continue the completed eight-attempt search with final-only objectives, stop
+all sweep processes, then run `python -m pufferlib.fast_dsac.pareto_search
+--use-final-objectives runs/shared-joint4-pareto`. It backs up the original state,
+checks each stored final score against its evaluation record and removes only
+the early-SP coordinate. All seven complete observations, skipped trial002,
+parameters and evaluation records remain. Then run --check-suggestion, and use
+`GPU=2 bash scripts/fastdsac_shared_pareto.sh 10` to add trials009 and010.
+The original parameter bounds, environment and author90 evaluation are unchanged.

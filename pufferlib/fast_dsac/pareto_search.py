@@ -1,4 +1,4 @@
-"""Opt-in four-objective Bayesian search; atomic state and pending-trial replay."""
+"""Opt-in final-objective Bayesian search; atomic state and pending-trial replay."""
 from copy import deepcopy
 import json
 import math
@@ -6,19 +6,24 @@ import logging
 from pathlib import Path
 
 POINTS = [25_000_000, 50_000_000, 75_000_000, 200_000_000]
-OBJECTIVES = ["early_sp", "final_sp", "final_hr", "negative_hr_collision"]
+OBJECTIVES = ["final_sp", "final_hr", "negative_hr_collision"]
+LEGACY_OBJECTIVES = ["early_sp", *OBJECTIVES]
 
 
 def objectives(logs):
     rows = []
     for point in POINTS:
         matches = [r for r in logs if r.get("eval/requested_agent_steps") == point]
+        if point != POINTS[-1]:
+            rows.extend({k: v for k, v in r.items() if k.startswith("eval/") or k == "agent_steps"}
+                        for r in matches)
+            continue
         if len(matches) != 1:
             raise ValueError(f"Expected one scheduled evaluation at {point}")
         row = matches[0]
         if row["agent_steps"] < point:
             raise ValueError("Evaluation precedes requested step")
-        for mode in ("hr", "sp"):
+        for mode in (("hr", "sp") if point == POINTS[-1] else ()):
             if (row.get(f"eval/{mode}_populated_scenes", 0) <= 0
                     or row.get(f"eval/{mode}_logged_agents", 0) <= 0):
                 raise ValueError(f"No valid {mode} evaluation statistics at {point}")
@@ -29,8 +34,7 @@ def objectives(logs):
                     "Author 90-step evaluation at %s: %s has statistics for %s/%s scene slots; "
                     "score uses only populated scenes", point, mode, populated, slots)
         rows.append({k: v for k, v in row.items() if k.startswith("eval/") or k == "agent_steps"})
-    values = [sum(r["eval/sp_score"] for r in rows[:3]) / 3,
-              rows[-1]["eval/sp_score"], rows[-1]["eval/hr_score"],
+    values = [rows[-1]["eval/sp_score"], rows[-1]["eval/hr_score"],
               -rows[-1]["eval/hr_mean_did_collide"]]
     if not all(math.isfinite(v) for v in values):
         raise ValueError("Nonfinite Pareto objective")
@@ -110,7 +114,7 @@ def sweep(env_name, args, *, train_fn):
         raise ValueError("max-runs must be positive")
     template = suite_configuration(args, "sweep")
     if template["train"]["total_timesteps"] != POINTS[-1]:
-        raise ValueError("Four-objective Pareto protocol requires a 200M agent-step budget")
+        raise ValueError("Final-objective Pareto protocol requires a 200M agent-step budget")
     if template.get("fastdsac_eval_mode", "stochastic") != "stochastic":
         raise ValueError("Pareto protocol requires stochastic evaluation")
     if not all(template["eval"].get(k) for k in ("human_replay_eval", "self_play_eval")):
@@ -145,8 +149,10 @@ def sweep(env_name, args, *, train_fn):
         path = root / "state.json"
         state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {
             "version": 1, "identity": identity, "objectives": OBJECTIVES, "records": [], "pending": None}
-        if state["identity"] != identity or state["objectives"] != OBJECTIVES:
+        if state["identity"] != identity:
             raise ValueError("Search directory belongs to a different configuration")
+        if state["objectives"] != OBJECTIVES:
+            raise ValueError("Run --use-final-objectives SEARCH_DIR to migrate historical objectives first")
         state["selection_policy"] = "adaptive_after_two_completed_v1"
         rng = np.random.default_rng(42)
         strata = np.stack([(rng.permutation(initial) + rng.random(initial)) / initial
@@ -197,7 +203,7 @@ def sweep(env_name, args, *, train_fn):
             state["pending"] = None
             save(path, state)
             save(root / "pareto.json", frontier(state["records"]))
-            best = [max(r["values"][j] for r in state["records"] if "values" in r) for j in range(4)]
+            best = [max(r["values"][j] for r in state["records"] if "values" in r) for j in range(len(OBJECTIVES))]
             print(f"Trial {index + 1}: {dict(zip(OBJECTIVES, values))}")
             print(f"Best per objective so far (may be different trials): {dict(zip(OBJECTIVES, best))}")
         # Regenerate the derived archive if interrupted between the two atomic writes.
@@ -217,6 +223,8 @@ def check_suggestion(search_dir):
     path = Path(search_dir) / "state.json"
     before = path.read_bytes()
     state = json.loads(before)
+    if state.get("objectives") != OBJECTIVES:
+        raise ValueError("Run --use-final-objectives SEARCH_DIR before checking the new objective set")
     paths = _space_paths(state["identity"]["sweep"])
     print(f"Installed Torch: {torch.__version__}; BoTorch: {botorch.__version__}", flush=True)
     print(f"Complete observations: {sum('values' in r for r in state['records'])}; "
@@ -232,8 +240,62 @@ def check_suggestion(search_dir):
     print("Bayesian selection check passed; search state was not modified.", flush=True)
 
 
+def use_final_objectives(search_dir):
+    root = Path(search_dir)
+    lock = root / "search.lock"
+    with lock.open("x"):
+        pass
+    try:
+        path = root / "state.json"
+        before = path.read_bytes()
+        state = json.loads(before)
+        if state["objectives"] == OBJECTIVES:
+            save(root / "pareto.json", frontier(state["records"]))
+            print("Already using final objectives; no changes required.")
+            return
+        if state["objectives"] != LEGACY_OBJECTIVES or state["pending"] is not None:
+            raise ValueError("Migration requires the old four objectives and no pending trial")
+        for record in state["records"]:
+            if "values" not in record:
+                continue
+            old = record["values"]
+            if len(old) != 4 or not all(math.isfinite(v) for v in old):
+                raise ValueError("Invalid historical objective vector")
+            final = [r for r in record["evaluations"]
+                     if r.get("eval/requested_agent_steps") == POINTS[-1]]
+            if len(final) != 1:
+                raise ValueError("Missing historical final evaluation")
+            row = final[0]
+            values = [row["eval/sp_score"], row["eval/hr_score"], -row["eval/hr_mean_did_collide"]]
+            if any(not math.isclose(a, b, rel_tol=1e-12, abs_tol=1e-12)
+                   for a, b in zip(values, old[1:])):
+                raise ValueError("Stored objectives disagree with historical final metrics")
+            record["legacy_four_objectives"] = old
+            record["values"] = values
+        backup = root / "state.before_final_objectives.json"
+        if backup.exists():
+            if backup.read_bytes() != before:
+                raise ValueError("Existing migration backup differs; preserve it and inspect before retrying")
+        else:
+            with backup.open("xb") as file:
+                file.write(before)
+        state["objectives"] = OBJECTIVES
+        save(path, state)
+        save(root / "pareto.json", frontier(state["records"]))
+        print(f"Converted {sum('values' in r for r in state['records'])} complete observations; "
+              "removed early SP from fitting; preserved skipped trials and original evaluations.")
+    finally:
+        lock.unlink()
+
+
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("--check-suggestion", required=True, metavar="SEARCH_DIR")
-    check_suggestion(parser.parse_args().check_suggestion)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check-suggestion", metavar="SEARCH_DIR")
+    mode.add_argument("--use-final-objectives", metavar="SEARCH_DIR")
+    args = parser.parse_args()
+    if args.check_suggestion:
+        check_suggestion(args.check_suggestion)
+    else:
+        use_final_objectives(args.use_final_objectives)
