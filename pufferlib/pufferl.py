@@ -1227,7 +1227,7 @@ class SwanLabLogger:
         from pathlib import Path
 
         path = Path(path).resolve()
-        self.run.save(path.name, base_path=str(path.parent), policy="now")
+        self.run.save(str(path), base_path=str(path.parent), policy="now")
 
     def finish(self, success):
         self.run.finish(state="success" if success else "crashed",
