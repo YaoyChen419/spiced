@@ -87,7 +87,17 @@ class Drive(pufferlib.PufferEnv):
         obs_partner_noise_pos=0.0,
         async_resets=True,
         capture_transitions=False,
+        capture_world_model=False,
+        capture_planner_state=False,
     ):
+        self.capture_planner_state = capture_planner_state or capture_world_model
+        if self.capture_planner_state and (dynamics_model != "delta_local" or not hasattr(binding, "vec_wm_current")):
+            raise pufferlib.APIUsageError("Planner state requires delta_local and the rebuilt C extension")
+        self.capture_world_model = capture_world_model
+        if capture_world_model and (not capture_transitions or dynamics_model != "delta_local"):
+            raise pufferlib.APIUsageError("World-model capture requires delta_local and capture_transitions")
+        if capture_world_model and (not hasattr(binding, "set_wm_buffers") or not hasattr(binding, "vec_wm_current")):
+            raise pufferlib.APIUsageError("World-model transition interface is missing; rebuild the extension")
         self.capture_transitions = capture_transitions
         if capture_transitions:
             if not hasattr(binding, "set_transition_buffers"):
@@ -272,6 +282,12 @@ class Drive(pufferlib.PufferEnv):
         )
         self.transition_terminals = np.zeros(self.num_agents, dtype=np.uint8) if capture_transitions else None
         self.transition_final_valid = np.zeros(self.num_agents, dtype=np.uint8) if capture_transitions else None
+        if capture_world_model:
+            self.wm_states = np.zeros((self.num_agents, 2, 13), dtype=np.float32)
+            self.wm_events = np.zeros((self.num_agents, 3), dtype=np.uint8)
+            self.wm_goal_observations = np.zeros_like(self.observations)
+        if self.capture_planner_state:
+            self.enable_planning_context()
         self.env_ids = []
         for i in range(num_envs):
             cur = agent_offsets[i]
@@ -322,6 +338,8 @@ class Drive(pufferlib.PufferEnv):
                     env_id, self.transition_observations[cur:nxt],
                     self.transition_terminals[cur:nxt], self.transition_final_valid[cur:nxt],
                 )
+            if self.capture_world_model:
+                binding.set_wm_buffers(env_id, self.wm_states[cur:nxt], self.wm_events[cur:nxt], self.wm_goal_observations[cur:nxt])
             self.env_ids.append(env_id)
 
         # Approximation to check if we should ever resample or not
@@ -345,12 +363,39 @@ class Drive(pufferlib.PufferEnv):
 
     def reset(self, seed=0):
         binding.vec_reset(self.c_envs, seed)
+        if self.capture_planner_state:
+            self.wm_generation += 1
+            self.wm_step.fill(0)
         self.tick = 0
         self.truncations[:] = 0
         if self.capture_transitions:
             self.transition_terminals.fill(0)
             self.transition_final_valid.fill(0)
-        return self.observations, []
+        return self.observations, ([self._wm_current_info()] if self.capture_world_model else [])
+
+    def _wm_current_info(self):
+        return {"_spiced_current": dict(offset=0, count=self.num_agents, **self.get_planning_context())}
+
+    def enable_planning_context(self):
+        """Attach read-only current metadata before a direct eval/render rollout."""
+        if hasattr(self, "wm_current"):
+            return
+        if self.dynamics_model != "delta_local" or not hasattr(binding, "vec_wm_current"):
+            raise pufferlib.APIUsageError("Planning metadata requires delta_local and rebuilt native extension")
+        self.capture_planner_state = True
+        self.wm_generation = np.zeros(self.num_agents, dtype=np.int64)
+        self.wm_step = np.zeros(self.num_agents, dtype=np.int64)
+        self.wm_current = np.zeros((self.num_agents, 14), dtype=np.float32)
+
+    def get_planning_context(self):
+        """Read current state without training capture or asynchronous resets."""
+        if not self.capture_planner_state:
+            raise pufferlib.APIUsageError("Enable capture_planner_state before loading a two-frame evaluation policy")
+        binding.vec_wm_current(self.c_envs, self.wm_current)
+        if self.needs_resampling and self.resample_frequency > 0:
+            self.wm_current[:, 13] = np.minimum(self.wm_current[:, 13], self.resample_frequency - self.tick)
+        return dict(state=self.wm_current.copy(), generation=self.wm_generation.copy(), step=self.wm_step.copy(),
+                    scene=np.repeat(np.arange(self.num_envs, dtype=np.int64), np.diff(self.agent_offsets)))
 
     def resample_maps(self):
         """Resample environment maps."""
@@ -426,6 +471,8 @@ class Drive(pufferlib.PufferEnv):
                     env_id, self.transition_observations[cur:nxt],
                     self.transition_terminals[cur:nxt], self.transition_final_valid[cur:nxt],
                 )
+            if self.capture_world_model:
+                binding.set_wm_buffers(env_id, self.wm_states[cur:nxt], self.wm_events[cur:nxt], self.wm_goal_observations[cur:nxt])
             self.env_ids.append(env_id)
         self.c_envs = binding.vectorize(*self.env_ids)
         self._resample_count += 1
@@ -439,6 +486,11 @@ class Drive(pufferlib.PufferEnv):
         self.truncations[:] = 0
         self.actions[:] = actions
         binding.vec_step(self.c_envs)
+        if self.capture_world_model:
+            # Copy before logging/map replacement can reuse native buffers.
+            wm = dict(states=self.wm_states.copy(), events=self.wm_events.copy(),
+                      scene=np.repeat(np.arange(self.num_envs, dtype=np.int64), np.diff(self.agent_offsets)),
+                      generation=self.wm_generation.copy(), step=self.wm_step.copy())
         if self.capture_transitions:
             true_terminals = self.transition_terminals.copy()
             final_indices = np.flatnonzero(self.transition_final_valid)
@@ -456,6 +508,7 @@ class Drive(pufferlib.PufferEnv):
                 if log:
                     info.append(log)
 
+        map_replaced = False
         if self.needs_resampling:
             if self.tick > 0 and self.resample_frequency > 0 and self.tick % self.resample_frequency == 0:
                 # Resample batch of scenes used for training
@@ -466,7 +519,22 @@ class Drive(pufferlib.PufferEnv):
                     final_indices = np.arange(self.num_agents)
                     final_observations = map_final
                 self.resample_maps()
+                map_replaced = True
 
+        if self.capture_planner_state:
+            # A frozen evaluation timeout is not a scene reset.
+            ended = self.truncations.astype(bool) & (self.async_resets or map_replaced)
+            self.wm_step += 1
+            self.wm_generation += ended
+            self.wm_step[ended] = 0
+            if self.capture_world_model:
+                info.append(self._wm_current_info())
+        if self.capture_world_model:
+            physical_next = self.observations.copy()
+            physical_next[final_indices] = final_observations
+            goal_rows = wm["events"][:, 2].astype(bool)
+            physical_next[goal_rows] = self.wm_goal_observations[goal_rows]
+            wm["next_observations"] = physical_next
         if self.capture_transitions:
             info.append({"_spiced_transition": {
                 "offset": 0, "count": self.num_agents,
@@ -474,6 +542,7 @@ class Drive(pufferlib.PufferEnv):
                 "truncations": self.truncations.copy(),
                 "final_indices": final_indices,
                 "final_observations": final_observations,
+                **({"world_model": wm} if self.capture_world_model else {}),
             }})
         return (self.observations, self.rewards, self.terminals, self.truncations, info)
 

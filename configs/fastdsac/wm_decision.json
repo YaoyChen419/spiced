@@ -1,0 +1,29 @@
+{
+  "model": {
+    "learning_rate": 0.0003,
+    "weight_decay": 0.0,
+    "batch_size": 256,
+    "horizon": 3,
+    "rollout_decay": 0.5,
+    "event_weight": 1.0,
+    "max_grad_norm": 1.0
+  },
+  "planner": {
+    "samples": 32,
+    "particles": 4,
+    "chunk_size": 64
+  },
+  "gate": {
+    "minimum_starts": 64,
+    "minimum_positive_events": 4,
+    "maximum_prediction_ratio": 0.95,
+    "maximum_event_brier": 0.7,
+    "quantile": 0.95
+  },
+  "schedule": {
+    "interval": 64,
+    "updates": 8,
+    "refresh_interval": 1024
+  },
+  "data_agents": 32
+}

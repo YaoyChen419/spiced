@@ -28,6 +28,9 @@ class DriveTransitions:
         self.previous_obs = torch.zeros((self.num_agents, self.n_obs), device=device)
         self.previous_actions = torch.zeros((self.num_agents, self.n_act), device=device)
         self.previous_valid = np.zeros(self.num_agents, dtype=bool)
+        self.capture_world_model = bool(getattr(vecenv.driver_env, "capture_world_model", False))
+        if self.capture_world_model:
+            self.previous_executed_actions = torch.zeros_like(self.previous_actions)
 
     def _receive(self):
         observations, rewards, terminals, truncations, infos, ids, masks = self.vecenv.recv()
@@ -41,6 +44,45 @@ class DriveTransitions:
             raise pufferlib.APIUsageError("Collection requires complete ordered worker agent groups")
         # Native recv arrays can be shared views; own every tensor that survives send.
         observations = torch.as_tensor(np.array(observations, copy=True), device=self.device)
+        # Current-observation metadata is distinct from the preceding transition.
+        self.planning_context = None
+        if not self.capture_world_model:
+            return observations, np.array(rewards, copy=True), infos, ids, np.array(masks, dtype=bool, copy=True)
+        kept_infos = []
+        covered = np.zeros(ids.size, dtype=bool)
+        id_to_row = np.full(self.num_agents, -1, dtype=np.int64)
+        id_to_row[ids] = np.arange(ids.size)
+        current = dict(scene=np.zeros(ids.size, np.int64), state=np.zeros((ids.size, 14), np.float32),
+                       generation=np.zeros(ids.size, np.int64), step=np.zeros(ids.size, np.int64))
+        found = False
+        for info in infos:
+            fields = info.get("_spiced_current") if isinstance(info, dict) else None
+            if fields is None:
+                kept_infos.append(info)
+                continue
+            found = True
+            start, count = fields["offset"], fields["count"]
+            if count <= 0 or start < 0 or start + count > self.num_agents:
+                raise pufferlib.APIUsageError("Invalid current planning-state offsets")
+            rows = id_to_row[start:start + count]
+            if (rows < 0).any() or covered[rows].any():
+                raise pufferlib.APIUsageError("Current planning states must match returned stable IDs exactly once")
+            covered[rows] = True
+            for key, target in current.items():
+                value = np.asarray(fields.get(key))
+                if value.shape != (count, *target.shape[1:]) or value.dtype != target.dtype:
+                    raise pufferlib.APIUsageError("Invalid current planning " + key)
+                target[rows] = value + start if key == "scene" else value
+            remainder = {key: value for key, value in info.items() if key != "_spiced_current"}
+            if remainder:
+                kept_infos.append(remainder)
+        if found:
+            if not covered.all():
+                raise pufferlib.APIUsageError("Incomplete current planning states")
+            self.planning_context = TensorDict(
+                {key: torch.as_tensor(value, device=self.device) for key, value in current.items()},
+                batch_size=[ids.size], device=self.device)
+        infos = kept_infos
         return observations, np.array(rewards, copy=True), infos, ids, np.array(masks, dtype=bool, copy=True)
 
     def reset(self, seed):
@@ -76,6 +118,8 @@ class DriveTransitions:
             policy_actions.cpu().numpy(),
             self.vecenv.single_action_space.low, self.vecenv.single_action_space.high,
         )
+        if self.capture_world_model:
+            self.previous_executed_actions[sent] = torch.as_tensor(executed, device=self.device, dtype=torch.float32)
         self.vecenv.send(executed)
         observations, rewards, infos, ids, masks = self._receive()
         ready = self.pending[ids].copy()
@@ -88,6 +132,12 @@ class DriveTransitions:
         covered = np.zeros(ids.size, dtype=bool)
         next_observations = observations.clone()
         environment_infos = []
+        wm_rows = None
+        if self.capture_world_model:
+            wm_rows = dict(next_observations=np.zeros((ids.size, self.n_obs), np.float32),
+                           scene=np.zeros(ids.size, np.int64), states=np.zeros((ids.size, 2, 13), np.float32),
+                           events=np.zeros((ids.size, 3), np.uint8),
+                           generation=np.zeros(ids.size, np.int64), step=np.zeros(ids.size, np.int64))
         for info in infos:
             transition = info.get("_spiced_transition") if isinstance(info, dict) else None
             if transition is None:
@@ -102,6 +152,15 @@ class DriveTransitions:
             if (metadata_rows < 0).any() or covered[metadata_rows].any():
                 raise pufferlib.APIUsageError("Transition metadata must belong to the returned worker IDs exactly once")
             covered[metadata_rows] = True
+            if wm_rows is not None:
+                wm = transition.get("world_model")
+                if not isinstance(wm, dict):
+                    raise pufferlib.APIUsageError("Missing world-model transition metadata")
+                for key, target in wm_rows.items():
+                    value = np.asarray(wm.get(key))
+                    if value.shape != (count, *target.shape[1:]) or value.dtype != target.dtype:
+                        raise pufferlib.APIUsageError("Invalid world-model " + key)
+                    target[metadata_rows] = value + start if key == "scene" else value
             terminal_flags = np.asarray(transition["terminals"], dtype=bool)
             truncation_flags = np.asarray(transition["truncations"], dtype=bool)
             if terminal_flags.shape != (count,) or truncation_flags.shape != (count,):
@@ -147,6 +206,17 @@ class DriveTransitions:
                 "truncations": torch.as_tensor((truncated & ~terminated)[order], device=self.device).long(),
             },
         }, batch_size=[order.size], device=self.device)
+        if wm_rows is not None:
+            wm = {key: torch.as_tensor(value[order].copy(), device=self.device)
+                  for key, value in wm_rows.items()}
+            wm["executed_actions"] = self.previous_executed_actions[returned].clone()
+            wm["actual_delta"] = wm["states"][:, 1, 5:8].clone()
+            wm["terminated"] = torch.as_tensor(terminated[order], device=self.device)
+            wm["truncated"] = torch.as_tensor(truncated[order], device=self.device)
+            wm["agent_id"] = returned
+            wm["valid"] = torch.as_tensor((ready & masks)[order], device=self.device) & ~(wm["states"][:, 0, 8:11].bool().any(-1))
+            # Kept separate from the existing TD fields, including ppo_proxy rewrites.
+            data["world_model"] = TensorDict(wm, batch_size=[order.size], device=self.device)
         self.pending[ids] = False
         self.last_environment_infos = environment_infos
         self.last_raw_rewards = rewards
@@ -261,4 +331,11 @@ class RecurrentCollector:
         self.reset_pending[reset_workers] = False
         reset_ids = (reset_workers[:, None] * width + np.arange(width)).ravel()
         self.transitions.reset_memory_window(reset_ids)
+        if self.transitions.capture_world_model:
+            clocks = [self.last_worker_metadata[int(worker)] for worker in transition_workers]
+            clocks = torch.as_tensor(clocks, device=self.device).repeat_interleave(width, dim=0)
+            data["world_model", "collection_step"] = clocks[:, 0].long()
+            data["world_model", "memory_window"] = clocks[:, 1].long()
+            data["world_model", "memory_position"] = clocks[:, 2].long()
+            data["world_model", "memory_end"] = clocks[:, 3].bool()
         return data, valid

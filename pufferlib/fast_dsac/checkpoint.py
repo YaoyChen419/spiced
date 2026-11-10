@@ -40,6 +40,13 @@ def read_checkpoint(path):
         checkpoint.get("algorithm"), checkpoint.get("algorithm_source"), checkpoint.get("platform_source")
     ) != ("fastdsac", SOURCE, PLATFORM_SOURCE):
         raise ValueError("Expected a source-identified FastDSAC SPiCED checkpoint")
+    # Trial-010 was saved by the BC branch with regularization disabled.
+    # Accept that metadata without importing its anchor implementation.
+    if checkpoint.get("anchor") or checkpoint["args"].get("anchor_lambda", 0) != 0:
+        raise ValueError("This branch only loads checkpoints trained without an anchor")
+    checkpoint["args"] = {key: value for key, value in checkpoint["args"].items()
+                          if key not in ("anchor_path", "anchor_lambda")}
+    checkpoint["full_args"]["env"].setdefault("capture_world_model", False)
     checkpoint_model_spec(checkpoint)
     checkpoint_collection_spec(checkpoint)
     checkpoint_replay_spec(checkpoint)
@@ -69,7 +76,7 @@ def validate_spaces(checkpoint, env):
         raise ValueError("Checkpoint dynamics model differs from the environment")
 
 
-def save_checkpoint(path, learner, config, env, next_step, counters, *, collection_progress=None):
+def save_checkpoint(path, learner, config, env, next_step, counters, *, collection_progress=None, decision_state=None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     obs, act = env.single_observation_space, env.single_action_space
@@ -103,6 +110,10 @@ def save_checkpoint(path, learner, config, env, next_step, counters, *, collecti
     }
     if learner.model_spec["architecture"] == SHARED_ARCHITECTURE:
         state["shared_trunk_gradient_owner"] = learner.shared_trunk_gradient_owner
+    if decision_state is not None:
+        if decision_state.reference.model_spec != learner.model_spec:
+            raise ValueError("Decision reference differs from the saved FastDSAC architecture")
+        state["decision_state"] = decision_state.state_dict()
     temporary = path.with_suffix(path.suffix + ".tmp")
     try:
         torch.save(state, temporary)
@@ -138,7 +149,9 @@ def _restore_optimizer_state(optimizer, saved, device):
     optimizer.load_state_dict(state)
 
 
-def restore_checkpoint(checkpoint, learner, config, env, mode):
+def restore_checkpoint(checkpoint, learner, config, env, mode, *, decision_state=None):
+    if decision_state is not None and (mode != "resume" or "decision_state" not in checkpoint):
+        raise ValueError("Decision state resume requires a complete decision checkpoint; weights load only initializes FastDSAC")
     validate_spaces(checkpoint, env)
     if checkpoint_model_spec(checkpoint) != learner.model_spec:
         raise ValueError("Checkpoint architecture or encoder settings differ from the learner")
@@ -189,6 +202,8 @@ def restore_checkpoint(checkpoint, learner, config, env, mode):
     torch.set_rng_state(checkpoint["rng"]["torch"])
     if learner.args.cuda and checkpoint["rng"]["cuda"] is not None:
         torch.cuda.set_rng_state(checkpoint["rng"]["cuda"], learner.device)
+    if decision_state is not None:
+        decision_state.load_state_dict(checkpoint["decision_state"])
     return checkpoint["next_step"], dict(checkpoint["counters"])
 
 

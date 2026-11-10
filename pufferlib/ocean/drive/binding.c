@@ -4,8 +4,44 @@
 #define MY_SHARED
 #define MY_PUT
 static PyObject *set_transition_buffers(PyObject *self, PyObject *args);
-#define MY_METHODS {"set_transition_buffers", set_transition_buffers, METH_VARARGS, "Attach optional transition outputs"}
+static PyObject *set_wm_buffers(PyObject *self, PyObject *args);
+static PyObject *vec_wm_current(PyObject *self, PyObject *args);
+#define MY_METHODS {"set_transition_buffers", set_transition_buffers, METH_VARARGS, "Attach optional transition outputs"}, {"set_wm_buffers", set_wm_buffers, METH_VARARGS, "Attach optional world-model transition outputs"}, {"vec_wm_current", vec_wm_current, METH_VARARGS, "Read current ego planning states"}
 #include "../env_binding.h"
+
+static PyObject *vec_wm_current(PyObject *self, PyObject *args) {
+    if (PyTuple_Size(args) != 2) {
+        PyErr_SetString(PyExc_TypeError, "vec_wm_current expects vector handle and output");
+        return NULL;
+    }
+    VecEnv *vec = unpack_vecenv(args);
+    if (!vec) return NULL;
+    PyObject *obj = PyTuple_GetItem(args, 1);
+    if (!PyArray_Check(obj)) {
+        PyErr_SetString(PyExc_TypeError, "Planning output must be a NumPy array");
+        return NULL;
+    }
+    PyArrayObject *out = (PyArrayObject *)obj;
+    int total = 0;
+    for (int i = 0; i < vec->num_envs; i++) {
+        if (vec->envs[i]->dynamics_model != DELTA_LOCAL) {
+            PyErr_SetString(PyExc_ValueError, "Planning requires delta_local");
+            return NULL;
+        }
+        total += vec->envs[i]->active_agent_count;
+    }
+    if (!PyArray_ISCARRAY(out) || PyArray_TYPE(out) != NPY_FLOAT32 || PyArray_NDIM(out) != 2 ||
+        PyArray_DIM(out, 0) != total || PyArray_DIM(out, 1) != 14) {
+        PyErr_SetString(PyExc_ValueError, "Planning output must be writable contiguous float32[agents,14]");
+        return NULL;
+    }
+    float *cursor = PyArray_DATA(out);
+    for (int i = 0; i < vec->num_envs; i++) {
+        capture_wm_current(vec->envs[i], cursor);
+        cursor += vec->envs[i]->active_agent_count * 14;
+    }
+    Py_RETURN_NONE;
+}
 
 static PyObject *set_transition_buffers(PyObject *self, PyObject *args) {
     if (PyTuple_Size(args) != 4) {
@@ -40,6 +76,44 @@ static PyObject *set_transition_buffers(PyObject *self, PyObject *args) {
     env->transition_observations = PyArray_DATA(arrays[0]);
     env->transition_terminals = PyArray_DATA(arrays[1]);
     env->transition_final_valid = PyArray_DATA(arrays[2]);
+    Py_RETURN_NONE;
+}
+
+static PyObject *set_wm_buffers(PyObject *self, PyObject *args) {
+    if (PyTuple_Size(args) != 4) {
+        PyErr_SetString(PyExc_TypeError, "set_wm_buffers expects handle, states, events, goal_observations");
+        return NULL;
+    }
+    Env *env = unpack_env(args);
+    if (!env) return NULL;
+    if (env->dynamics_model != DELTA_LOCAL) {
+        PyErr_SetString(PyExc_ValueError, "World-model capture requires delta_local");
+        return NULL;
+    }
+    PyObject *states = PyTuple_GetItem(args, 1), *events = PyTuple_GetItem(args, 2);
+    if (!PyArray_Check(states) || !PyArray_Check(events)) {
+        PyErr_SetString(PyExc_TypeError, "World-model outputs must be NumPy arrays");
+        return NULL;
+    }
+    PyArrayObject *s = (PyArrayObject *)states, *e = (PyArrayObject *)events;
+    if (!PyArray_ISCARRAY(s) || PyArray_TYPE(s) != NPY_FLOAT32 || PyArray_NDIM(s) != 3 ||
+        PyArray_DIM(s, 0) != env->active_agent_count || PyArray_DIM(s, 1) != 2 || PyArray_DIM(s, 2) != 13 ||
+        !PyArray_ISCARRAY(e) || PyArray_TYPE(e) != NPY_UINT8 || PyArray_NDIM(e) != 2 ||
+        PyArray_DIM(e, 0) != env->active_agent_count || PyArray_DIM(e, 1) != 3) {
+        PyErr_SetString(PyExc_ValueError, "Invalid world-model output shape/dtype/contiguity");
+        return NULL;
+    }
+    PyObject *obj = PyTuple_GetItem(args, 3);
+    if (!PyArray_Check(obj)) { PyErr_SetString(PyExc_TypeError, "Expected goal observation array"); return NULL; }
+    PyArrayObject *o = (PyArrayObject *)obj;
+    int n_obs = EGO_FEATURES + PARTNER_FEATURES * (MAX_AGENTS - 1) + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS;
+    if (!PyArray_ISCARRAY(o) || PyArray_TYPE(o) != NPY_FLOAT32 || PyArray_NDIM(o) != 2 ||
+        PyArray_DIM(o, 0) != env->active_agent_count || PyArray_DIM(o, 1) != n_obs) {
+        PyErr_SetString(PyExc_ValueError, "Invalid goal observation output"); return NULL;
+    }
+    env->wm_goal_observations = PyArray_DATA(o);
+    env->wm_states = PyArray_DATA(s);
+    env->wm_events = PyArray_DATA(e);
     Py_RETURN_NONE;
 }
 

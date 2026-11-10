@@ -34,6 +34,7 @@ class FastDSACPolicy(nn.Module):
         super().__init__()
         if mode not in ("stochastic", "mean"):
             raise ValueError("FastDSAC evaluation mode must be stochastic or mean")
+        self.decision = None
         self.mode = mode
         self.device = torch.device(device)
         torch.set_float32_matmul_precision("high")
@@ -84,6 +85,8 @@ class FastDSACPolicy(nn.Module):
                     state, deterministic=mean)
             else:
                 actions, _ = self.actor.get_actions(self.normalizer(observations), is_deterministic=mean)
+        if self.decision is not None:
+            actions = self.decision.act(observations, state, actions.float())
         return actions.float()
 
 
@@ -92,5 +95,20 @@ def load_policy(config, vecenv):
     validate_spaces(checkpoint, vecenv.driver_env)
     validate_selection(config.get("fastdsac_network"), checkpoint_model_spec(checkpoint))
     validate_timeout_selection(config, checkpoint)
-    return FastDSACPolicy(checkpoint, config["train"]["device"],
-                          config.get("fastdsac_eval_mode", "stochastic"))
+    policy = FastDSACPolicy(checkpoint, config["train"]["device"],
+                            config.get("fastdsac_eval_mode", "stochastic"))
+    control = config.get("fastdsac_eval_control") or ("planner" if "decision_state" in checkpoint else "actor-only")
+    if control not in ("actor-only", "planner"):
+        raise ValueError("Use the paired evaluation entry for control=both")
+    if control == "planner":
+        if "decision_state" not in checkpoint:
+            raise ValueError("Planner inference requires a complete decision checkpoint")
+        driver = vecenv.driver_env
+        if vecenv is not driver or not callable(getattr(driver, "enable_planning_context", None)):
+            raise ValueError("Planner inference requires a live native driver with capture_planner_state enabled")
+        driver.enable_planning_context()
+        if not checkpoint["decision_state"]["ready"]:
+            return policy
+        from .decision_runtime import DecisionInference
+        policy.decision = DecisionInference(checkpoint, policy.device, driver)
+    return policy

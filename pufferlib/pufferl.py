@@ -1875,6 +1875,9 @@ def load_config(env_name, config_dir=None):
     parser.add_argument("--fastdsac-load-mode", choices=["weights", "resume"], default="weights",
                         help="Initialize weights or restore learner state with a fresh replay warmup")
     parser.add_argument("--fastdsac-eval-mode", choices=["stochastic", "mean"], default="stochastic")
+    parser.add_argument("--fastdsac-decision-config", type=str, default=None,
+                        help="Decision JSON; omitted restores saved settings, or use none to disable for a new run")
+    parser.add_argument("--fastdsac-eval-control", choices=["actor-only", "planner", "both"], default=None)
     parser.add_argument("--fastdsac-config", type=str, default=None, help="Optional native JSON override; otherwise read the project FastDSAC INI section")
     parser.add_argument("--fastdsac-per-config", type=str, default=None,
                         help="Optional PER JSON override; otherwise read project INI or saved replay settings")

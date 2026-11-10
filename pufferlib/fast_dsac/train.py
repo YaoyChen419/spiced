@@ -103,6 +103,12 @@ def _configuration(env_name, full_args):
         config["load_model_path"] = checkpoint_path
         config["load_id"] = None
     config["fastdsac_network"] = network
+    from .decision_runtime import configuration as decision_configuration
+    decision_spec = decision_configuration(config, checkpoint)
+    config["fastdsac_decision_spec"] = decision_spec
+    if decision_spec is not None and network != "drive_lstm_shared":
+        raise ValueError("Independent decision learning requires drive_lstm_shared")
+
     config["fastdsac_replay_spec"] = replay_configuration(config, checkpoint)
     timeout = (checkpoint_collection_spec(checkpoint)["timeout_bootstrap"] if checkpoint is not None
                and full_args.get("fastdsac_timeout_bootstrap") is None else None)
@@ -128,6 +134,8 @@ def _configuration(env_name, full_args):
     config["train"]["use_rnn"] = network in RECURRENT_NETWORKS
     env.update(action_type="continuous", uses_memory=False, memory_size=0,
                capture_transitions=True, reg_mode="None")
+    if decision_spec is not None:
+        env["capture_world_model"] = True
     config["vec"]["seed"] = args.seed
     args.env_name = env_name
     device = torch.device(config["train"]["device"])
@@ -239,6 +247,15 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             start_step, counters = restore_checkpoint(checkpoint, learner, config,
                                                       vecenv.driver_env, config.get("fastdsac_load_mode", "weights"))
             print("FastDSAC load: new simulator and empty replay; fresh collection warmup applies")
+        decision = None
+        if config["fastdsac_decision_spec"] is not None:
+            from .decision_runtime import DecisionRuntime
+            decision = DecisionRuntime(learner, collector, config["fastdsac_decision_spec"], config["env"])
+            if checkpoint is not None and config.get("fastdsac_load_mode") == "resume":
+                if "decision_state" not in checkpoint:
+                    raise ValueError("Resume with a decision layer requires its saved state; use weights to add a new model")
+                decision.state.load_state_dict(checkpoint["decision_state"])
+            config["fastdsac_eval_control"] = config.get("fastdsac_eval_control") or "both"
         received, valid_received, sampled, trained, actor_samples, q_updates, actor_updates = (
             counters.get(key, 0) for key in ("received", "valid_received", "sampled", "trained",
                                             "actor_samples", "q_updates", "actor_updates"))
@@ -307,7 +324,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                 if recurrent:
                     with autocast(device_type=learner.amp_device_type,
                                   dtype=learner.amp_dtype, enabled=learner.amp_enabled):
-                        data, valid = collector.step(learner.policy)
+                        data, valid = collector.step(learner.policy if decision is None else decision.policy)
                 else:
                     active = torch.as_tensor(np.flatnonzero(transitions.active), device=device)
                     actions = torch.zeros((transitions.receive_agents, transitions.n_act), device=device)
@@ -322,6 +339,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                         timeout = data["next"]["truncations"].bool()
                         data["next"]["observations"] = torch.where(
                             timeout[:, None], data["observations"], data["next"]["observations"])
+                if decision is not None:
+                    decision.observe(data)
                 replay.extend_workers(data, valid, transitions.transition_ids,
                                       metadata=collector.last_worker_metadata if recurrent else None,
                                       cpu_events=transitions.last_cpu_events)
@@ -386,6 +405,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                         actor_updates += 1
                         actor_samples += learned_positions
             learner.step_schedulers()
+            if decision is not None:
+                decision.update(global_step + 1, q_updates)
             if global_step % profile.frequency == 0:
                 profile.end()
             next_step = global_step + 1
@@ -408,7 +429,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                                              collection_progress=(None if collector is None else {
                                                  key: getattr(collector, key) for key in (
                                                      "window_id", "window_steps", "window_slots",
-                                                     "total_steps", "last_window_slots")}))
+                                                     "total_steps", "last_window_slots")}),
+                                             decision_state=None if decision is None else decision.state)
                 snapshot_metadata = (next_step, counters)
                 if checkpoint_due:
                     # Mark before the SDK call: propagate failures without retrying
@@ -427,10 +449,16 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                     for video in result["videos"]:
                         path = Path(video)
                         prefix = "render/" + ("mean/" if mode == "mean" else "") + path.parent.name
+                        control = None
+                        if decision is not None:
+                            control = path.parent.parent.name if result.get("control_mode") == "both" else result.get("control_mode")
+                            prefix = prefix.replace("render/", "render/" + control + "/", 1)
                         index = video_counts[prefix]
                         video_counts[prefix] += 1
                         key = prefix if index == 0 else f"{prefix}/{index}"
                         caption = f"{path.stem}_agent_steps_{agent_steps}_{mode}"
+                        if control is not None:
+                            caption += "_" + control
                         evaluation_logs[key] = (logger.video(video, caption) if hasattr(logger, "swanlab") else
                                                 logger.wandb.Video(video, format="mp4", caption=caption))
             if done or agent_steps == 0 or time.time() > last_log_time + 0.25 or evaluate_due or render_due or wosac_due:
@@ -444,6 +472,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                          "shared_actor_grad_norm": "fastdsac/shared_actor_grad_norm"}
                 logs = {names.get(key, "losses/" + key): value.detach().float().mean().item()
                         for key, value in (metrics.items() if metrics is not None else ())}
+                if decision is not None:
+                    logs.update(decision.metrics())
                 logs.update(agent_steps=agent_steps,
                             SPS=(agent_steps - last_log_step) / elapsed,
                             uptime=tick - start_time,

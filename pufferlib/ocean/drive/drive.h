@@ -539,6 +539,9 @@ struct Drive {
     float *transition_observations;
     unsigned char *transition_terminals;
     unsigned char *transition_final_valid;
+    float *wm_goal_observations;
+    float *wm_states; // [agent, before/after, ego8, stopped,removed,goal_paid,goal_xy]
+    unsigned char *wm_events; // [agent, collision, offroad, first_goal]
     Log log;
     Log *logs;
     int num_agents;
@@ -1747,6 +1750,9 @@ void remove_bad_trajectories(Drive *env) {
 }
 
 void init(Drive *env) {
+    env->wm_goal_observations = NULL;
+    env->wm_states = NULL;
+    env->wm_events = NULL;
     env->transition_observations = NULL;
     env->transition_terminals = NULL;
     env->transition_final_valid = NULL;
@@ -2617,7 +2623,40 @@ static void move_agent_with_controller(Drive *env, int action_idx, int agent_idx
     }
 }
 
+/* Read-only state corresponding to CURRENT observations, including after reset.
+ * State[8], goal xy, stopped, removed, goal already paid, moves until timeout.
+ * Kept separate from the pre-reset transition snapshots. */
+static void capture_wm_current(Drive *env, float *out) {
+    for (int i = 0; i < env->active_agent_count; i++) {
+        Entity *e = &env->entities[env->active_agent_indices[i]];
+        float *s = out + i * 14;
+        s[0] = e->x; s[1] = e->y; s[2] = e->heading;
+        s[3] = e->vx; s[4] = e->vy;
+        s[5] = e->prev_action_dx; s[6] = e->prev_action_dy; s[7] = e->prev_action_dyaw;
+        s[8] = e->goal_position_x; s[9] = e->goal_position_y;
+        s[10] = e->stopped; s[11] = e->removed; s[12] = e->current_goal_reached;
+        int remaining = env->episode_length - env->timestep - 1;
+        s[13] = remaining > 0 ? remaining : 0;
+    }
+}
+
+static void capture_wm_states(Drive *env, int after) {
+    if (!env->wm_states) return;
+    for (int i = 0; i < env->active_agent_count; i++) {
+        Entity *e = &env->entities[env->active_agent_indices[i]];
+        float *s = env->wm_states + i * 26 + after * 13;
+        s[0] = e->x; s[1] = e->y; s[2] = e->heading;
+        s[3] = e->vx; s[4] = e->vy;
+        s[5] = e->prev_action_dx; s[6] = e->prev_action_dy; s[7] = e->prev_action_dyaw;
+        s[8] = e->stopped; s[9] = e->removed; s[10] = e->current_goal_reached;
+        s[11] = e->goal_position_x; s[12] = e->goal_position_y;
+    }
+}
+
 void c_step(Drive *env) {
+    capture_wm_states(env, 0);
+    if (env->wm_events)
+        memset(env->wm_events, 0, env->active_agent_count * 3 * sizeof(unsigned char));
     if (env->transition_terminals)
         memset(env->transition_terminals, 0, env->active_agent_count * sizeof(unsigned char));
     if (env->transition_final_valid)
@@ -2694,6 +2733,7 @@ void c_step(Drive *env) {
         int offroad_state = env->entities[agent_idx].offroad_state;
 
         if (collision_state == 1 && !agent_is_done) {
+            if (env->wm_events) env->wm_events[i * 3] = 1;
             float r_collision = env->entities[agent_idx].reward_collision_cond;
             env->rewards[i] += r_collision;
             env->logs[i].episode_return += r_collision;
@@ -2712,6 +2752,7 @@ void c_step(Drive *env) {
         }
 
         if (offroad_state == 1 && !agent_is_done) {
+            if (env->wm_events) env->wm_events[i * 3 + 1] = 1;
             float r_off = env->entities[agent_idx].reward_offroad_cond;
             env->rewards[i] += r_off;
             env->logs[i].episode_return += r_off;
@@ -2736,6 +2777,7 @@ void c_step(Drive *env) {
         bool within_speed = current_speed <= env->goal_speed;
 
         if (within_distance && within_speed && !env->entities[agent_idx].current_goal_reached) {
+            if (env->wm_events) env->wm_events[i * 3 + 2] = 1;
             float r_goal = env->entities[agent_idx].reward_goal_cond;
             env->rewards[i] += r_goal;
             env->logs[i].episode_return += r_goal;
@@ -2771,6 +2813,21 @@ void c_step(Drive *env) {
         }
     }
 
+    // Snapshot physical successors before goal removal or world reset.
+    capture_wm_states(env, 1);
+
+    // Only first-goal rows need observations before removal. No RNG/noise here.
+    if (env->wm_goal_observations) {
+        int goal_event = 0;
+        for (int i = 0; i < env->active_agent_count; i++) goal_event |= env->wm_events[i * 3 + 2];
+        if (goal_event) {
+            float *regular = env->observations;
+            env->observations = env->wm_goal_observations;
+            compute_observations(env);
+            env->observations = regular;
+        }
+    }
+
     // Handle agents
     if (env->goal_behavior == GOAL_REMOVE) {
         for (int i = 0; i < env->active_agent_count; i++) {
@@ -2796,6 +2853,14 @@ void c_step(Drive *env) {
                 env->entities[agent_idx].stopped = 1;
                 env->entities[agent_idx].vx = env->entities[agent_idx].vy = 0.0f;
             }
+        }
+    }
+
+    if (env->wm_states) {
+        for (int i = 0; i < env->active_agent_count; i++) {
+            Entity *e = &env->entities[env->active_agent_indices[i]];
+            float *s = env->wm_states + i * 26 + 13;
+            s[8] = e->stopped; s[9] = e->removed; s[10] = e->current_goal_reached;
         }
     }
 

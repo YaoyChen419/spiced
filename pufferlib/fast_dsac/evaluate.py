@@ -30,6 +30,24 @@ def run_evaluation(checkpoint_path, config, output_dir, render=False, *, standar
     """Run existing platform protocols in a child process; propagate failures."""
     if type(standard) is not bool or (wosac is not None and type(wosac) is not bool):
         raise ValueError("Evaluation protocol selectors must be boolean")
+    if config.get("fastdsac_eval_control") == "both":
+        root = Path(output_dir).resolve()
+        root.mkdir(parents=True, exist_ok=False)
+        results = {}
+        for control in ("actor-only", "planner"):
+            selected = copy.deepcopy(config)
+            selected["fastdsac_eval_control"] = control
+            results[control] = run_evaluation(checkpoint_path, selected, root / control,
+                                               render=render, standard=standard, wosac=wosac)
+        combined = copy.deepcopy(results["planner"])
+        combined["control_mode"] = "both"
+        combined["controls"] = results
+        combined["videos"] = results["actor-only"]["videos"] + results["planner"]["videos"]
+        for control, result in results.items():
+            combined["metrics"].update({(key.replace("eval/", "eval/" + control + "/", 1) if key.startswith("eval/") else control + "/" + key): value
+                                          for key, value in result["metrics"].items()})
+        (root / "result.json").write_text(json.dumps(combined, indent=2), encoding="utf-8")
+        return combined
     wosac = config["eval"]["wosac_realism_eval"] if wosac is None else wosac
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=False)
@@ -85,7 +103,10 @@ def _evaluate(request, output_dir):
     config["rnn_name"] = None
     config["train"]["use_rnn"] = spec["architecture"] in RECURRENT_ARCHITECTURES
     config["env"].update(action_type="continuous", uses_memory=False, memory_size=0,
-                          capture_transitions=False, reg_mode="None")
+                          capture_transitions=False, capture_world_model=False,
+                          capture_planner_state=(config.get("fastdsac_eval_control") == "planner"
+                              or (config.get("fastdsac_eval_control") is None and "decision_state" in checkpoint)),
+                          reg_mode="None")
     if config["env"]["dynamics_model"] != "delta_local" or config["env"].get("lambda_value", 0) != 0:
         raise ValueError("Native FastDSAC evaluation requires delta_local and lambda_value=0")
     if config["eval"]["backend"] != "PufferEnv":
@@ -96,6 +117,12 @@ def _evaluate(request, output_dir):
     config["eval"]["render_human_replay_eval"] &= request["render"]
     config["eval"]["render_self_play_eval"] &= request["render"]
     metrics = {}
+    planning = dict(calls=0, corrections=0)
+    def record(policy):
+        decision = getattr(policy, "decision", None)
+        if decision is not None:
+            planning["calls"] += decision.calls
+            planning["corrections"] += decision.corrections
     if standard:
         evaluator = Evaluator(config)
         for mode, enabled, env_config, attr in (
@@ -112,6 +139,7 @@ def _evaluate(request, output_dir):
                 setattr(evaluator, attr, env)
                 policy = load_policy(config, env)
                 evaluator.rollout(policy, mode=mode)
+                record(policy)
                 if render:
                     env.driver_env.stop_recorder(0)
             finally:
@@ -134,7 +162,9 @@ def _evaluate(request, output_dir):
         _workdir(output_dir / "wosac", request["root"], False)
         env = load_env("puffer_drive", cfg)
         try:
-            frame = WOSACEvaluator(cfg).evaluate(cfg, env, load_policy(config, env))
+            policy = load_policy(config, env)
+            frame = WOSACEvaluator(cfg).evaluate(cfg, env, policy)
+            record(policy)
             values = frame.mean().to_dict()
             values.update(total_num_agents=frame["num_agents_per_scene"].sum(),
                           total_unique_scenarios=frame.index.unique().shape[0],
@@ -145,7 +175,8 @@ def _evaluate(request, output_dir):
             env.close()
     # Distinguish stochastic samples from mean actions in benchmark exports.
     return {"metrics": metrics, "wosac_metrics": wosac_metrics,
-            "protocols": {"standard": standard, "wosac": wosac}, "model_spec": spec, "collection_spec": checkpoint_collection_spec(checkpoint), "policy_mode": config.get("fastdsac_eval_mode", "stochastic"),
+            "protocols": {"standard": standard, "wosac": wosac}, "model_spec": spec, "collection_spec": checkpoint_collection_spec(checkpoint), "control_mode": config.get("fastdsac_eval_control") or ("planner" if "decision_state" in checkpoint else "actor-only"),
+            "planning": planning, "policy_mode": config.get("fastdsac_eval_mode", "stochastic"),
             "seed": native["seed"], "environment_reset_seed": 0, "checkpoint": config["load_model_path"],
             "videos": [str(path) for path in sorted(output_dir.glob("*/*.mp4"))]}
 

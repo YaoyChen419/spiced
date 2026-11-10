@@ -12,11 +12,13 @@ import pufferlib.spaces
 def _extend_infos(destination, infos, agent_offset):
     """Preserve optional transition locations across vectorization layers."""
     for info in infos if isinstance(infos, list) else [infos]:
-        if isinstance(info, dict) and "_spiced_transition" in info:
+        if isinstance(info, dict) and ("_spiced_transition" in info or "_spiced_current" in info):
             info = dict(info)
-            transition = dict(info["_spiced_transition"])
-            transition["offset"] += agent_offset
-            info["_spiced_transition"] = transition
+            for key in ("_spiced_transition", "_spiced_current"):
+                if key in info:
+                    transition = dict(info[key])
+                    transition["offset"] += agent_offset
+                    info[key] = transition
         destination.append(info)
 
 
@@ -112,7 +114,7 @@ class Serial:
     def _avg_infos(self):
         infos = {}
         for e in self.infos:
-            if isinstance(e, dict) and "_spiced_transition" in e:
+            if isinstance(e, dict) and ("_spiced_transition" in e or "_spiced_current" in e):
                 continue
             for k, v in pufferlib.unroll_nested_dict(e):
                 if k not in infos:
