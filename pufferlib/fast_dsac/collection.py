@@ -333,7 +333,10 @@ class RecurrentCollector:
         self.transitions.reset_memory_window(reset_ids)
         if self.transitions.capture_world_model:
             clocks = [self.last_worker_metadata[int(worker)] for worker in transition_workers]
-            clocks = torch.as_tensor(clocks, device=self.device).repeat_interleave(width, dim=0)
+            # Async startup can return only unpaired reset observations.
+            # Preserve [0,5] for that legal empty batch, without skipping clocks/resets.
+            clocks = torch.as_tensor(clocks, dtype=torch.long, device=self.device).reshape(-1, 5)
+            clocks = clocks.repeat_interleave(width, dim=0)
             data["world_model", "collection_step"] = clocks[:, 0].long()
             data["world_model", "memory_window"] = clocks[:, 1].long()
             data["world_model", "memory_position"] = clocks[:, 2].long()
