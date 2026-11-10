@@ -40,7 +40,7 @@ class DecisionGate:
             state.ready = False
 
     @torch.no_grad()
-    def calibrate(self, data):
+    def calibrate(self, data, *, cache=None):
         state, planner = self.state, self.planner
         state.ready = False
         state.calibration = None
@@ -49,17 +49,17 @@ class DecisionGate:
         if batch is None:
             return None
         with torch.autocast(device_type=data["observations"].device.type, enabled=False):
-            record = self._calibration(data, batch)
+            record = self._calibration(data, batch, cache)
         state.calibration = record
         state.ready = record["passed"]
         return record
 
-    def _calibration(self, data, batch):
+    def _calibration(self, data, batch, cache=None):
         state, planner = self.state, self.planner
         rows, mask, starts = batch["transitions"], batch["mask"], batch["starts"]
         wm, ref = rows["world_model"], state.reference
-        embedding, memory = initial_context(ref, data, starts, state.model_spec["context_length"])
-        target = teacher_embeddings(ref, wm, mask)
+        embedding, memory = initial_context(ref, data, starts, state.model_spec["context_length"], cache)
+        target = teacher_embeddings(ref, wm, mask, cache, starts)
         length = mask.sum(-1)
         row = torch.arange(length.numel(), device=mask.device)
         last = length - 1

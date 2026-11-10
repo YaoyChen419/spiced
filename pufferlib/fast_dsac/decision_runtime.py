@@ -9,7 +9,8 @@ import torch
 from .decision_gate import DecisionGate, REASONS
 from .planner import FirstActionPlanner
 from .world_model import build_world_model
-from .world_model_learning import update_world_model
+from .world_model_learning import ReferenceCache, update_world_model
+from .world_model_data import sequence_starts
 
 
 def configuration(config, checkpoint=None):
@@ -56,6 +57,7 @@ class DecisionRuntime:
         count = min(width, spec["data_agents"])
         self.indices = [torch.randperm(width, device=device, generator=self.state.model_rng)[:count]
                         for _ in range(workers)]
+        collector.transitions.model_indices = torch.stack(self.indices).cpu().numpy()
         cache_length = max(learner.args.buffer_size, 2 * collector.sequence_length + self.planner.horizon)
         self.buffers = [deque(maxlen=cache_length) for _ in range(workers)]
         self.calls = 0
@@ -109,12 +111,12 @@ class DecisionRuntime:
         return actions, next_memory
 
     def observe(self, data):
-        ids = self.collector.transitions.transition_ids
-        width = self.collector.transitions.agents_per_worker
-        for offset in range(0, len(ids), width):
-            worker = int(ids[offset] // width)
-            # Own only the selected vehicles; never retain an entire replay copy.
-            packet = data.select("observations", "actions", "world_model")[offset + self.indices[worker]].detach()
+        transitions = self.collector.transitions
+        data, ids = transitions.model_data, transitions.model_ids
+        count = transitions.model_indices.shape[1]
+        for offset in range(0, len(ids), count):
+            worker = int(ids[offset] // transitions.agents_per_worker)
+            packet = data[offset:offset + count].detach()
             self.buffers[worker].append(packet)
 
     def update(self, next_step, q_updates):
@@ -127,11 +129,14 @@ class DecisionRuntime:
         length = min(len(b) for b in self.buffers)
         data = torch.cat([torch.stack(list(b)[-length:], dim=1) for b in self.buffers], dim=0)
         try:
+            starts = sequence_starts(data, self.planner.horizon, split="train",
+                                     context_length=self.state.model_spec["context_length"])
+            cache = ReferenceCache(self.state.reference, data)
             for _ in range(schedule["updates"]):
-                metrics = update_world_model(self.state, data)
+                metrics = update_world_model(self.state, data, starts=starts, cache=cache)
                 if metrics is not None:
                     self.last_model = metrics
-            self.gate.calibrate(data)
+            self.gate.calibrate(data, cache=cache)
         except (FloatingPointError, RuntimeError) as error:
             if not isinstance(error, FloatingPointError) and "non-finite" not in str(error):
                 raise

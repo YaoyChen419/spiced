@@ -133,11 +133,21 @@ class DriveTransitions:
         next_observations = observations.clone()
         environment_infos = []
         wm_rows = None
+        model_indices = getattr(self, "model_indices", None)
+        self.model_data = None
         if self.capture_world_model:
-            wm_rows = dict(next_observations=np.zeros((ids.size, self.n_obs), np.float32),
-                           scene=np.zeros(ids.size, np.int64), states=np.zeros((ids.size, 2, 13), np.float32),
-                           events=np.zeros((ids.size, 3), np.uint8),
-                           generation=np.zeros(ids.size, np.int64), step=np.zeros(ids.size, np.int64))
+            if model_indices is None:
+                wm_order = np.arange(ids.size)
+            else:
+                workers = np.unique(ids[ready] // self.agents_per_worker)
+                chosen_ids = (workers[:, None] * self.agents_per_worker + model_indices[workers]).ravel()
+                wm_order = id_to_row[chosen_ids]
+            wm_lookup = np.full(ids.size, -1, dtype=np.int64)
+            wm_lookup[wm_order] = np.arange(wm_order.size)
+            wm_rows = dict(next_observations=np.zeros((wm_order.size, self.n_obs), np.float32),
+                           scene=np.zeros(wm_order.size, np.int64), states=np.zeros((wm_order.size, 2, 13), np.float32),
+                           events=np.zeros((wm_order.size, 3), np.uint8),
+                           generation=np.zeros(wm_order.size, np.int64), step=np.zeros(wm_order.size, np.int64))
         for info in infos:
             transition = info.get("_spiced_transition") if isinstance(info, dict) else None
             if transition is None:
@@ -156,11 +166,13 @@ class DriveTransitions:
                 wm = transition.get("world_model")
                 if not isinstance(wm, dict):
                     raise pufferlib.APIUsageError("Missing world-model transition metadata")
+                model_rows = wm_lookup[metadata_rows]
+                owned = model_rows >= 0
                 for key, target in wm_rows.items():
                     value = np.asarray(wm.get(key))
                     if value.shape != (count, *target.shape[1:]) or value.dtype != target.dtype:
                         raise pufferlib.APIUsageError("Invalid world-model " + key)
-                    target[metadata_rows] = value + start if key == "scene" else value
+                    target[model_rows[owned]] = value[owned] + start if key == "scene" else value[owned]
             terminal_flags = np.asarray(transition["terminals"], dtype=bool)
             truncation_flags = np.asarray(transition["truncations"], dtype=bool)
             if terminal_flags.shape != (count,) or truncation_flags.shape != (count,):
@@ -207,16 +219,23 @@ class DriveTransitions:
             },
         }, batch_size=[order.size], device=self.device)
         if wm_rows is not None:
-            wm = {key: torch.as_tensor(value[order].copy(), device=self.device)
+            model_order = order if model_indices is None else wm_order
+            model_ids = torch.as_tensor(ids[model_order], device=self.device)
+            wm = {key: torch.as_tensor(value[order] if model_indices is None else value, device=self.device)
                   for key, value in wm_rows.items()}
-            wm["executed_actions"] = self.previous_executed_actions[returned].clone()
+            wm["executed_actions"] = self.previous_executed_actions[model_ids]
             wm["actual_delta"] = wm["states"][:, 1, 5:8].clone()
-            wm["terminated"] = torch.as_tensor(terminated[order], device=self.device)
-            wm["truncated"] = torch.as_tensor(truncated[order], device=self.device)
-            wm["agent_id"] = returned
-            wm["valid"] = torch.as_tensor((ready & masks)[order], device=self.device) & ~(wm["states"][:, 0, 8:11].bool().any(-1))
+            wm["terminated"] = torch.as_tensor(terminated[model_order], device=self.device)
+            wm["truncated"] = torch.as_tensor(truncated[model_order], device=self.device)
+            wm["agent_id"] = model_ids
+            wm["valid"] = torch.as_tensor((ready & masks)[model_order], device=self.device) & ~(wm["states"][:, 0, 8:11].bool().any(-1))
             # Kept separate from the existing TD fields, including ppo_proxy rewrites.
-            data["world_model"] = TensorDict(wm, batch_size=[order.size], device=self.device)
+            if model_indices is None:
+                data["world_model"] = TensorDict(wm, batch_size=[order.size], device=self.device)
+            else:
+                self.model_data = TensorDict(dict(observations=self.previous_obs[model_ids],
+                    actions=self.previous_actions[model_ids], world_model=wm), batch_size=[model_order.size], device=self.device)
+                self.model_ids = ids[model_order]
         self.pending[ids] = False
         self.last_environment_infos = environment_infos
         self.last_raw_rewards = rewards
@@ -336,9 +355,15 @@ class RecurrentCollector:
             # Async startup can return only unpaired reset observations.
             # Preserve [0,5] for that legal empty batch, without skipping clocks/resets.
             clocks = torch.as_tensor(clocks, dtype=torch.long, device=self.device).reshape(-1, 5)
-            clocks = clocks.repeat_interleave(width, dim=0)
-            data["world_model", "collection_step"] = clocks[:, 0].long()
-            data["world_model", "memory_window"] = clocks[:, 1].long()
-            data["world_model", "memory_position"] = clocks[:, 2].long()
-            data["world_model", "memory_end"] = clocks[:, 3].bool()
+            model_data = self.transitions.model_data
+            if model_data is None:
+                model_data = data
+                count = width
+            else:
+                count = self.transitions.model_indices.shape[1]
+            clocks = clocks.repeat_interleave(count, dim=0)
+            model_data["world_model", "collection_step"] = clocks[:, 0].long()
+            model_data["world_model", "memory_window"] = clocks[:, 1].long()
+            model_data["world_model", "memory_position"] = clocks[:, 2].long()
+            model_data["world_model", "memory_end"] = clocks[:, 3].bool()
         return data, valid

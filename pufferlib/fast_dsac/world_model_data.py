@@ -9,18 +9,12 @@ import torch
 
 
 @torch.no_grad()
-def sample_sequences(data, batch_size, horizon, *, generator, split, context_length, require_full=False):
-    if (len(data.batch_size) != 2 or type(batch_size) is not int or batch_size <= 0
-            or type(horizon) is not int or horizon <= 0):
-        raise ValueError("Expected [agents,time] real data and positive sampling sizes")
-    if type(context_length) is not int or context_length <= 0:
-        raise ValueError("Reference context length must be positive")
-    device = data["observations"].device
-    if generator is None or generator.device != device:
-        raise ValueError("Model sampling requires its own generator on the data device")
+def sequence_starts(data, horizon, *, split, context_length, require_full=False):
+    """Deterministic eligibility, reusable while the chronological data is fixed."""
     wm = data["world_model"]
-    # Frozen planning reference uses fixed TD-length contexts, independent of
-    # asynchronous live-Actor window boundaries and simulator resets.
+    device = data.device
+    if split not in ("train", "validation"):
+        raise ValueError("Select the training or held-out model split")
     position = wm["collection_step"].remainder(context_length)
     time = torch.arange(data.batch_size[1], device=device)[None].expand_as(position)
     connected = torch.zeros_like(wm["valid"])
@@ -31,22 +25,35 @@ def sample_sequences(data, batch_size, horizon, *, generator, split, context_len
     last_break = torch.where(broken, time, -1).cummax(-1).values
     prefix_start = time - position
     context_complete = (prefix_start >= 0) & (last_break < prefix_start)
-    if split not in ("train", "validation"):
-        raise ValueError("Select the training or held-out model split")
     held_out = (wm["scene"] * 73856093 + wm["generation"] * 19349663).remainder(5) == 0
     eligible = wm["valid"] & context_complete & (held_out if split == "validation" else ~held_out)
     if require_full:
         ended = wm["terminated"] | wm["truncated"]
         for k in range(1, horizon):
             if k >= data.batch_size[1]:
-                return None
+                return eligible.new_empty((0, 2), dtype=torch.long)
             connected = wm["valid"][:, k:] & ~ended[:, k - 1:-1]
             for name in ("agent_id", "scene", "generation"):
                 connected &= wm[name][:, k:] == wm[name][:, :-k]
             connected &= wm["collection_step"][:, k:] == wm["collection_step"][:, :-k] + k
             eligible[:, :-k] &= connected
             eligible[:, -k:] = False
-    starts = eligible.nonzero()
+    return eligible.nonzero()
+
+
+@torch.no_grad()
+def sample_sequences(data, batch_size, horizon, *, generator, split, context_length, require_full=False, starts=None):
+    if (len(data.batch_size) != 2 or type(batch_size) is not int or batch_size <= 0
+            or type(horizon) is not int or horizon <= 0):
+        raise ValueError("Expected [agents,time] real data and positive sampling sizes")
+    if type(context_length) is not int or context_length <= 0:
+        raise ValueError("Reference context length must be positive")
+    device = data["observations"].device
+    if generator is None or generator.device != device:
+        raise ValueError("Model sampling requires its own generator on the data device")
+    wm = data["world_model"]
+    if starts is None:
+        starts = sequence_starts(data, horizon, split=split, context_length=context_length, require_full=require_full)
     if starts.shape[0] == 0:
         return None
     chosen = starts[torch.randint(starts.shape[0], (batch_size,),
