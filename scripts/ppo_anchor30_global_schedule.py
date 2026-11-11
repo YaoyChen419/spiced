@@ -48,7 +48,7 @@ def configuration(pufferl, anchor):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--anchor-path', default='models/anchors/bc_delta_local_200maps_cqrea2y7_gaussian_best.pt')
+    parser.add_argument('--anchor-path', required=True, help='Explicitly approved continuous Gaussian BC checkpoint')
     parser.add_argument('--check-only', action='store_true')
     options = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
