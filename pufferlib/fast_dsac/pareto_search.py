@@ -10,11 +10,18 @@ OBJECTIVES = ["final_sp", "final_hr", "negative_hr_collision"]
 LEGACY_OBJECTIVES = ["early_sp", *OBJECTIVES]
 
 
-def objectives(logs):
+def protocol_points(config):
+    budget = config.get("train", {}).get("total_timesteps", POINTS[-1])
+    if type(budget) is not int or budget <= 0:
+        raise ValueError("Agent-step budget must be a positive integer")
+    return [p for p in POINTS[:-1] if p < budget] + [budget]
+
+
+def objectives(logs, *, points=POINTS):
     rows = []
-    for point in POINTS:
+    for point in points:
         matches = [r for r in logs if r.get("eval/requested_agent_steps") == point]
-        if point != POINTS[-1]:
+        if point != points[-1]:
             rows.extend({k: v for k, v in r.items() if k.startswith("eval/") or k == "agent_steps"}
                         for r in matches)
             continue
@@ -23,7 +30,7 @@ def objectives(logs):
         row = matches[0]
         if row["agent_steps"] < point:
             raise ValueError("Evaluation precedes requested step")
-        for mode in (("hr", "sp") if point == POINTS[-1] else ()):
+        for mode in ("hr", "sp"):
             if (row.get(f"eval/{mode}_populated_scenes", 0) <= 0
                     or row.get(f"eval/{mode}_logged_agents", 0) <= 0):
                 raise ValueError(f"No valid {mode} evaluation statistics at {point}")
@@ -113,8 +120,7 @@ def sweep(env_name, args, *, train_fn):
     if type(args["max_runs"]) is not int or args["max_runs"] <= 0:
         raise ValueError("max-runs must be positive")
     template = suite_configuration(args, "sweep")
-    if template["train"]["total_timesteps"] != POINTS[-1]:
-        raise ValueError("Final-objective Pareto protocol requires a 200M agent-step budget")
+    points = protocol_points(template)
     if template.get("fastdsac_eval_mode", "stochastic") != "stochastic":
         raise ValueError("Pareto protocol requires stochastic evaluation")
     if not all(template["eval"].get(k) for k in ("human_replay_eval", "self_play_eval")):
@@ -134,7 +140,20 @@ def sweep(env_name, args, *, train_fn):
     initial = template.get("fastdsac_sweep_initial_samples", 0)
     if type(initial) is not int or initial < 1 or initial >= template["max_runs"]:
         raise ValueError("Pareto search requires positive initial samples below max-runs")
-    template["fastdsac_eval_agent_steps"] = POINTS
+    template["fastdsac_eval_agent_steps"] = points
+    initial_points = template["sweep"].get("initial_points", [])
+    initial_units = []
+    for point in initial_points:
+        if set(point) != set(paths):
+            raise ValueError("Initial point must specify exactly the search parameters")
+        unit = []
+        for path, node in zip(paths, nodes):
+            value, low, high = point[path], node["min"], node["max"]
+            if not math.isfinite(value) or not low <= value <= high:
+                raise ValueError("Initial point is outside search bounds")
+            unit.append(math.log(value / low) / math.log(high / low)
+                        if node["distribution"] == "log_normal" else (value - low) / (high - low))
+        initial_units.append(unit)
     # max-runs may grow when resuming; all scientific settings must match.
     identity = deepcopy(template)
     for key in ("max_runs", "fastdsac_pareto_dir"):
@@ -169,7 +188,9 @@ def sweep(env_name, args, *, train_fn):
             index = len(state["records"])
             if state["pending"] is None:
                 completed = [r for r in state["records"] if "values" in r]
-                if index == 0:
+                if index < len(initial_units) and len(completed) < 2:
+                    phase, unit = "bootstrap", initial_units[index]
+                elif index == 0:
                     phase, unit = "center", [coordinate(n) for n in nodes]
                 elif len(completed) >= 2:
                     phase = "bayesian"
@@ -196,7 +217,7 @@ def sweep(env_name, args, *, train_fn):
             prepare_trial(trial, trial_paths, "sweep")
             name = f"{template.get('swanlab_run_name') or 'FastDSAC-pareto'}-trial-{index + 1:03d}"
             trial["swanlab_run_name"] = name
-            values, rows = objectives(_train_trial(train_fn, env_name, trial))
+            values, rows = objectives(_train_trial(train_fn, env_name, trial), points=points)
             state["records"].append(dict(index=index, name=name, unit=unit, values=values,
                 parameters=trial["fastdsac_experiment"]["parameters"], evaluations=rows,
                 selection_phase=trial["fastdsac_search_phase"]))

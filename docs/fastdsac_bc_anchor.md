@@ -219,3 +219,22 @@ the early-SP coordinate. All seven complete observations, skipped trial002,
 parameters and evaluation records remain. Then run --check-suggestion, and use
 `GPU=2 bash scripts/fastdsac_shared_pareto.sh 10` to add trials009 and010.
 The original parameter bounds, environment and author90 evaluation are unchanged.
+
+
+### Trial010 anchor30 lambda-only search on AutoDL
+
+Use scripts/fastdsac_trial010_lambda_search.sh from the active project venv.
+GPU=0 bash scripts/fastdsac_trial010_lambda_search.sh 4 starts four serial
+100M agent-step trials (actual100007936 with8192 agents). First lambdas are
+1e-4 and1e-3, then each subsequent suggestion uses all completed observations.
+Only anchor_lambda varies in1e-5..1e-2 logarithmically; the native base config
+freezes trial010 rates, standard-deviation controls and all other native fields.
+The default anchor is models/anchors/bc_delta_local_200maps_cqrea2y7_gaussian_best.pt;
+ANCHOR_PATH may select its verified local path. The script verifies all50000
+training map filenames and retains the200-map author90 stochastic evaluation.
+Final three objectives are measured at100M. Early25M/50M/75M evals are diagnostic.
+State uses runs/trial010-anchor30-lambda-100M, separate from the previous200M
+search. Reuse the same script and directory with total6 to append two trials.
+Never mix100M observations or the current partial lambda0.05 run into the200M
+RL-parameter search. Recovery and manual skip infer the budget from state identity.
+Existing200M searches retain their exact original milestone schedule.

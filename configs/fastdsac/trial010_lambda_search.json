@@ -1,0 +1,25 @@
+{
+  "sweep": {
+    "method": "Protein",
+    "metric": "eval/sp_score",
+    "goal": "maximize",
+    "downsample": 0,
+    "initial_points": [
+      {
+        "fastdsac.anchor_lambda": 0.0001
+      },
+      {
+        "fastdsac.anchor_lambda": 0.001
+      }
+    ],
+    "fastdsac": {
+      "anchor_lambda": {
+        "distribution": "log_normal",
+        "min": 1e-05,
+        "max": 0.01,
+        "mean": 0.0001,
+        "scale": "auto"
+      }
+    }
+  }
+}

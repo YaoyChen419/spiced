@@ -241,7 +241,7 @@ def prepare_trial(config, paths, kind):
 def _space_paths(space, prefix=""):
     result = []
     for name, node in space.items():
-        if not prefix and name in ("method", "metric", "goal", "downsample"):
+        if not prefix and name in ("method", "metric", "goal", "downsample", "initial_points"):
             continue
         path = prefix + name
         if not isinstance(node, dict):

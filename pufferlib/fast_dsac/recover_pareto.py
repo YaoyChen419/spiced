@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 
 from .evaluate import run_evaluation
-from .pareto_search import POINTS, objectives, frontier, save
+from .pareto_search import POINTS, protocol_points, objectives, frontier, save
 
 
 def recover(search_dir, trial_dir):
@@ -16,12 +16,13 @@ def recover(search_dir, trial_dir):
     try:
         path = root / "state.json"
         state = json.loads(path.read_text())
+        points = protocol_points(state["identity"])
         pending = state["pending"]
         if pending is None or pending["index"] != len(state["records"]):
             raise ValueError("No matching pending trial to recover")
         logs = [json.loads(line) for line in (trial / "metrics.jsonl").read_text().splitlines()]
-        if max(row["agent_steps"] for row in logs) < POINTS[-1]:
-            raise ValueError("Trial did not complete its 200M budget")
+        if max(row["agent_steps"] for row in logs) < points[-1]:
+            raise ValueError("Trial did not complete its configured budget")
         from .tools import _space_paths
         space = state["identity"]["sweep"]
         paths = _space_paths(space)
@@ -33,7 +34,7 @@ def recover(search_dir, trial_dir):
                                    else low + (high - low) * unit)
         rows = []
         parameters = None
-        for point in POINTS:
+        for point in points:
             matches = [row for row in logs if row.get("eval/requested_agent_steps") == point]
             if len(matches) != 1:
                 raise ValueError(f"Missing or duplicate scheduled evaluation at {point}")
@@ -71,7 +72,7 @@ def recover(search_dir, trial_dir):
             rows.append({**result["metrics"], "agent_steps": row["agent_steps"],
                          "eval/requested_agent_steps": point})
             print(f"Re-evaluated {point}: {result['metrics']}", flush=True)
-        values, rows = objectives(rows)
+        values, rows = objectives(rows, points=points)
         name = config["swanlab_run_name"]
         state["records"].append(dict(index=pending["index"], name=name,
             unit=pending["unit"], values=values, parameters=parameters, evaluations=rows,

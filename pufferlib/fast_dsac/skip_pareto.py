@@ -4,7 +4,7 @@ import json
 import math
 from pathlib import Path
 
-from .pareto_search import POINTS, save, frontier
+from .pareto_search import POINTS, protocol_points, save, frontier
 
 
 def skip(search_dir, trial_dir, reason):
@@ -18,12 +18,13 @@ def skip(search_dir, trial_dir, reason):
     try:
         path = root / "state.json"
         state = json.loads(path.read_text())
+        points = protocol_points(state["identity"])
         pending = state["pending"]
         if pending is None or pending["index"] != len(state["records"]):
             raise ValueError("No matching pending trial")
         logs = [json.loads(line) for line in (trial / "metrics.jsonl").read_text().splitlines()]
         last_step = max(row["agent_steps"] for row in logs)
-        if last_step >= POINTS[-1]:
+        if last_step >= points[-1]:
             raise ValueError("Trial completed its budget; recover its results instead of skipping it")
         requests = sorted(trial.glob("eval_*/request.json"))
         if not requests:
