@@ -62,6 +62,15 @@ signal.signal(signal.SIGINT, lambda sig, frame: os._exit(0))
 ADVANTAGE_CUDA = shutil.which("nvcc") is not None
 
 
+def ppo_stop_steps(config):
+    """Separate early stopping budget from the global annealing horizon."""
+    stop = config.get("stop_timesteps", 0)
+    total = config["total_timesteps"]
+    if type(stop) is not int or stop < 0 or stop > total:
+        raise ValueError("stop_timesteps must be an integer in [0, total_timesteps]")
+    return stop or total
+
+
 class PuffeRL:
     def __init__(self, config, vecenv, policy, logger=None, full_args=None):
         self.full_args = full_args
@@ -671,7 +680,7 @@ class PuffeRL:
         profile.end()
         logs = None
         self.epoch += 1
-        done_training = self.global_step >= config["total_timesteps"]
+        done_training = self.global_step >= ppo_stop_steps(config)
 
         # Intermittent evaluations
         if self.epoch % self.config["eval"]["eval_interval"] == 0 or done_training:
@@ -912,7 +921,7 @@ class PuffeRL:
         s = Table(box=None, expand=True)
         remaining = "A hair past a freckle"
         if sps != 0:
-            remaining = duration((config["total_timesteps"] - agent_steps) / sps, b2, c2)
+            remaining = duration((ppo_stop_steps(config) - agent_steps) / sps, b2, c2)
 
         s.add_column(f"{c1}Summary", justify="left", vertical="top", width=10)
         s.add_column(f"{c1}Value", justify="right", vertical="top", width=14)
@@ -1293,7 +1302,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     pufferl = PuffeRL(train_config, vecenv, policy, logger, full_args=args)
 
     all_logs = []
-    while pufferl.global_step < train_config["total_timesteps"]:
+    while pufferl.global_step < ppo_stop_steps(train_config):
         if train_config["device"] == "cuda":
             torch.compiler.cudagraph_mark_step_begin()
         pufferl.evaluate()
@@ -1302,7 +1311,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         logs = pufferl.train()
 
         if logs is not None:
-            if pufferl.global_step > 0.20 * train_config["total_timesteps"]:
+            if pufferl.global_step > 0.20 * ppo_stop_steps(train_config):
                 all_logs = [logs]
 
     # Final eval. You can reset the env here, but depending on
