@@ -9,6 +9,8 @@ Usage:
 """
 
 import argparse
+import random
+from pathlib import Path
 import os
 from examples.bc_swanlab import log, log_video, start_run, Image, save_local_model, log_summary, finish
 import torch
@@ -546,7 +548,7 @@ def save_action_distribution_plot(policy, dataset, dynamics_model, num_maps, run
 
 def evaluate(policy, dataloader, device, bin_tolerance=5):
     policy.eval()
-    losses, accuracies = [], []
+    losses, accuracies, counts = [], [], []
     entropy_accum = {}
     head_metrics_accum = {}
 
@@ -560,6 +562,7 @@ def evaluate(policy, dataloader, device, bin_tolerance=5):
             entropy = policy._entropy(batch_obs)
             head_metrics = compute_head_metrics(policy, batch_obs, batch_actions, bin_tolerance)
 
+            counts.append(len(batch_obs))
             losses.append(loss.item())
             accuracies.append(accuracy)
             if isinstance(entropy, dict):
@@ -572,10 +575,10 @@ def evaluate(policy, dataloader, device, bin_tolerance=5):
 
     policy.train()
     return {
-        "loss": np.mean(losses),
-        "accuracy": np.mean(accuracies),
-        **{k: np.mean(v) for k, v in entropy_accum.items()},
-        **{k: np.mean(v) for k, v in head_metrics_accum.items()},
+        "loss": np.average(losses, weights=counts),
+        "accuracy": np.average(accuracies, weights=counts),
+        **{k: np.average(v, weights=counts) for k, v in entropy_accum.items()},
+        **{k: np.average(v, weights=counts) for k, v in head_metrics_accum.items()},
     }
 
 
@@ -700,7 +703,8 @@ def record_rollout_video(policy, dynamics_model, device, video_dir="bc_eval_vide
 # ---------------------------------------------------------------------------
 # Core training loop (called by both single-run and sweep agent)
 # ---------------------------------------------------------------------------
-def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = None, action_type="discrete"):
+def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = None, action_type="discrete", learning_rate=None, batch_size=None, epochs=None,
+          val_patience=None, seed=42):
     output_sizes = get_output_sizes(dynamics_model)
 
     run_config = {**TRAIN_DEFAULTS, "dynamics_model": dynamics_model,
@@ -709,6 +713,16 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
         run_config["num_maps"] = num_maps_override
     if map_dir is not None:
         run_config["map_dir"] = map_dir
+    for key, value in (("learning_rate", learning_rate), ("batch_size", batch_size),
+                       ("epochs", epochs), ("val_patience", val_patience)):
+        if value is not None:
+            if not np.isfinite(value) or value <= 0:
+                raise ValueError(f"Invalid {key}")
+            run_config[key] = value
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    run_config.update(seed=seed, best_metric="validation_nll")
     run, config = start_run(run_config)
 
     lr = config.learning_rate
@@ -732,6 +746,8 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
 
     effective_map_dir = args["env"]["map_dir"]
     checkpoint_path = f"{CHECKPOINT_PATH}/bc_{dynamics_model}_{num_maps}maps_{run.id}{'_gaussian' if action_type == 'continuous' else ''}.pt"
+    best_path = Path(checkpoint_path[:-3]) / "best.pt"
+    best_path.parent.mkdir(parents=True, exist_ok=True)
     checkpoint_save_frequency = 250
 
     env = load_env("puffer_drive", args)
@@ -852,10 +868,17 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
         if epoch % eval_frequency == 0 or stop_training:
             val_metrics = evaluate(policy, val_dataloader, device)
             last_val_loss = val_metrics["loss"]
+            if not np.isfinite(last_val_loss):
+                raise RuntimeError("Nonfinite validation NLL")
             last_val_accuracy = val_metrics["accuracy"]
 
             if last_val_loss < best_val_loss:
                 best_val_loss = last_val_loss
+                save_checkpoint(str(best_path), policy, {
+                    "num_maps": num_maps, "epoch": epoch + 1, "gradient_steps": global_step,
+                    "train_loss": last_train_loss, "train_accuracy": last_train_accuracy,
+                    "val_loss": last_val_loss, "val_accuracy": last_val_accuracy})
+                print(f"[best NLL] epoch={epoch + 1} val_loss={best_val_loss:.6f} -> {best_path}", flush=True)
                 val_patience_counter = 0
             else:
                 val_patience_counter += 1
@@ -918,6 +941,14 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
         "val_loss": last_val_loss,
     }
 
+    if not np.isfinite(last_val_loss):
+        raise RuntimeError("Nonfinite final validation NLL")
+    if last_val_loss < best_val_loss:
+        best_val_loss = last_val_loss
+        save_checkpoint(str(best_path), policy, dict(checkpoint_metrics,
+                        epoch=epoch + 1, gradient_steps=global_step))
+    save_local_model(str(best_path), run)
+    print(f"Best validation NLL={best_val_loss:.6f}: {best_path}")
     save_checkpoint(checkpoint_path, policy, checkpoint_metrics)
     save_local_model(checkpoint_path, run)
     print(
@@ -968,6 +999,11 @@ def parse_args():
             p.add_argument("--map-dir", type=str, default=None, help="Override map_dir")
             p.add_argument("--num-maps", type=int, default=None, help="Override num_maps")
             p.add_argument("--val-patience", type=int, default=None, help="Override val_patience")
+            p.add_argument("--learning-rate", type=float, default=None)
+            p.add_argument("--batch-size", type=int, default=None)
+            p.add_argument("--epochs", type=int, default=None)
+            p.add_argument("--seed", type=int, default=42)
+
         if name == "multi":
             p.add_argument("--map-dir", type=str, default=None, help="Override map_dir for all runs")
 
@@ -986,6 +1022,8 @@ if __name__ == "__main__":
             action_type=args.action_type,
             map_dir=args.map_dir,
             num_maps_override=args.num_maps,
+            learning_rate=args.learning_rate, batch_size=args.batch_size, epochs=args.epochs,
+            val_patience=args.val_patience, seed=args.seed,
         )
 
     elif args.mode == "multi":
