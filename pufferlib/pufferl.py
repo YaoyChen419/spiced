@@ -229,6 +229,12 @@ class PuffeRL:
         self.vecenv = vecenv
         self.epoch = 0
         self.global_step = 0
+        self.eval_agent_steps = (full_args or {}).get("ppo_eval_agent_steps")
+        self.last_eval_step = 0
+        if self.eval_agent_steps is not None and (
+                self.eval_agent_steps != sorted(set(self.eval_agent_steps))
+                or any(p <= 0 or p > ppo_stop_steps(config) for p in self.eval_agent_steps)):
+            raise ValueError("PPO evaluation steps must be positive, sorted, unique and within the stopping budget")
         self.last_log_step = 0
         self.last_log_time = time.time()
         self.start_time = time.time()
@@ -683,7 +689,11 @@ class PuffeRL:
         done_training = self.global_step >= ppo_stop_steps(config)
 
         # Intermittent evaluations
-        if self.epoch % self.config["eval"]["eval_interval"] == 0 or done_training:
+        eval_due = (any(self.last_eval_step < p <= self.global_step for p in self.eval_agent_steps)
+                    if self.eval_agent_steps is not None
+                    else self.epoch % self.config["eval"]["eval_interval"] == 0)
+        if eval_due or done_training:
+            self.last_eval_step = self.global_step
             human_replay_eval = self.config["eval"]["human_replay_eval"]
             self_play_eval = self.config["eval"]["self_play_eval"]
 
@@ -1829,6 +1839,8 @@ def load_config(env_name, config_dir=None):
     parser.add_argument("--swanlab-project", type=str, default="spiced_self_play")
     parser.add_argument("--swanlab-group", type=str, default="ppo")
     parser.add_argument("--swanlab-run-name", type=str, default=None)
+    parser.add_argument("--ppo-eval-agent-steps", type=int, nargs="+", default=None,
+                        help="Evaluate at the first complete rollout crossing each agent-step milestone")
     parser.add_argument("--wandb", action="store_true", help="Use wandb for logging")
     parser.add_argument("--wandb-project", type=str, default="pufferlib")
     parser.add_argument("--wandb-group", type=str, default="debug")
