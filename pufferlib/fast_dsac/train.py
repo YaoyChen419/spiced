@@ -352,7 +352,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             profile("train", global_step)
             metrics = None
             last_per_sample = None
-            beta = beta_value(replay_config, received, total_agent_slots)
+            beta = beta_value(replay_config, received, total_agent_slots, args.num_envs)
             # A resumed learner cannot sample a missing historical replay pool.
             ready_to_learn = (global_step > args.learning_starts
                               and collection_step > args.learning_starts)
