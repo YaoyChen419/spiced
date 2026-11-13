@@ -177,7 +177,7 @@ def resolve_vector_units(args, config, num_agents):
 
 
 FIELDS = {"prioritized_replay", "per_alpha", "per_beta0", "per_beta_enabled",
-          "per_eps", "per_sequence_length", "per_beta_anneal_steps"}
+          "per_eps", "per_sequence_length"}
 SEMANTICS = {"sampling": "global_segments_with_replacement_v1",
              "priority": "sum_valid_twin_mean_abs_td_eps_alpha_amax_new_v1",
              "importance": "raw_is_q_actor_alpha_valid_position_mean_v1",
@@ -191,9 +191,8 @@ def replay_spec(settings):
         if set(settings) != {"prioritized_replay"}:
             raise ValueError("Disabled PER accepts only prioritized_replay=false; remove unused fields")
         return {"prioritized_replay": False}
-    required = FIELDS - {"per_beta_anneal_steps"}
-    if not required <= set(settings) or set(settings) - FIELDS:
-        raise ValueError(f"Enabled PER requires {sorted(required)}; per_beta_anneal_steps is optional")
+    if set(settings) != FIELDS:
+        raise ValueError(f"Enabled PER requires exactly these explicit fields: {sorted(FIELDS)}")
     if type(settings["per_beta_enabled"]) is not bool:
         raise ValueError("per_beta_enabled must be boolean")
     for key in ("per_alpha", "per_beta0"):
@@ -206,17 +205,7 @@ def replay_spec(settings):
         raise ValueError("per_eps must be a positive normal FP32 value")
     if type(settings["per_sequence_length"]) is not int or settings["per_sequence_length"] <= 0:
         raise ValueError("per_sequence_length must be a positive integer")
-    horizon = settings.get("per_beta_anneal_steps", 0)
-    if type(horizon) is not int or horizon < 0:
-        raise ValueError("per_beta_anneal_steps must be a nonnegative integer agent-step budget")
-    settings = dict(settings)
-    # Omit the default to preserve legacy replay/checkpoint metadata exactly.
-    settings.pop("per_beta_anneal_steps", None)
-    semantics = dict(SEMANTICS)
-    if horizon:
-        settings["per_beta_anneal_steps"] = horizon
-        semantics["beta_progress"] = "received_agent_slots_over_explicit_horizon_ceil_num_envs"
-    return {**settings, **semantics}
+    return {**settings, **SEMANTICS}
 
 
 def checkpoint_replay_spec(checkpoint):
@@ -274,15 +263,10 @@ def learning_budget(spec, args, collection):
     return budget
 
 
-def beta_value(spec, received, total_agent_slots, num_envs=1):
+def beta_value(spec, received, total_agent_slots):
     if not spec["prioritized_replay"] or not spec["per_beta_enabled"]:
         return None
-    horizon = spec.get("per_beta_anneal_steps", 0)
-    if horizon:
-        horizon = ((horizon + num_envs - 1) // num_envs) * num_envs
-    else:
-        horizon = total_agent_slots
-    return spec["per_beta0"] + (1 - spec["per_beta0"]) * min(1.0, received / horizon)
+    return spec["per_beta0"] + (1 - spec["per_beta0"]) * min(1.0, received / total_agent_slots)
 
 
 SHARED_ARCHITECTURE = "drive_lstm_shared_actor_critic_v1"
