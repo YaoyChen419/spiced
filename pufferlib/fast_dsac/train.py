@@ -81,6 +81,12 @@ def _configuration(env_name, full_args):
         raise pufferlib.APIUsageError("SwanLab requires a local --load-model-path; --load-id downloads from W&B")
     checkpoint_path = (resolve_path(full_args) if args.checkpoint_path or full_args.get("load_model_path") or full_args.get("load_id") else None)
     checkpoint = read_checkpoint(checkpoint_path) if checkpoint_path else None
+    beta_steps = full_args.get("fastdsac_per_beta_anneal_steps", 0)
+    if type(beta_steps) is not int or beta_steps < 0:
+        raise ValueError("fastdsac-per-beta-anneal-steps must be a nonnegative integer")
+    if checkpoint is not None and full_args.get("fastdsac_load_mode") == "resume":
+        if beta_steps != checkpoint["full_args"].get("fastdsac_per_beta_anneal_steps", 0):
+            raise ValueError("PER beta horizon differs from checkpoint; start a new run")
     if checkpoint is not None:
         if full_args.get("fastdsac_load_mode", "weights") == "resume" and projection["requires_full_masks"]:
             counts = checkpoint["counters"]
@@ -294,6 +300,9 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             raise ValueError("train_interval_agent_steps must be a nonnegative integer")
         collected_since_update = 0
         total_agent_slots = args.total_timesteps * args.num_envs
+        beta_steps = config.get("fastdsac_per_beta_anneal_steps", 0)
+        beta_agent_slots = ((beta_steps + args.num_envs - 1) // args.num_envs * args.num_envs
+                            if beta_steps else total_agent_slots)
         eval_points = config.get("fastdsac_eval_agent_steps") or []
         if (not isinstance(eval_points, (list, tuple))
                 or any(type(p) is not int or p <= 0 or p > total_agent_slots for p in eval_points)
@@ -352,7 +361,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             profile("train", global_step)
             metrics = None
             last_per_sample = None
-            beta = beta_value(replay_config, received, total_agent_slots)
+            beta = beta_value(replay_config, received, beta_agent_slots)
             # A resumed learner cannot sample a missing historical replay pool.
             ready_to_learn = (global_step > args.learning_starts
                               and collection_step > args.learning_starts)
