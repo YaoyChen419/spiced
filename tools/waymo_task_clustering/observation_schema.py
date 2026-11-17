@@ -1,0 +1,75 @@
+"""Step-1 observation contract, not yet wired into the simulator or policy."""
+from dataclasses import dataclass
+import numpy as np
+
+SCHEMA_VERSION = 'idm_obs_v1'
+# Continuous values are ego-frame meters, m/s, radians, seconds unless named otherwise.
+# Categorical and validity fields remain unnormalized. Unknown != physical zero.
+FIELDS = {
+    'ego': ('speed', 'lateral_speed', 'acceleration', 'previous_dx', 'previous_dy', 'previous_dyaw'),
+    'context': ('goal_x', 'goal_y', 'goal_valid', 'reward_collision', 'reward_offroad', 'reward_goal'),
+    'partners': ('x', 'y', 'vx', 'vy', 'heading', 'length', 'width', 'type', 'lane_role', 'lane_role_valid'),
+    'lanes': ('x', 'y', 'z', 'heading', 'width', 'width_valid', 'speed_limit', 'speed_limit_valid', 'role'),
+    'boundaries': ('x', 'y', 'heading', 'length', 'type', 'crossing_rule', 'crossing_rule_valid'),
+    'controls': ('x', 'y', 'type', 'state', 'state_valid', 'lane_role', 'lane_role_valid'),
+    'reference': ('lateral_mode', 'target_role', 'progress', 'stop_phase', 'valid'),
+    'summary': ('lateral_error', 'heading_error', 'curvature', 'speed_limit', 'lead_gap',
+                'closing_speed', 'lane_valid', 'speed_limit_valid', 'lead_valid'),
+}
+
+
+@dataclass(frozen=True)
+class ObservationLayout:
+    partners: int = 31
+    lanes: int = 4
+    points_per_lane: int = 20
+    boundaries: int = 32
+    controls: int = 16
+
+    def shapes(self):
+        return {name: prefix+(len(fields),) for name, fields in FIELDS.items()
+                for prefix in [dict(partners=(self.partners,), lanes=(self.lanes,self.points_per_lane),
+                                    boundaries=(self.boundaries,), controls=(self.controls,)).get(name, ())]}
+
+    def empty(self):
+        result = {name:np.zeros(shape, dtype=np.float32) for name, shape in self.shapes().items()}
+        result.update({name+'_mask':np.zeros(shape[:-1], dtype=bool)
+                       for name, shape in self.shapes().items() if len(shape)>1})
+        return result
+
+    def validate(self, observation):
+        expected = self.empty()
+        if observation.keys() != expected.keys():
+            raise ValueError('Observation fields differ from schema')
+        for name, template in expected.items():
+            value = np.asarray(observation[name])
+            if value.shape != template.shape or value.dtype != template.dtype:
+                raise ValueError('Invalid shape/dtype: '+name)
+            if not np.isfinite(value).all():
+                raise ValueError('Non-finite observation: '+name)
+            mask = observation.get(name+'_mask')
+            if mask is not None and np.any(value[~mask] != 0):
+                raise ValueError('Padding must be zero: '+name)
+
+    def pack(self, observation):
+        self.validate(observation)
+        # Explicit masks support non-prefix holes and cannot hide valid zeros.
+        return np.concatenate([np.asarray(observation[key],dtype=np.float32).ravel()
+                               for key in self.empty()])
+
+    def unpack(self, flat):
+        flat = np.asarray(flat)
+        if flat.ndim != 1 or flat.dtype != np.float32:
+            raise ValueError('Expected flat float32 observation')
+        result = {}; offset = 0
+        for name, template in self.empty().items():
+            size = template.size
+            values = flat[offset:offset+size]
+            if name.endswith('_mask') and not np.isin(values,[0,1]).all():
+                raise ValueError('Invalid binary mask')
+            result[name] = values.astype(template.dtype).reshape(template.shape)
+            offset += size
+        if offset != flat.size:
+            raise ValueError('Observation size mismatch')
+        self.validate(result)
+        return result
