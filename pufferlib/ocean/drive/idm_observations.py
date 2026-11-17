@@ -1,10 +1,10 @@
 """CPU observation producer for current simulator states and enhanced static maps.
 
-No actor/reference decisions or expert trajectories are accessed. Lane roles,
-widths, matching summaries and reference states remain explicitly invalid until
-those modules are implemented. New physical channels are not normalized yet.
+No actor/reference decisions or expert trajectories are accessed. Road geometry is adapted from PufferDrive 3.0. Unresolved matches,
+missing boundaries and reference states keep explicit invalid markers. New physical channels are not normalized yet.
 """
 from pathlib import Path
+from .idm_relations import RoadRelations, project, curvature
 import numpy as np
 from tools.waymo_task_clustering.enhanced_bin import read
 from tools.waymo_task_clustering.observation_schema import ObservationLayout, SCHEMA_VERSION
@@ -16,10 +16,10 @@ class ObservationProducer:
         self.layout=layout or ObservationLayout()
         self.radius=float(radius); self.height_tolerance=float(height_tolerance)
         if self.radius<=0 or self.height_tolerance<0: raise ValueError('Invalid observation window')
-        self.maps={}; self.previous={}; self.diagnostics=[]
+        self.maps={}; self.roads={}; self.previous={}; self.lane_previous={}; self.diagnostics=[]
 
     def reset(self):
-        self.previous.clear()
+        self.previous.clear();self.lane_previous.clear()
 
     def metadata(self, path):
         key=str(Path(path).resolve())
@@ -29,6 +29,7 @@ class ObservationProducer:
             scenario.ClearField('tracks'); scenario.ClearField('tracks_to_predict')
             scenario.ClearField('objects_of_interest'); scenario.ClearField('timestamps_seconds')
             self.maps[key]=scenario
+            self.roads[key]=RoadRelations(scenario,self.height_tolerance)
         return self.maps[key]
 
     def _near(self, points, ego):
@@ -36,7 +37,8 @@ class ObservationProducer:
         valid=(np.linalg.norm(local[:,:2],axis=1)<=self.radius)&(np.abs(local[:,2])<=self.height_tolerance)
         return local,valid
 
-    def _static(self, o, scenario, ego, frame):
+    def _static(self, o, scenario, ego, frame, roles=None, roads=None):
+        roles=roles or {}
         lanes=[];edges=[];controls=[]
         for feature in scenario.map_features:
             kind=feature.WhichOneof('feature_data')
@@ -66,18 +68,21 @@ class ObservationProducer:
                     # Type namespace: edge subtype 1..2, line subtype 101..108.
                     subtype=int(element.type)+(100 if kind=='road_line' else 0)
                     edges.append((float(np.linalg.norm(local[i,:2])),feature.id,i,
-                        [local[i,0],local[i,1],np.arctan2(delta[1],delta[0]),np.linalg.norm(delta),subtype,0,0]))
+                        [local[i,0],local[i,1],np.arctan2(delta[1],delta[0]),np.linalg.norm(delta),subtype,int(kind=='road_line' and element.type==1),int(kind=='road_edge' or element.type in (1,2,3,6,7))]))
             elif kind=='stop_sign':
                 if not feature.stop_sign.HasField('position'):continue
                 local,valid=self._near([[feature.stop_sign.position.x,feature.stop_sign.position.y,feature.stop_sign.position.z]],ego)
-                if valid[0]:controls.append((float(np.linalg.norm(local[0,:2])),feature.id,[*local[0,:2],1,0,0,0,0]))
-        lanes.sort(key=lambda x:(x[0],x[1]));edges.sort(key=lambda x:x[:3])
-        for i,(_,_,local,selected,lane) in enumerate(lanes[:self.layout.lanes]):
+                linked={roles[x] for x in feature.stop_sign.lane if x in roles}
+                role=next(iter(linked)) if len(linked)==1 else 0
+                if valid[0]:controls.append((float(np.linalg.norm(local[0,:2])),feature.id,[*local[0,:2],1,0,0,role,int(role!=0)]))
+        lanes.sort(key=lambda x:(roles.get(x[1],5),x[0],x[1]));edges.sort(key=lambda x:x[:3])
+        for i,(_,lane_id,local,selected,lane) in enumerate(lanes[:self.layout.lanes]):
             for j,k in enumerate(selected):
                 a=max(0,k-1);b=min(len(local)-1,k+1);delta=local[b,:2]-local[a,:2]
                 if np.linalg.norm(delta)<=1e-6:continue
                 speed=float(lane.speed_limit_mph)*.44704
-                o['lanes'][i,j]=[*local[k],np.arctan2(delta[1],delta[0]),0,0,speed if speed>0 else 0,int(speed>0),0,0]
+                width,width_valid=roads.width(lane_id,k) if roads is not None and lane_id in roads.lanes else (0.,False)
+                o['lanes'][i,j]=[*local[k],np.arctan2(delta[1],delta[0]),width,int(width_valid),speed if speed>0 else 0,int(speed>0),int(lane.type),roles.get(lane_id,0),int(lane_id in roles)]
                 o['lanes_mask'][i,j]=True
         for i,entry in enumerate(edges[:self.layout.boundaries]):
             o['boundaries'][i]=entry[3];o['boundaries_mask'][i]=True
@@ -86,18 +91,25 @@ class ObservationProducer:
             for signal in scenario.dynamic_map_states[frame].lane_states:
                 if not signal.HasField('stop_point'):continue
                 point=signal.stop_point;local,valid=self._near([[point.x,point.y,point.z]],ego)
-                if valid[0]:controls.append((float(np.linalg.norm(local[0,:2])),signal.lane,[*local[0,:2],2,int(signal.state),int(signal.state!=0),0,0]))
+                if valid[0]:controls.append((float(np.linalg.norm(local[0,:2])),signal.lane,[*local[0,:2],2,int(signal.state),int(signal.state!=0),roles.get(signal.lane,0),int(signal.lane in roles)]))
         controls.sort(key=lambda x:x[:2])
         for i,entry in enumerate(controls[:self.layout.controls]):
             o['controls'][i]=entry[2];o['controls_mask'][i]=True
-        return {name:dict(available=n,kept=min(n,cap),truncated=max(0,n-cap)) for name,n,cap in
+        stats={name:dict(available=n,kept=min(n,cap),truncated=max(0,n-cap)) for name,n,cap in
                 [('lanes',len(lanes),self.layout.lanes),('boundaries',len(edges),self.layout.boundaries),('controls',len(controls),self.layout.controls)]}
+        stats['lane_ids']=[int(entry[1]) for entry in lanes[:self.layout.lanes]]
+        return stats
 
     def build(self, states, baseline, offsets, dt, previous_actions=None):
         output=[];self.diagnostics=[]
         for world,(state,lo,hi) in enumerate(zip(states,offsets[:-1],offsets[1:])):
             scenario=self.metadata(state['map_path']);frame=state['timestep']
             actors={row[0]:row for row in state['actors']}
+            roads=self.roads[str(Path(state['map_path']).resolve())]
+            clock=(world,state['map_path']);last=self.lane_previous.get(clock)
+            prior=last[1] if last is not None and frame in (last[0],last[0]+1) else {}
+            matches={i:roads.match(a,prior[i]['lane_id'] if prior.get(i) else None) for i,a in actors.items()}
+            self.lane_previous[clock]=(frame,matches)
             active=state['active_indices']
             if len(active)!=hi-lo:raise ValueError('Native observation ordering differs from active state')
             for slot,index in enumerate(active,lo):
@@ -116,6 +128,7 @@ class ObservationProducer:
                 self.previous[key]=(frame,speed,o['ego'].copy())
                 goal=ego_frame([[ego[13],ego[14]]],ego[5:7],ego[8])[0]
                 o['context'][:]=[*goal,1,*baseline[slot,1:4]]
+                current=matches[index];roles,neighbor_diagnostics=roads.roles(current)
                 nearby=[]
                 for other in actors.values():
                     if other[0]==index or other[4]:continue
@@ -123,10 +136,30 @@ class ObservationProducer:
                     if not valid[0]:continue
                     velocity=relative_velocity([other[9:11]],ego[9:11],ego[8])[0]
                     heading=relative_heading([other[8]],ego[8])[0]
-                    nearby.append((float(np.linalg.norm(local[0,:2])),other[0],[*local[0,:2],*velocity,heading,other[12],other[11],other[2],0,0]))
+                    other_match=matches[other[0]]
+                    role=roles.get(other_match['lane_id'],0) if other_match else 0
+                    nearby.append((float(np.linalg.norm(local[0,:2])),other[0],[*local[0,:2],*velocity,heading,other[12],other[11],other[2],role,int(role!=0)]))
                 nearby.sort(key=lambda x:x[:2])
                 for j,entry in enumerate(nearby[:self.layout.partners]):o['partners'][j]=entry[2];o['partners_mask'][j]=True
-                stats=self._static(o,scenario,ego,frame)
+                stats=self._static(o,scenario,ego,frame,roles,roads)
+                leaders={}
+                visible=[actors[entry[1]] for entry in nearby]
+                if current is not None:
+                    for lane_id,role in roles.items():
+                        if role not in (1,2,3):continue
+                        lane,points=roads.lanes[lane_id]
+                        hit=current if role==1 else project(points,ego[5:8],ego[8],self.height_tolerance)
+                        if hit is None:continue
+                        if role!=1:hit=dict(hit,lane_id=lane_id,error=float(relative_heading([ego[8]],hit['heading'])[0]))
+                        curve,curve_valid=curvature(points,hit['segment'])
+                        lead=roads.leader(hit,ego,visible);leaders[role]=lead
+                        speed=float(lane.speed_limit_mph)*.44704
+                        value=[hit['lateral'],hit['error'],curve,speed if speed>0 else 0,
+                               lead['gap'],lead['closing'],1,int(speed>0),int(lead['valid']),int(curve_valid),int(lead['search_valid'])]
+                        o['lane_summaries'][role-1]=value;o['lane_summaries_mask'][role-1]=True
+                        if role==1:o['summary'][:]=value
+                stats.update(current_lane=current['lane_id'] if current else None,roles=roles,leaders=leaders,
+                             neighbor_candidates=neighbor_diagnostics)
                 stats['partners']=dict(available=len(nearby),kept=min(len(nearby),self.layout.partners),truncated=max(0,len(nearby)-self.layout.partners))
                 self.diagnostics.append(stats);output.append(self.layout.pack(o))
         return np.stack(output)

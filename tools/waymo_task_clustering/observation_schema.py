@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 import numpy as np
 
-SCHEMA_VERSION = 'idm_obs_v1_draft3'
+SCHEMA_VERSION = 'idm_obs_v1_draft5'
 # Continuous values are ego-frame meters, m/s, radians, seconds unless named otherwise.
 # Previous dx/dy/dyaw store bounded normalized action commands in [-1,1].
 # Categorical and validity fields remain unnormalized. Unknown != physical zero.
@@ -15,13 +15,15 @@ FIELDS = {
     'ego': ('speed', 'lateral_speed', 'acceleration', 'previous_dx', 'previous_dy', 'previous_dyaw', 'lateral_speed_valid', 'acceleration_valid', 'previous_action_valid', 'valid'),
     'context': ('goal_x', 'goal_y', 'goal_valid', 'reward_collision', 'reward_offroad', 'reward_goal'),
     'partners': ('x', 'y', 'vx', 'vy', 'heading', 'length', 'width', 'type', 'lane_role', 'lane_role_valid'),
-    'lanes': ('x', 'y', 'z', 'heading', 'width', 'width_valid', 'speed_limit', 'speed_limit_valid', 'role', 'role_valid'),
+    'lanes': ('x', 'y', 'z', 'heading', 'width', 'width_valid', 'speed_limit', 'speed_limit_valid', 'type', 'role', 'role_valid'),
     'boundaries': ('x', 'y', 'heading', 'length', 'type', 'crossing_rule', 'crossing_rule_valid'),
     'controls': ('x', 'y', 'type', 'state', 'state_valid', 'lane_role', 'lane_role_valid'),
     'reference': ('lateral_mode', 'target_role', 'progress', 'stop_phase', 'valid'),
     'summary': ('lateral_error', 'heading_error', 'curvature', 'speed_limit', 'lead_gap',
-                'closing_speed', 'lane_valid', 'speed_limit_valid', 'lead_valid', 'curvature_valid'),
+                'closing_speed', 'lane_valid', 'speed_limit_valid', 'lead_valid', 'curvature_valid', 'lead_search_valid'),
 }
+# Fixed slots: current lane, confirmed-crossable left, confirmed-crossable right.
+FIELDS['lane_summaries'] = FIELDS['summary']
 
 
 @dataclass(frozen=True)
@@ -39,7 +41,7 @@ class ObservationLayout:
 
     def shapes(self):
         return {name: prefix+(len(fields),) for name, fields in FIELDS.items()
-                for prefix in [dict(partners=(self.partners,), lanes=(self.lanes,self.points_per_lane),
+                for prefix in [dict(lane_summaries=(3,), partners=(self.partners,), lanes=(self.lanes,self.points_per_lane),
                                     boundaries=(self.boundaries,), controls=(self.controls,)).get(name, ())]}
 
     def empty(self):
