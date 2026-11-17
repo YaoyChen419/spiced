@@ -5,6 +5,7 @@ missing boundaries and reference states keep explicit invalid markers. New physi
 """
 from pathlib import Path
 from .idm_relations import RoadRelations, project, curvature
+from .idm_reference import ReferenceGenerator
 import numpy as np
 from tools.waymo_task_clustering.enhanced_bin import read
 from tools.waymo_task_clustering.observation_schema import ObservationLayout, SCHEMA_VERSION
@@ -12,14 +13,15 @@ from tools.waymo_task_clustering.observation_geometry import ego_frame, relative
 
 
 class ObservationProducer:
-    def __init__(self, layout=None, radius=50., height_tolerance=2.):
+    def __init__(self, layout=None, radius=50., height_tolerance=2., reference_config=None):
         self.layout=layout or ObservationLayout()
         self.radius=float(radius); self.height_tolerance=float(height_tolerance)
         if self.radius<=0 or self.height_tolerance<0: raise ValueError('Invalid observation window')
+        self.reference=ReferenceGenerator(reference_config)
         self.maps={}; self.roads={}; self.previous={}; self.lane_previous={}; self.diagnostics=[]
 
     def reset(self):
-        self.previous.clear();self.lane_previous.clear()
+        self.previous.clear();self.lane_previous.clear();self.reference.reset()
 
     def metadata(self, path):
         key=str(Path(path).resolve())
@@ -75,7 +77,7 @@ class ObservationProducer:
                 linked={roles[x] for x in feature.stop_sign.lane if x in roles}
                 role=next(iter(linked)) if len(linked)==1 else 0
                 if valid[0]:controls.append((float(np.linalg.norm(local[0,:2])),feature.id,[*local[0,:2],1,0,0,role,int(role!=0)]))
-        lanes.sort(key=lambda x:(roles.get(x[1],5),x[0],x[1]));edges.sort(key=lambda x:x[:3])
+        lanes.sort(key=lambda x:((0 if roles.get(x[1])==5 else roles.get(x[1],6)),x[0],x[1]));edges.sort(key=lambda x:x[:3])
         for i,(_,lane_id,local,selected,lane) in enumerate(lanes[:self.layout.lanes]):
             for j,k in enumerate(selected):
                 a=max(0,k-1);b=min(len(local)-1,k+1);delta=local[b,:2]-local[a,:2]
@@ -100,8 +102,8 @@ class ObservationProducer:
         stats['lane_ids']=[int(entry[1]) for entry in lanes[:self.layout.lanes]]
         return stats
 
-    def build(self, states, baseline, offsets, dt, previous_actions=None):
-        output=[];self.diagnostics=[]
+    def build(self, states, baseline, offsets, dt, previous_actions=None, policy_means=None):
+        output=[];self.diagnostics=[];targets=[];weights=[]
         for world,(state,lo,hi) in enumerate(zip(states,offsets[:-1],offsets[1:])):
             scenario=self.metadata(state['map_path']);frame=state['timestep']
             actors={row[0]:row for row in state['actors']}
@@ -116,7 +118,7 @@ class ObservationProducer:
                 ego=actors[index];o=preserve_baseline(self.layout.empty(),baseline[slot])
                 key=(world,state['map_path'],ego[1]);old=self.previous.get(key)
                 if ego[4]:
-                    self.previous.pop(key,None);output.append(self.layout.pack(o));self.diagnostics.append({'removed':True});continue
+                    self.previous.pop(key,None);self.reference.states.pop(key,None);targets.append(np.zeros(3,np.float32));weights.append(np.zeros(2,np.float32));output.append(self.layout.pack(o));self.diagnostics.append({'removed':True});continue
                 c,s=np.cos(ego[8]),np.sin(ego[8]);vx,vy=ego[9:11]
                 speed=np.copysign(np.hypot(vx,vy),vx*c+vy*s)
                 o['ego'][:2]=[speed,-vx*s+vy*c];o['ego'][6]=1;o['ego'][9]=1
@@ -141,9 +143,18 @@ class ObservationProducer:
                     nearby.append((float(np.linalg.norm(local[0,:2])),other[0],[*local[0,:2],*velocity,heading,other[12],other[11],other[2],role,int(role!=0)]))
                 nearby.sort(key=lambda x:x[:2])
                 for j,entry in enumerate(nearby[:self.layout.partners]):o['partners'][j]=entry[2];o['partners_mask'][j]=True
+                visible=[actors[entry[1]] for entry in nearby]
+                target,weight,context,ref_info=self.reference.generate(key,frame,ego,roads,current,roles,visible,
+                    scenario,dt,state['delta_limits'],None if policy_means is None else policy_means[slot],self.radius)
+                if ref_info.get('target_lane') not in roles and ref_info.get('target_lane') is not None:
+                    roles=dict(roles);roles[ref_info['target_lane']]=5;context=context.copy();context[1]=5
+                    for j,entry in enumerate(nearby[:self.layout.partners]):
+                        hit=matches[entry[1]]
+                        if hit and hit['lane_id']==ref_info['target_lane']:o['partners'][j,-2:]=[5,1]
+                targets.append(target);weights.append(weight);o['reference'][:]=context
+                if ref_info.get('target_summary') is not None:o['reference_summary'][:]=ref_info['target_summary']
                 stats=self._static(o,scenario,ego,frame,roles,roads)
                 leaders={}
-                visible=[actors[entry[1]] for entry in nearby]
                 if current is not None:
                     for lane_id,role in roles.items():
                         if role not in (1,2,3):continue
@@ -159,7 +170,9 @@ class ObservationProducer:
                         o['lane_summaries'][role-1]=value;o['lane_summaries_mask'][role-1]=True
                         if role==1:o['summary'][:]=value
                 stats.update(current_lane=current['lane_id'] if current else None,roles=roles,leaders=leaders,
-                             neighbor_candidates=neighbor_diagnostics)
+                             neighbor_candidates=neighbor_diagnostics,reference=ref_info)
                 stats['partners']=dict(available=len(nearby),kept=min(len(nearby),self.layout.partners),truncated=max(0,len(nearby)-self.layout.partners))
                 self.diagnostics.append(stats);output.append(self.layout.pack(o))
+        self.reference_frames=np.repeat([state['timestep'] for state in states],np.diff(offsets))
+        self.reference_actions=np.stack(targets);self.reference_weights=np.stack(weights)
         return np.stack(output)

@@ -376,11 +376,12 @@ static PyObject *my_get(PyObject *dict, Env *env) {
         int *indices = group == 0 ? env->active_agent_indices : env->static_agent_indices;
         for (int j=0; j<count; j++) {
             int index=indices[j]; Entity *e=&env->entities[index];
-            PyObject *row=Py_BuildValue("(iiiiidddddddddd)", index,e->id,e->type,e->controller,e->removed,
+            PyObject *row=Py_BuildValue("(iiiiiddddddddddddd)", index,e->id,e->type,e->controller,e->removed,
                 (double)e->x+env->world_mean_x,(double)e->y+env->world_mean_y,(double)e->z,
                 (double)atan2f(e->heading_y,e->heading_x),(double)e->vx,(double)e->vy,
                 (double)e->width,(double)e->length,
-                (double)e->goal_position_x+env->world_mean_x,(double)e->goal_position_y+env->world_mean_y);
+                (double)e->goal_position_x+env->world_mean_x,(double)e->goal_position_y+env->world_mean_y,
+                (double)e->prev_action_dx,(double)e->prev_action_dy,(double)e->prev_action_dyaw);
             if (!row || PyList_Append(actors,row)<0) { Py_XDECREF(row); Py_DECREF(actors); Py_DECREF(active); return NULL; }
             Py_DECREF(row);
         }
@@ -391,6 +392,10 @@ static PyObject *my_get(PyObject *dict, Env *env) {
     if (!failed) failed=PyDict_SetItemString(dict,"actors",actors)<0 ||
         PyDict_SetItemString(dict,"active_indices",active)<0 ||
         PyDict_SetItemString(dict,"timestep",step)<0 || PyDict_SetItemString(dict,"map_path",map)<0;
+    PyObject *limits=Py_BuildValue("(ddddd)",(double)DELTA_MAX_DX,(double)DELTA_MAX_DY,
+        (double)DELTA_MAX_DYAW,(double)A_LONG_MAX,(double)MAX_STEER);
+    if (!limits) failed=1;
+    else { if (PyDict_SetItemString(dict,"delta_limits",limits)<0) failed=1; Py_DECREF(limits); }
     Py_DECREF(actors); Py_DECREF(active); Py_XDECREF(step); Py_XDECREF(map);
     return failed ? NULL : dict;
 }

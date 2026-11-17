@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 import numpy as np
 
-SCHEMA_VERSION = 'idm_obs_v1_draft5'
+SCHEMA_VERSION = 'idm_obs_v1_draft6'
 # Continuous values are ego-frame meters, m/s, radians, seconds unless named otherwise.
 # Previous dx/dy/dyaw store bounded normalized action commands in [-1,1].
 # Categorical and validity fields remain unnormalized. Unknown != physical zero.
@@ -18,12 +18,13 @@ FIELDS = {
     'lanes': ('x', 'y', 'z', 'heading', 'width', 'width_valid', 'speed_limit', 'speed_limit_valid', 'type', 'role', 'role_valid'),
     'boundaries': ('x', 'y', 'heading', 'length', 'type', 'crossing_rule', 'crossing_rule_valid'),
     'controls': ('x', 'y', 'type', 'state', 'state_valid', 'lane_role', 'lane_role_valid'),
-    'reference': ('lateral_mode', 'target_role', 'progress', 'stop_phase', 'valid'),
+    'reference': ('lateral_mode', 'target_role', 'progress', 'stop_phase', 'valid', 'longitudinal_mode', 'desired_speed'),
     'summary': ('lateral_error', 'heading_error', 'curvature', 'speed_limit', 'lead_gap',
                 'closing_speed', 'lane_valid', 'speed_limit_valid', 'lead_valid', 'curvature_valid', 'lead_search_valid'),
 }
 # Fixed slots: current lane, confirmed-crossable left, confirmed-crossable right.
 FIELDS['lane_summaries'] = FIELDS['summary']
+FIELDS['reference_summary'] = FIELDS['summary']
 
 
 @dataclass(frozen=True)

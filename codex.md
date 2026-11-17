@@ -6,16 +6,16 @@
 ## 已实现
 - `docs/fastdsac_idm_implementation.md`：实施清单、接口设计与边界。
 - `tools/waymo_task_clustering/enhanced_bin.py`：旧载荷＋完整 WOMD 消息＋版本/长度/SHA256 尾段；一份 bin 保留原始中心线/拓扑/邻道与边界区段/信号。旧几何段不变，不重采样原始元数据。
-- `observation_schema.py` / `observation_geometry.py`：draft3 契约、原始 12 个自车通道、mask、坐标变换、有效位和截断计数。
+- `observation_schema.py` / `observation_geometry.py`：观测契约、原始 12 个自车通道、mask、坐标变换、有效位和截断计数。
 - `pufferlib/ocean/drive/binding.c`：只读 env_get 导出当前创建者（含背景）、速度/尺寸/移除状态、当前帧与地图路径；不读专家轨迹，不改动力学。
-- `idm_observations.py` / `idm_drive.py`：独立 opt-in IDMDrive.reset/step 返回 float32[agents,1765]；地图缓存移除全部车辆轨迹，只用当前信号帧。当前自车/局部周车/候选车道点/边界/交通控制已产生。
+- `idm_observations.py` / `idm_drive.py`：独立 opt-in IDMDrive.reset/step 返回 float32[agents,1778]；地图缓存移除全部车辆轨迹，只用当前信号帧。当前自车/局部周车/候选车道点/边界/交通控制已产生。
 
 ## 固定边界
 - 默认 Drive、训练工厂、编码器、FastDSAC 损失/更新、PER/dense history/ppo_proxy、奖励及精度后端未改。新布局尚不能直接训练。
 - 目标：IDM 纵向＋中心线横向均值软正则替代 BC KL；编码器/LSTM 保持 critic-only。不加 MOBIL、VAE、独立经验池、专家 Q 或梯度投影。
 - 旧归一化 12 通道原样保留；新增量为物理单位；上一动作为有界归一化命令。mask 区分合法零值和空槽。
 - 当前局部窗口 50m/高差2m，无遮挡模型；容量31周车/4车道×20点/32边界/16控制，有截断诊断，未做全量覆盖率或吞吐验收。
-- 参考模式尚未接入；capture_transitions、旧追加 memory、传感器噪声模式显式拒绝。终止前新观测/回放及网络未接通，不能训练。
+- 参考已生成，但尚未接 actor loss；capture_transitions、旧追加 memory、传感器噪声模式显式拒绝。终止前新观测/回放及网络未接通，不能训练。
 - 三维道路保持原转换器过滤；f741b7cfc3ae75a8 的 xy 距离0.08034m/高差5.81796m触发条件已复现，不声称支持多层道路。
 
 ## 已验证（仅 CPU，本地测试不提交）
@@ -31,10 +31,18 @@
 
 ## 最终整体 check 留项
 - 邻道跨越规则当前保守，只确认虚白线；黄色/混合标线语义未细分。最终检查实际覆盖损失，再决定是否扩展。
-- 前车距离采用上游式1m采样估计，非精确保险杠净距；第三步接 IDM 时核对尺度、最小间距及分岔 search_valid，不能把查询不完整当作无前车。
+- 前车距离采用1m采样估计；IDM已按3.0最小间距处理、分岔查询不完整降权。最终近车闭环仍需验收，不能据CPU小例认定真实净距效果。
+- 换道确认、舒适速度与停等阈值为工程默认，仅小例验证，最终按闭环行为验收；这是未验证范围，不是已发现缺陷。
+
+## 第三步已实现（CPU）
+- `idm_reference.py`：复用3.0 IDM公式和有限横移/航向调整；工程适配均值＋持续实测横移确认、锁定目标、平滑过渡/完成/撤回。无 policy_mean 时不猜换道；本步均值仅影响下一步上下文。
+- 限速＋前瞻曲率舒适速度，当前红/黄灯虚拟前车、停止标志停等后放行；闪烁/未知让行降权。换道同时考虑原/目标车道前车与停车约束。
+- C只读导出上一实际执行位移与原生尺度/包络；参考为有界输入命令，按真实delta_local预测执行并对不可达项降权，纵横有效性独立。
+- 契约 draft6，1778维，包含模式/目标角色/进度/停车阶段/期望速度及目标摘要；锁定目标缺席当前邻道时仍保留其几何（角色5）。`reference_snapshot()`复制目标/权重/帧供后续回放对齐，不替换动作。
+- 3.0 C对照：IDM100例＋有限位姿100例通过，位姿误差<5e-7；均值确认/完成/撤回、红绿/弯道/未知让行/停止标志放行及重置小例通过。三图288次真实动作解码及原环境对照通过，未训练，测试未提交。
 
 ## 下一步
-1. 步骤3：参考状态机与纵横向参考。本步均值只更新下一步意图，环境重置与 LSTM 窗口重置分开。
-2. 后续再接分类编码器＋LSTM＋摘要直达 Actor/双Q，并贯通工厂/回放/target/eval/checkpoint，最后替换正则。新布局拒绝旧 checkpoint 直接 resume。
+1. 接分类编码器＋LSTM＋关键摘要直达 Actor/双Q；先查3.0已有实现。
+2. 再接分类编码器＋LSTM＋摘要直达 Actor/双Q，并贯通工厂/回放/target/eval/checkpoint，最后替换正则。新布局拒绝旧 checkpoint 直接 resume。
 
 依据：详细需求在 Windows 工作区 `IDM_MOBIL方案.md` 和“11.16-11.21”聊天；3.0参考固定为 `Emerge-Lab/PufferDrive@73ffdcbbe8e0c37ad82e4785af84f42daba828be` 的 torch.py、drive.h、map_data.h。静态审核、CPU接口验证和训练效果必须分开陈述。
