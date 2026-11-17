@@ -27,20 +27,29 @@ class IdentityWithUpdate(nn.Identity):
         return x
 
 
-def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=None, *, encoder_config=None, recurrent=False, memory_config=None, shared=False, anchor=None):
+def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=None, *, encoder_config=None, recurrent=False, memory_config=None, shared=False, anchor=None, idm_layout=None):
     """Construct native networks and updates without creating an environment/replay.
 
     ``args.num_envs`` and the device flags must describe the caller's vector setup.
     The caller seeds RNGs before construction, collects under no_grad/autocast,
     and supplies native replay fields. No environment or action transform lives here.
+    Explicit ``idm_layout`` selects the typed shared model; it does not enable the
+    training CLI, terminal capture or IDM regularization on its own.
     """
-    if recurrent and (encoder_config is None or args.num_steps != 1 or args.reward_normalization):
+    idm = idm_layout is not None
+    if idm:
+        if not shared or not recurrent or encoder_config is not None or memory_config is not None or n_critic_obs is not None or anchor is not None:
+            raise ValueError("IDM requires symmetric shared recurrence without legacy encoder/memory or BC anchor")
+        from .idm_models import idm_model_spec
+        network = idm_model_spec(args, n_obs, n_act, idm_layout)
+    if recurrent and ((encoder_config is None and not idm) or args.num_steps != 1 or args.reward_normalization):
         raise ValueError("Recurrent FastDSAC requires Drive, one-step replay and reward_normalization=False")
     if args.anchor_lambda > 0 and anchor is None:
         raise ValueError("Enabled BC regularization requires a frozen anchor")
     if shared and not recurrent:
         raise ValueError("Shared FastDSAC requires recurrent=True")
-    network = model_spec(args, n_obs, encoder_config, recurrent=recurrent, memory_config=memory_config)
+    if not idm:
+        network = model_spec(args, n_obs, encoder_config, recurrent=recurrent, memory_config=memory_config)
     if encoder_config is not None and n_critic_obs is not None:
         raise ValueError("Drive integration supports symmetric SPiCED observations only")
     device = torch.device(device)
@@ -95,7 +104,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         actor_cls, critic_cls = DriveActor, DriveCritic
         actor_kwargs["encoder_config"] = network["actor_encoder"]
         critic_kwargs["encoder_config"] = network["critic_encoder"]
-    if recurrent:
+    if recurrent and not idm:
         from .models import RecurrentActor, RecurrentCritic
         actor_cls, critic_cls = RecurrentActor, RecurrentCritic
         memory = memory_from_spec(network)
@@ -103,9 +112,13 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         critic_kwargs["memory_config"] = memory["critic"]
     shared_model = target_model = None
     if shared:
-        from .models import SharedRecurrentModel
-        shared_model = SharedRecurrentModel(args, n_obs, n_act, encoder_config,
-                                            device, memory_config=memory_config)
+        if idm:
+            from .idm_models import IDMSharedRecurrentModel
+            shared_model = IDMSharedRecurrentModel(args, device, layout=idm_layout)
+        else:
+            from .models import SharedRecurrentModel
+            shared_model = SharedRecurrentModel(args, n_obs, n_act, encoder_config,
+                                                device, memory_config=memory_config)
         target_model = shared_model.make_target()
         network = shared_model.model_spec
         actor = actor_detach = shared_model.actor_head
@@ -493,11 +506,14 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         torch._foreach_mul_(tgt_ps, 1.0 - tau)
         torch._foreach_add_(tgt_ps, src_ps, alpha=tau)
 
+    policy_with_mean = shared_model.collect_actions_with_mean if idm else None
     if args.compile:
         compile_mode = args.compile_mode
         update_main = torch.compile(update_main, mode=compile_mode)
         update_pol = torch.compile(update_pol, mode=compile_mode)
         policy = torch.compile(policy, mode=None)
+        if policy_with_mean is not None:
+            policy_with_mean = torch.compile(policy_with_mean, mode=None)
         normalize_obs = torch.compile(obs_normalizer.forward, mode=None)
         normalize_critic_obs = torch.compile(critic_obs_normalizer.forward, mode=None)
         if args.reward_normalization:
@@ -648,6 +664,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         amp_dtype=amp_dtype,
         meanstd=meanstd,
         policy=policy,
+        policy_with_mean=policy_with_mean,
         normalize_obs=normalize_obs,
         normalize_critic_obs=normalize_critic_obs,
         normalize_reward=normalize_reward,

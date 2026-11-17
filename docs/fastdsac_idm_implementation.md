@@ -61,3 +61,10 @@ IDMEncoder适配3.0 DriveBackbone._create_encoder/_encode_and_pool：Linear→La
 IDMObservationMemory复用原step/dense/packed/ObservationHistory unroll。摘要按状态节点token映射，不能把唯一raw token直接等同于分叉后的状态节点；重复token、多parent和重排direct plan已验证。target deepcopy保持LSTM/Cell权重别名，online/target参数独立。
 CPU验证：真实1778维观测、填充/空集合/排列与顺序、各序列路径和分叉/重排、target Q、摘要对Actor/Q的数值影响、既有no_grad边界下actor不更新memory及critic能更新memory、CPU BF16状态FP32、默认旧Actor头初始化一致。仅前向/反向检查，无optimizer训练更新，测试不提交。
 模型组件可独立构造；build_fastdsac/配置架构校验/collector均值传递/终止前新观测回放/评估/checkpoint尚未接通。不能宣称完整训练或CUDA兼容已验证。下一阶段按原清单逐项接入，继续先复用已有实现。
+
+
+## 计算工厂接入（未启用训练入口）
+
+build_fastdsac新增显式idm_layout参数，要求shared/recurrent、布局与三维动作匹配，禁用整体观测/奖励归一化、n_step>1及BC anchor配置，拒绝混入旧Drive编码器/内存配置或非对称观测。独立idm_model_spec记录draft6布局、物理定标、宽度和critic梯度归属；不复用旧Drive的字段/维数公式。
+复用既有共享learner的优化器分区、Gaussian损失、actor no_grad边界和target软更新。collect_actions_with_mean在一次LSTM和头前向后，复用_actor_parameters/sample_actor取得动作和均值，不额外抽样；原collect_actions仍返回动作/状态两项。工厂暴露policy_with_mean，并沿既有compile开关包装；CPU验证未覆盖torch.compile/CUDA运行。
+本地CPU：4条真实观测、两帧因果上下文的一次更新，验证在线干路/Actor/双Q及target参数变化，actor阶段干路梯度清空、target冻结、损失有限；采样动作和RNG推进与原接口完全一致，确定性接口不抽样，错误配置明确拒绝，默认MLP构造通过。测试未提交。环境终止快照、异步worker均值通道、训练CLI、新checkpoint保存/评估重建及IDM损失仍待接通；不能启动完整训练。
