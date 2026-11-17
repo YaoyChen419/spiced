@@ -2,19 +2,24 @@
 from dataclasses import dataclass
 import numpy as np
 
-SCHEMA_VERSION = 'idm_obs_v1'
+SCHEMA_VERSION = 'idm_obs_v1_draft2'
 # Continuous values are ego-frame meters, m/s, radians, seconds unless named otherwise.
 # Categorical and validity fields remain unnormalized. Unknown != physical zero.
+# Preserve all 12 original delta_local ego channels verbatim, including lambda.
+BASELINE_EGO_FIELDS = ('lambda', 'reward_collision', 'reward_offroad', 'reward_goal',
+                       'goal_x_norm', 'goal_y_norm', 'signed_speed_norm', 'width_norm',
+                       'length_norm', 'collision', 'reserved', 'type_norm')
 FIELDS = {
-    'ego': ('speed', 'lateral_speed', 'acceleration', 'previous_dx', 'previous_dy', 'previous_dyaw'),
+    'baseline_ego': BASELINE_EGO_FIELDS,
+    'ego': ('speed', 'lateral_speed', 'acceleration', 'previous_dx', 'previous_dy', 'previous_dyaw', 'lateral_speed_valid', 'acceleration_valid', 'previous_action_valid'),
     'context': ('goal_x', 'goal_y', 'goal_valid', 'reward_collision', 'reward_offroad', 'reward_goal'),
     'partners': ('x', 'y', 'vx', 'vy', 'heading', 'length', 'width', 'type', 'lane_role', 'lane_role_valid'),
-    'lanes': ('x', 'y', 'z', 'heading', 'width', 'width_valid', 'speed_limit', 'speed_limit_valid', 'role'),
+    'lanes': ('x', 'y', 'z', 'heading', 'width', 'width_valid', 'speed_limit', 'speed_limit_valid', 'role', 'role_valid'),
     'boundaries': ('x', 'y', 'heading', 'length', 'type', 'crossing_rule', 'crossing_rule_valid'),
     'controls': ('x', 'y', 'type', 'state', 'state_valid', 'lane_role', 'lane_role_valid'),
     'reference': ('lateral_mode', 'target_role', 'progress', 'stop_phase', 'valid'),
     'summary': ('lateral_error', 'heading_error', 'curvature', 'speed_limit', 'lead_gap',
-                'closing_speed', 'lane_valid', 'speed_limit_valid', 'lead_valid'),
+                'closing_speed', 'lane_valid', 'speed_limit_valid', 'lead_valid', 'curvature_valid'),
 }
 
 
@@ -25,6 +30,11 @@ class ObservationLayout:
     points_per_lane: int = 20
     boundaries: int = 32
     controls: int = 16
+
+    def __post_init__(self):
+        for value in (self.partners, self.lanes, self.points_per_lane, self.boundaries, self.controls):
+            if type(value) is not int or value <= 0:
+                raise ValueError('Capacities must be positive integers')
 
     def shapes(self):
         return {name: prefix+(len(fields),) for name, fields in FIELDS.items()

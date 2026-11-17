@@ -4,7 +4,7 @@
 
 ## 基线与进度
 - 基线：`fastdsac-bcanchor@3a66a279e714072b8493b6ef08cf20e6bf0bedd9`。
-- 相对基线新增本文件、`docs/fastdsac_idm_implementation.md`、`tools/waymo_task_clustering/{enhanced_bin,observation_schema}.py`。训练算法、环境生产路径、编码器、配置未修改。
+- 相对基线新增本文件、`docs/fastdsac_idm_implementation.md`、`tools/waymo_task_clustering/{enhanced_bin,observation_schema,observation_geometry}.py`。训练算法、环境生产路径、编码器、配置未修改。
 - 步骤 1 已开始：增强 bin 的版本化读写与结构化观测契约初版已实现；尚未接通新增字段到 C 观测/策略。地图聚类仍在服务器独立推进。
 - 本地 3 张真实场景：元数据完整还原；同种子/同动作下 baseline 与 enhanced 的 reset＋3 步原生观测逐元素相同；部分当前帧字段的 schema pack/unpack 通过。测试数据和脚本不提交，未启动训练。
 - 增强格式借鉴 3.0 尾部扩展：旧载荷＋完整 Scenario protobuf＋版本/长度/SHA256 footer。原始中心线/区段未重采样；旧 C reader 仍忽略元数据尾段，不能宣称已支持新观测。
@@ -24,6 +24,12 @@
 - 当前观测/参考由当前状态和已有模式生成；本步策略均值更新下一步意图状态，避免循环依赖。参考动作及权重随 transition 保存，不用新策略重判历史意图。
 - 参考状态随环境/车辆生命周期重置；LSTM 采集窗口重置不清空物理参考状态，两种 mask 分开，并沿用 ppo_proxy 的后继选择语义。
 - IDM 加速度按实际 delta_local 公式转换成位移/转角参考；保留原生均值裁剪，不新增硬裁剪。
+
+## CPU 接口预检（2026-11-17）
+- 补齐基线 delta_local 原有 12 个自车通道（含 lambda、奖励条件、目标、尺寸、碰撞和类型），原样保存；旧通道已归一化，不重复归一化。为估计加速度/上一动作/车道角色/曲率补有效标记；schema 为 idm_obs_v1_draft2。
+- 三张真实增强地图各 reset＋3 步：原生当前观测通道 pack/unpack 完全一致；当前 C 状态对应静态几何变换有限；独立解析案例通过位置/相对速度旋转、角度跨界、空槽/合法零值/非前缀 mask/容量与截断校验。CPU，无 GPU/训练，测试不提交。
+- f741b7cfc3ae75a8 被过滤条件已复现：道路边缘点 xy 距离 0.08034m、高差 5.81796m。保留现有拒绝规则；未实现多层道路支持，也不改变服务器正在进行的聚类。
+- 此验证不是新增观测生产器或网络验证；尚未接通可见参与者选择、车道匹配、信号当前状态和完整新观测到 C/策略，容量值也未做全量覆盖率验收。
 
 ## 下一步
 - 完成观测 schema 字段与现有目标/奖励条件的逐项映射；实现新增地图元数据的运行时读取，再测试新字段的产生、坐标变换和有效性。当前 schema 容量为初版设计值，尚未做覆盖率验收。
