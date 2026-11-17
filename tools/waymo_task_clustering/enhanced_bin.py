@@ -12,7 +12,10 @@ import struct
 from pathlib import Path
 
 import numpy as np
-import pipeline
+if __package__:
+    from . import pipeline
+else:
+    import pipeline
 
 FOOTER = struct.Struct('<8sQQ32s')
 MAGIC = b'SPIDM001'

@@ -3,6 +3,7 @@
 #define Env Drive
 #define MY_SHARED
 #define MY_PUT
+#define MY_GET
 static PyObject *set_transition_buffers(PyObject *self, PyObject *args);
 #define MY_METHODS {"set_transition_buffers", set_transition_buffers, METH_VARARGS, "Attach optional transition outputs"}
 #include "../env_binding.h"
@@ -360,4 +361,36 @@ static int my_log(PyObject *dict, Log *log) {
     //  assign_to_dict(dict, "speed_at_goal", log->speed_at_goal);
     //   assign_to_dict(dict, "avg_displacement_error", log->avg_displacement_error);
     return 0;
+}
+
+// Read-only current simulator state for the opt-in IDM observation adapter.
+// Never expose expert trajectories or future signal states here.
+static PyObject *my_get(PyObject *dict, Env *env) {
+    PyObject *actors = PyList_New(0);
+    PyObject *active = PyList_New(env->active_agent_count);
+    if (!actors || !active) { Py_XDECREF(actors); Py_XDECREF(active); return NULL; }
+    for (int i=0; i<env->active_agent_count; i++)
+        PyList_SET_ITEM(active, i, PyLong_FromLong(env->active_agent_indices[i]));
+    for (int group=0; group<2; group++) {
+        int count = group == 0 ? env->active_agent_count : env->static_agent_count;
+        int *indices = group == 0 ? env->active_agent_indices : env->static_agent_indices;
+        for (int j=0; j<count; j++) {
+            int index=indices[j]; Entity *e=&env->entities[index];
+            PyObject *row=Py_BuildValue("(iiiiidddddddddd)", index,e->id,e->type,e->controller,e->removed,
+                (double)e->x+env->world_mean_x,(double)e->y+env->world_mean_y,(double)e->z,
+                (double)atan2f(e->heading_y,e->heading_x),(double)e->vx,(double)e->vy,
+                (double)e->width,(double)e->length,
+                (double)e->goal_position_x+env->world_mean_x,(double)e->goal_position_y+env->world_mean_y);
+            if (!row || PyList_Append(actors,row)<0) { Py_XDECREF(row); Py_DECREF(actors); Py_DECREF(active); return NULL; }
+            Py_DECREF(row);
+        }
+    }
+    PyObject *step=PyLong_FromLong(env->timestep);
+    PyObject *map=PyUnicode_FromString(env->map_name);
+    int failed=!step || !map;
+    if (!failed) failed=PyDict_SetItemString(dict,"actors",actors)<0 ||
+        PyDict_SetItemString(dict,"active_indices",active)<0 ||
+        PyDict_SetItemString(dict,"timestep",step)<0 || PyDict_SetItemString(dict,"map_path",map)<0;
+    Py_DECREF(actors); Py_DECREF(active); Py_XDECREF(step); Py_XDECREF(map);
+    return failed ? NULL : dict;
 }

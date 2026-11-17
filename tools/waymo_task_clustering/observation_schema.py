@@ -2,8 +2,9 @@
 from dataclasses import dataclass
 import numpy as np
 
-SCHEMA_VERSION = 'idm_obs_v1_draft2'
+SCHEMA_VERSION = 'idm_obs_v1_draft3'
 # Continuous values are ego-frame meters, m/s, radians, seconds unless named otherwise.
+# Previous dx/dy/dyaw store bounded normalized action commands in [-1,1].
 # Categorical and validity fields remain unnormalized. Unknown != physical zero.
 # Preserve all 12 original delta_local ego channels verbatim, including lambda.
 BASELINE_EGO_FIELDS = ('lambda', 'reward_collision', 'reward_offroad', 'reward_goal',
@@ -11,7 +12,7 @@ BASELINE_EGO_FIELDS = ('lambda', 'reward_collision', 'reward_offroad', 'reward_g
                        'length_norm', 'collision', 'reserved', 'type_norm')
 FIELDS = {
     'baseline_ego': BASELINE_EGO_FIELDS,
-    'ego': ('speed', 'lateral_speed', 'acceleration', 'previous_dx', 'previous_dy', 'previous_dyaw', 'lateral_speed_valid', 'acceleration_valid', 'previous_action_valid'),
+    'ego': ('speed', 'lateral_speed', 'acceleration', 'previous_dx', 'previous_dy', 'previous_dyaw', 'lateral_speed_valid', 'acceleration_valid', 'previous_action_valid', 'valid'),
     'context': ('goal_x', 'goal_y', 'goal_valid', 'reward_collision', 'reward_offroad', 'reward_goal'),
     'partners': ('x', 'y', 'vx', 'vy', 'heading', 'length', 'width', 'type', 'lane_role', 'lane_role_valid'),
     'lanes': ('x', 'y', 'z', 'heading', 'width', 'width_valid', 'speed_limit', 'speed_limit_valid', 'role', 'role_valid'),

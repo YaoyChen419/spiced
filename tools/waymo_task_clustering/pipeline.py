@@ -16,8 +16,12 @@ sys.path[:0] = [str(ROOT / 'protos'), str(ROOT / 'vendor')]
 import numpy as np
 import google_crc32c
 from waymo_open_dataset.protos import scenario_pb2
-from selection import Config, validate, centered_for_selection, select
-from source_check import check
+if __package__:
+    from .selection import Config, validate, centered_for_selection, select
+    from .source_check import check
+else:
+    from selection import Config, validate, centered_for_selection, select
+    from source_check import check
 
 
 class UnsupportedScene(ValueError):
