@@ -1,7 +1,7 @@
 # fastdsac-idm 当前状态
 
 更新：2026-11-17。每次改动后同步；只保留实际差异、验证和下一步。所有后续步骤先查 3.0/现有实现，再做必要适配，不从头另写。
-基线：`fastdsac-bcanchor@3a66a279e714072b8493b6ef08cf20e6bf0bedd9`。本分支未推送，未启动训练。
+基线：`fastdsac-bcanchor@3a66a279e714072b8493b6ef08cf20e6bf0bedd9`。本分支未推送；仅做CPU短入口验证，未启动正式训练。
 
 ## 已实现
 - `docs/fastdsac_idm_implementation.md`：实施清单、接口设计与边界。
@@ -11,11 +11,11 @@
 - `idm_observations.py` / `idm_drive.py`：独立 opt-in IDMDrive.reset/step 返回 float32[agents,1778]；地图缓存移除全部车辆轨迹，只用当前信号帧。当前自车/局部周车/候选车道点/边界/交通控制已产生。
 
 ## 固定边界
-- 默认 Drive 行为、训练 CLI、旧网络入口、FastDSAC 损失/更新、PER/dense history/ppo_proxy、奖励及精度后端未改。计算工厂/采集器新增显式 IDM 路径，新布局尚不能通过训练入口启动。
+- 默认 Drive 行为、旧网络入口、FastDSAC 损失/更新、PER/dense history/ppo_proxy、奖励及精度后端未改。新增显式 `idm_drive_lstm_shared` 选择，CPU无正则短链路已贯通。
 - 目标：IDM 纵向＋中心线横向均值软正则替代 BC KL；编码器/LSTM 保持 critic-only。不加 MOBIL、VAE、独立经验池、专家 Q 或梯度投影。
 - 旧归一化 12 通道原样保留；新增量为物理单位；上一动作为有界归一化命令。mask 区分合法零值和空槽。
 - 当前局部窗口 50m/高差2m，无遮挡模型；容量31周车/4车道×20点/32边界/16控制，有截断诊断，未做全量覆盖率或吞吐验收。
-- 参考已生成，尚未接 actor loss；旧追加 memory、传感器噪声模式仍显式拒绝。终止前新观测和均值采集已接入，训练 CLI/checkpoint/评估尚未接通。
+- 参考已生成，尚未接 actor loss/参考目标回放；旧追加 memory、传感器噪声模式仍显式拒绝。训练 CLI/checkpoint/评估重建已接入，仅验收CPU小流程。
 - 三维道路保持原转换器过滤；f741b7cfc3ae75a8 的 xy 距离0.08034m/高差5.81796m触发条件已复现，不声称支持多层道路。
 
 ## 已验证（仅 CPU，本地测试不提交）
@@ -45,7 +45,7 @@
 - `pufferlib/idm_encoder.py`：适配3.0两层分类MLP/显式mask/max pooling；车道内保留点序，车道间集合池化。新量按固定物理尺度归一化，类别one-hot、旧12通道不二次归一化。
 - `fast_dsac/idm_models.py`：复用 ObservationMemory 的LSTM/Cell及原Gaussian Actor/双Q；256维状态＋47维无参数关键摘要→303维头输入，头隐藏宽度不变。原模型只新增可选输入维度，默认参数逐项相同。
 - CPU真实观测检查通过：空槽/NaN填充、集合置换、有序点反转、step/dense/packed/历史分叉与重排对齐、target独立/数值一致、两类头实际使用摘要；按既有actor no_grad调用方式验证梯度不进共享编码器/LSTM。CPU BF16下h/c为FP32。
-- actor梯度隔离继续由learner调用边界负责，不由模型隐式detach。checkpoint和评估工厂尚未接通。
+- actor梯度隔离继续由learner调用边界负责，不由模型隐式detach。
 
 ## 计算工厂已接入（CPU）
 - `build_fastdsac(..., recurrent=True, shared=True, idm_layout=...)`显式选择新模型，复用既有共享优化器、损失、actor隔离与target软更新；不伪装成旧Drive布局。校验观测/动作维度、关闭整体归一化、单步回放、无BC配置和旧memory混用。
@@ -58,7 +58,13 @@
 - Serial/Multiprocessing的可选policy_mean侧通道和collector的with_policy_mean显式开关已接入；按当前worker切片传递，缺省帧不沿用旧均值；默认环境不分配均值共享内存、不接受均值。
 - 三图终止前观测/标量状态与未reset长回合镜像一致，显式reset和强制地图替换通过。Serial、每worker一个/多个环境路由、交替有/无均值、错误输入及旧环境兼容通过；真实地图两种backend×两种timeout模式采集→既有回放→303维网络历史重建通过。factory小更新仍通过；测试/编译产物未提交，未训练。
 
+## 训练入口/checkpoint/评估重建已接入（CPU）
+- 显式 `--fastdsac-network idm_drive_lstm_shared` 选择IDMDrive/新模型，并启用均值采集；复用既有PER/dense history和生命周期。首版校验固定64/256编码宽度、256/256循环宽度及无BC配置。
+- schema7保存typed布局/模型、共享干路/target、四组优化器与scheduler；weights/resume保持原有重启契约。布局/版本不一致拒绝；旧架构不能直接resume到新架构，旧schema6仍可保存/推理。
+- 评估只构造memory/actor；从checkpoint恢复容量及权重，HR/SP和WOSAC策略轨迹采样继续传均值。包装器补原生诊断/渲染委托，reset默认seed=0对齐Drive。未改90步/130回合/有效场景统计。
+- 实际CLI配置CPU16 agent-slot短入口通过（PER＋dense history），周期/最终保存、weights/resume、优化器状态和采样动作/h/c/均值重建一致；错误元数据拒绝、旧共享schema6往返通过。HR/SP短fixture与WOSAC两步轨迹采样通过，不是完整评分/真实度评估；未测GPU/compile或吞吐。测试/产物未提交。
+
 ## 下一步
-1. 接训练CLI选择、checkpoint保存/重建和评估工厂，再接IDM参考/权重回放及均值正则。现有checkpoint校验仍拒绝新架构，不能用旧checkpoint直接resume；尚未实现新架构保存/重建。
+1. 接IDM参考目标/权重的回放与均值软正则，再进行整体check。当前入口仅实现新网络无正则流程，不能当作完整IDM方案或效果验证。
 
 依据：详细需求在 Windows 工作区 `IDM_MOBIL方案.md` 和“11.16-11.21”聊天；3.0参考固定为 `Emerge-Lab/PufferDrive@73ffdcbbe8e0c37ad82e4785af84f42daba828be` 的 torch.py、drive.h、map_data.h。静态审核、CPU接口验证和训练效果必须分开陈述。

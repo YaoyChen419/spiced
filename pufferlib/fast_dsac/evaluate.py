@@ -79,6 +79,7 @@ def _evaluate(request, output_dir):
     spec = checkpoint_model_spec(checkpoint)
     validate_selection(config.get("fastdsac_network"), spec)
     validate_timeout_selection(config, checkpoint)
+    config["fastdsac_network"] = next(key for key, value in ARCHITECTURES.items() if value == spec["architecture"])
     native = checkpoint["args"]
     if standard:
         _seed_evaluation(native)

@@ -8,7 +8,7 @@ import random
 import numpy as np
 import torch
 
-from .settings import ARCHITECTURES, SHARED_ARCHITECTURE, checkpoint_model_spec, checkpoint_collection_spec
+from .settings import ARCHITECTURES, SHARED_ARCHITECTURE, SHARED_ARCHITECTURES, IDM_ARCHITECTURE, checkpoint_model_spec, checkpoint_collection_spec
 from .settings import checkpoint_replay_spec
 
 SCHEMA_VERSION = 5
@@ -23,14 +23,14 @@ SCHEDULERS = ("q_scheduler", "actor_scheduler", "alpha_scheduler")
 
 def state_names(architecture):
     """Shared memory is saved once, with one optimizer/scheduler state."""
-    if architecture == SHARED_ARCHITECTURE:
+    if architecture in SHARED_ARCHITECTURES:
         return (("shared_model", "target_model", "obs_normalizer", "critic_obs_normalizer", "reward_normalizer"),
                 OPTIMIZERS + ("shared_optimizer",), SCHEDULERS + ("shared_scheduler",))
     return MODULES, OPTIMIZERS, SCHEDULERS
 
 
 def schema_version(architecture):
-    return 6 if architecture == SHARED_ARCHITECTURE else SCHEMA_VERSION
+    return 7 if architecture == IDM_ARCHITECTURE else 6 if architecture == SHARED_ARCHITECTURE else SCHEMA_VERSION
 
 
 def read_checkpoint(path):
@@ -43,11 +43,18 @@ def read_checkpoint(path):
     checkpoint_model_spec(checkpoint)
     checkpoint_collection_spec(checkpoint)
     checkpoint_replay_spec(checkpoint)
-    if checkpoint["architecture"] == SHARED_ARCHITECTURE:
-        for key, names in zip(("modules", "optimizers", "schedulers"), state_names(SHARED_ARCHITECTURE)):
+    if checkpoint["architecture"] in SHARED_ARCHITECTURES:
+        for key, names in zip(("modules", "optimizers", "schedulers"), state_names(checkpoint["architecture"])):
             if not isinstance(checkpoint.get(key), dict) or set(checkpoint[key]) != set(names):
                 raise ValueError(f"Shared checkpoint has inconsistent {key}")
     return checkpoint
+
+
+def observation_layout(env):
+    if getattr(env, "observation_schema", None) is not None:
+        return {"schema": env.observation_schema, "layout": asdict(env.producer.layout)}
+    return {key: getattr(env, key) for key in ("ego_features", "partner_features", "road_features",
+                                             "max_partner_objects", "max_road_objects", "uses_memory", "memory_size")}
 
 
 def validate_spaces(checkpoint, env):
@@ -61,7 +68,8 @@ def validate_spaces(checkpoint, env):
             or not np.array_equal(act.low, spec["action_low"])
             or not np.array_equal(act.high, spec["action_high"])):
         raise ValueError("Checkpoint observation/action contract differs from the environment")
-    layout = {key: getattr(env, key) for key in checkpoint["spaces"]["observation_layout"]}
+    layout = (observation_layout(env) if checkpoint["architecture"] == IDM_ARCHITECTURE else
+              {key: getattr(env, key) for key in checkpoint["spaces"]["observation_layout"]})
     if layout != checkpoint["spaces"]["observation_layout"]:
         raise ValueError("Checkpoint observation feature layout differs from the environment")
     saved_env = checkpoint["full_args"]["env"]
@@ -87,9 +95,7 @@ def save_checkpoint(path, learner, config, env, next_step, counters, *, collecti
         "spaces": {"observation_shape": tuple(obs.shape), "action_shape": tuple(act.shape),
                    "observation_dtype": str(obs.dtype), "action_dtype": str(act.dtype),
                    "action_low": act.low.copy(), "action_high": act.high.copy(),
-                   "observation_layout": {key: getattr(env, key) for key in (
-                       "ego_features", "partner_features", "road_features",
-                       "max_partner_objects", "max_road_objects", "uses_memory", "memory_size")}},
+                   "observation_layout": observation_layout(env)},
         "modules": {name: getattr(learner, name).state_dict() for name in modules},
         "optimizers": {name: getattr(learner, name).state_dict() for name in optimizers},
         "schedulers": {name: getattr(learner, name).state_dict() for name in schedulers},
@@ -102,7 +108,7 @@ def save_checkpoint(path, learner, config, env, next_step, counters, *, collecti
                 "cuda": torch.cuda.get_rng_state(learner.device) if learner.args.cuda else None},
         "restart_contract": "learner state only; new simulator, empty replay and zero collection memory require fresh warmup; collection_progress is descriptive only",
     }
-    if learner.model_spec["architecture"] == SHARED_ARCHITECTURE:
+    if learner.model_spec["architecture"] in SHARED_ARCHITECTURES:
         state["shared_trunk_gradient_owner"] = learner.shared_trunk_gradient_owner
     temporary = path.with_suffix(path.suffix + ".tmp")
     try:
@@ -153,7 +159,7 @@ def restore_checkpoint(checkpoint, learner, config, env, mode):
     keys = {"actor_hidden_dim", "critic_hidden_dim", "obs_normalization",
             "std_min", "std_max", "log_std_init", "v_min", "v_max"}
     if mode == "resume":
-        if (learner.model_spec["architecture"] == SHARED_ARCHITECTURE
+        if (learner.model_spec["architecture"] in SHARED_ARCHITECTURES
                 and checkpoint.get("shared_trunk_gradient_owner") != learner.shared_trunk_gradient_owner):
             raise ValueError("Learner resume requires identical shared trunk gradient ownership; use weights for a new experiment")
         if checkpoint_replay_spec(checkpoint) != config["fastdsac_replay_spec"]:

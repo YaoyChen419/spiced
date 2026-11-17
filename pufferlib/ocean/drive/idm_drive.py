@@ -1,4 +1,4 @@
-"""Opt-in CPU IDM observation adapter. Not yet a FastDSAC training environment."""
+"""Opt-in IDM observations around unchanged native Drive dynamics."""
 import numpy as np
 import gymnasium
 import pufferlib
@@ -17,6 +17,8 @@ class IDMDrive(pufferlib.PufferEnv):
         if kwargs.get('uses_memory',False) or kwargs.get('obs_partner_noise_pos',0) or kwargs.get('obs_partner_noise_speed',0):
             raise ValueError('Legacy appended memory and sensor noise are unsupported in the initial adapter')
         self.native=Drive(**kwargs);self.num_agents=self.native.num_agents
+        self.dynamics_model = self.native.dynamics_model
+        self.num_envs = self.native.num_envs
         self.producer=ObservationProducer(layout,radius,height_tolerance,reference_config)
         self.observation_schema=SCHEMA_VERSION
         self._resample_count=self.native._resample_count
@@ -37,11 +39,12 @@ class IDMDrive(pufferlib.PufferEnv):
     def _observe(self, actions=None, policy_means=None):
         if self.native._resample_count!=self._resample_count:
             self.producer.reset();self._resample_count=self.native._resample_count
+            self.num_envs = self.native.num_envs
         self.observations[:]=self.producer.build(self._states(),self.native.observations,
             self.native.agent_offsets,self.native.dt,actions,policy_means)
         return self.observations
 
-    def reset(self,seed=None):
+    def reset(self,seed=0):
         self.native.reset(seed=seed);self.producer.reset()
         return self._observe(),[]
 
@@ -49,14 +52,14 @@ class IDMDrive(pufferlib.PufferEnv):
         return dict(actions=self.producer.reference_actions.copy(),weights=self.producer.reference_weights.copy(),
                     frames=self.producer.reference_frames.copy())
 
-    def step(self,actions,*,policy_mean=None):
+    def step(self,actions,*,policy_mean=None,per_env_logs=False):
         actions=np.asarray(actions,dtype=np.float32)
         if actions.shape!=(self.num_agents,3) or not np.isfinite(actions).all():
             raise ValueError('Expected finite [num_agents,3] actions')
         if policy_mean is not None:
             policy_mean=np.asarray(policy_mean,dtype=np.float32)
             if policy_mean.shape!=actions.shape or not np.isfinite(policy_mean).all():raise ValueError('Invalid policy mean')
-        _,reward,terminal,truncated,info=self.native.step(actions)
+        _,reward,terminal,truncated,info=self.native.step(actions,per_env_logs=per_env_logs)
         self.rewards[:]=reward;self.terminals[:]=terminal;self.truncations[:]=truncated
         if self.capture_transitions:
             for entry in info:
@@ -75,4 +78,19 @@ class IDMDrive(pufferlib.PufferEnv):
 
     def close(self):self.native.close()
 
-    def render(self):return self.native.render()
+    def render(self, *args, **kwargs):return self.native.render(*args, **kwargs)
+
+    def resample_maps(self):
+        self.native.resample_maps()
+        self.num_envs = self.native.num_envs
+        self.producer.reset()
+        self._observe()
+
+    def get_global_agent_state(self):return self.native.get_global_agent_state()
+    def get_road_edge_polylines(self):return self.native.get_road_edge_polylines()
+    def get_ground_truth_trajectories(self):return self.native.get_ground_truth_trajectories()
+    def stop_recorder(self, env_idx=0):return self.native.stop_recorder(env_idx)
+    def get_env_logs(self):return self.native.get_env_logs()
+
+    @property
+    def scenario_ids(self):return self.native.scenario_ids

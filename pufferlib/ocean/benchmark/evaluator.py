@@ -248,7 +248,10 @@ class WOSACEvaluator:
                         if continuous:
                             action_np = np.clip(action_np, puffer_env.action_space.low, puffer_env.action_space.high)
 
-                obs, rewards, terminals, truncations, infos = puffer_env.step(action_np)
+                step_kwargs = {}
+                if getattr(policy, 'uses_policy_mean', False):
+                    step_kwargs['policy_mean'] = state['policy_mean'].cpu().numpy().reshape(action_np.shape)
+                obs, rewards, terminals, truncations, infos = puffer_env.step(action_np, **step_kwargs)
 
         return trajectories
 
@@ -976,7 +979,10 @@ class Evaluator:
                 action_np = np.clip(action_np, env.action_space.low, env.action_space.high)
 
             # Step environment
-            obs, rewards, terminals, truncated, info_list = env.step(action_np, per_env_logs=per_env_logs)
+            step_kwargs = {}
+            if getattr(policy, 'uses_policy_mean', False):
+                step_kwargs['policy_mean'] = state['policy_mean'].cpu().numpy().reshape(action_np.shape)
+            obs, rewards, terminals, truncated, info_list = env.step(action_np, per_env_logs=per_env_logs, **step_kwargs)
 
             if truncated.all():
                 break

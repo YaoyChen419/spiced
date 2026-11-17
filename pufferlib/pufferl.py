@@ -1801,7 +1801,25 @@ def load_env(env_name, args):
     module_name = "pufferlib.ocean" if package == "ocean" else f"pufferlib.environments.{package}"
     env_module = importlib.import_module(module_name)
     make_env = env_module.env_creator(env_name)
-    return pufferlib.vector.make(make_env, env_kwargs=args["env"], **args["vec"])
+    network = args.get("fastdsac_network")
+    env_kwargs = args["env"]
+    if env_name == "puffer_drive" and args.get("agent") == "fastdsac":
+        saved = None
+        if network in (None, "idm_drive_lstm_shared") and (args.get("load_model_path") or args.get("load_id")):
+            from pufferlib.fast_dsac.checkpoint import read_checkpoint, resolve_path
+            from pufferlib.fast_dsac.settings import ARCHITECTURES, validate_selection, checkpoint_model_spec
+            saved = read_checkpoint(resolve_path(args))
+            saved_spec = checkpoint_model_spec(saved)
+            validate_selection(network, saved_spec)
+            network = next(key for key, value in ARCHITECTURES.items() if value == saved['architecture'])
+        if network == "idm_drive_lstm_shared":
+            from pufferlib.ocean.drive.idm_drive import IDMDrive
+            from tools.waymo_task_clustering.observation_schema import ObservationLayout
+            make_env = IDMDrive
+            spec = saved_spec if saved is not None else args.get('fastdsac_model_spec')
+            if spec is not None:
+                env_kwargs = dict(env_kwargs, layout=ObservationLayout(**spec['encoder']['layout']))
+    return pufferlib.vector.make(make_env, env_kwargs=env_kwargs, **args["vec"])
 
 
 def _load_state_dict(checkpoint, device):
@@ -1868,7 +1886,7 @@ def load_config(env_name, config_dir=None):
     parser.add_argument("--agent", choices=["ppo", "fastdsac"], default="ppo")
     parser.add_argument("--fastdsac-dense-history", action="store_true",
                         help="Experimental fixed dense histories for shared recurrent PER with ppo_proxy")
-    parser.add_argument("--fastdsac-network", choices=["native_mlp", "drive", "drive_lstm", "drive_lstm_shared"], default=None,
+    parser.add_argument("--fastdsac-network", choices=["native_mlp", "drive", "drive_lstm", "drive_lstm_shared", "idm_drive_lstm_shared"], default=None,
                         help="Defaults to the selected project profile or saved architecture")
     parser.add_argument("--fastdsac-timeout-bootstrap", choices=["ppo_proxy", "final_observation"], default=None,
                         help="New training defaults to ppo_proxy; loading preserves saved timeout semantics")

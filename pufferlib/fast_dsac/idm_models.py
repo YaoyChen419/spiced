@@ -55,7 +55,37 @@ class IDMObservationMemory(ObservationMemory):
         return self.head_features(hidden,raw)
 
 
-class IDMSharedRecurrentModel(nn.Module):
+class IDMPolicyMixin:
+    @torch.no_grad()
+    def collect_actions(self,observations,state=None,is_deterministic=False):
+        action, next_state, _ = self.collect_actions_with_mean(observations, state, is_deterministic)
+        return action, next_state
+
+    @torch.no_grad()
+    def collect_actions_with_mean(self, observations, state=None, is_deterministic=False):
+        """One recurrent step and one native sample; mean is a separate side channel."""
+        h, c = self.memory.step(observations, state)
+        features = self.memory.head_features(h, observations)
+        parameters = _actor_parameters(self.actor_head, features)
+        mean = parameters[0]
+        action = mean if is_deterministic else sample_actor(self.actor_head, parameters)[0]
+        return action, (h, c), mean
+
+
+class IDMRecurrentPolicy(IDMPolicyMixin, nn.Module):
+    """Inference memory and actor only; checkpoint keys match the shared model."""
+    def __init__(self, args, spec, device):
+        super().__init__()
+        cfg = spec['encoder']
+        layout = ObservationLayout(**cfg['layout'])
+        self.hidden_size = spec['hidden_size']
+        self.memory = IDMObservationMemory(IDMEncoder(layout, cfg['input_size'], self.hidden_size).to(device),
+                                           device, hidden_size=self.hidden_size)
+        self.actor_head = GaussianActorHead(3, args.num_envs, args.actor_hidden_dim, args.std_min, args.std_max,
+            args.log_std_init, device, feature_dim=spec['feature_size'])
+
+
+class IDMSharedRecurrentModel(IDMPolicyMixin, nn.Module):
     def __init__(self,args,device,*,layout=None,input_size=64,hidden_size=256):
         super().__init__()
         layout = layout or ObservationLayout()
@@ -80,21 +110,6 @@ class IDMSharedRecurrentModel(nn.Module):
         return self.actor_head(features,is_deterministic=is_deterministic,clip=clip)
 
     def values_from_features(self,features,actions):return self.critic_head(features,actions)
-
-    @torch.no_grad()
-    def collect_actions(self,observations,state=None,is_deterministic=False):
-        action, next_state, _ = self.collect_actions_with_mean(observations, state, is_deterministic)
-        return action, next_state
-
-    @torch.no_grad()
-    def collect_actions_with_mean(self, observations, state=None, is_deterministic=False):
-        """One recurrent step and one native sample; mean is a separate side channel."""
-        h, c = self.memory.step(observations, state)
-        features = self.memory.head_features(h, observations)
-        parameters = _actor_parameters(self.actor_head, features)
-        mean = parameters[0]
-        action = mean if is_deterministic else sample_actor(self.actor_head, parameters)[0]
-        return action, (h, c), mean
 
     def make_target(self):
         target=SharedRecurrentTarget(deepcopy(self.memory),deepcopy(self.critic_head))

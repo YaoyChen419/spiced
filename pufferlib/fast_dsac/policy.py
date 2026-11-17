@@ -3,7 +3,7 @@ import torch
 from torch import nn
 from torch.amp import autocast
 
-from .settings import ARCHITECTURES, RECURRENT_ARCHITECTURES, SHARED_ARCHITECTURE, checkpoint_model_spec, validate_selection, validate_timeout_selection, memory_from_spec
+from .settings import ARCHITECTURES, RECURRENT_ARCHITECTURES, SHARED_ARCHITECTURE, IDM_ARCHITECTURE, checkpoint_model_spec, validate_selection, validate_timeout_selection, memory_from_spec
 from .checkpoint import read_checkpoint, resolve_path, validate_spaces
 from .config import BaseArgs
 from .networks import Actor
@@ -45,24 +45,32 @@ class FastDSACPolicy(nn.Module):
         self.amp_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
         n_obs = checkpoint["spaces"]["observation_shape"][0]
         n_act = checkpoint["spaces"]["action_shape"][0]
-        actor_cls, encoder_kwargs = Actor, {}
-        if spec["architecture"] == ARCHITECTURES["drive"] or self.is_recurrent:
-            from .models import DriveActor
-            actor_cls = DriveActor
-            if self.is_recurrent:
-                from .models import RecurrentActor
-                actor_cls = RecurrentActor
-                encoder_kwargs["memory_config"] = memory_from_spec(spec)["actor"]
-            encoder_kwargs["encoder_config"] = spec["actor_encoder"]
-        self.actor = actor_cls(n_obs=n_obs, n_act=n_act, num_envs=args.num_envs,
-                           hidden_dim=args.actor_hidden_dim, std_min=args.std_min,
-                           std_max=args.std_max, log_std_init=args.log_std_init, device=self.device,
-                           **encoder_kwargs)
+        self.uses_policy_mean = spec['architecture'] == IDM_ARCHITECTURE
+        if self.uses_policy_mean:
+            from .idm_models import IDMRecurrentPolicy
+            self.actor = IDMRecurrentPolicy(args, spec, self.device)
+        else:
+            actor_cls, encoder_kwargs = Actor, {}
+            if spec["architecture"] == ARCHITECTURES["drive"] or self.is_recurrent:
+                from .models import DriveActor
+                actor_cls = DriveActor
+                if self.is_recurrent:
+                    from .models import RecurrentActor
+                    actor_cls = RecurrentActor
+                    encoder_kwargs["memory_config"] = memory_from_spec(spec)["actor"]
+                encoder_kwargs["encoder_config"] = spec["actor_encoder"]
+            self.actor = actor_cls(n_obs=n_obs, n_act=n_act, num_envs=args.num_envs,
+                               hidden_dim=args.actor_hidden_dim, std_min=args.std_min,
+                               std_max=args.std_max, log_std_init=args.log_std_init, device=self.device,
+                               **encoder_kwargs)
         if self.is_recurrent:
             self.hidden_size = self.actor.hidden_size
         self.normalizer = (EmpiricalNormalization(shape=n_obs, device=self.device)
                            if args.obs_normalization else nn.Identity())
-        if spec["architecture"] == SHARED_ARCHITECTURE:
+        if self.uses_policy_mean:
+            actor_state = {key: value for key, value in checkpoint['modules']['shared_model'].items()
+                           if key.startswith(('memory.', 'actor_head.'))}
+        elif spec["architecture"] == SHARED_ARCHITECTURE:
             # Construct only policy memory and heads, never inference Q/Target modules.
             saved = checkpoint["modules"]["shared_model"]
             actor_state = {key.removeprefix("actor_head."): value for key, value in saved.items()
@@ -78,7 +86,14 @@ class FastDSACPolicy(nn.Module):
         mean = self.mode == "mean" if deterministic is None else deterministic
         with autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=self.amp_enabled):
             # eval() freezes the native normalizer; sampling calls the upstream actor directly.
-            if self.is_recurrent:
+            if self.uses_policy_mean:
+                if not isinstance(state, dict) or ("lstm_h" in state) != ("lstm_c" in state):
+                    raise ValueError("IDM inference requires a per-rollout state dictionary with paired h/c")
+                memory = None if 'lstm_h' not in state else (state['lstm_h'], state['lstm_c'])
+                actions, (h, c), policy_mean = self.actor.collect_actions_with_mean(
+                    self.normalizer(observations), memory, is_deterministic=mean)
+                state['lstm_h'], state['lstm_c'], state['policy_mean'] = h.float(), c.float(), policy_mean.float()
+            elif self.is_recurrent:
                 actions = recurrent_action(
                     self.actor.collect_actions, self.normalizer(observations),
                     state, deterministic=mean)

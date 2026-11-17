@@ -211,7 +211,7 @@ def replay_spec(settings):
 def checkpoint_replay_spec(checkpoint):
     if checkpoint["schema_version"] in (1, 2, 3):
         return {"prioritized_replay": False}
-    if checkpoint["schema_version"] not in (4, 5, 6):
+    if checkpoint["schema_version"] not in (4, 5, 6, 7):
         raise ValueError("Unsupported FastDSAC replay schema")
     saved = checkpoint.get("replay_spec")
     if not isinstance(saved, dict):
@@ -270,10 +270,12 @@ def beta_value(spec, received, total_agent_slots):
 
 
 SHARED_ARCHITECTURE = "drive_lstm_shared_actor_critic_v1"
+IDM_ARCHITECTURE = "idm_drive_lstm_shared_v1"
+SHARED_ARCHITECTURES = (SHARED_ARCHITECTURE, IDM_ARCHITECTURE)
 ARCHITECTURES = {"native_mlp": "native_mlp_v1", "drive": "drive_shared_q_v1",
                  "drive_lstm": "drive_lstm_shared_q_v1",
-                 "drive_lstm_shared": SHARED_ARCHITECTURE}
-RECURRENT_NETWORKS = ("drive_lstm", "drive_lstm_shared")
+                 "drive_lstm_shared": SHARED_ARCHITECTURE, "idm_drive_lstm_shared": IDM_ARCHITECTURE}
+RECURRENT_NETWORKS = ("drive_lstm", "drive_lstm_shared", "idm_drive_lstm_shared")
 RECURRENT_ARCHITECTURES = tuple(ARCHITECTURES[name] for name in RECURRENT_NETWORKS)
 LAYOUT_FIELDS = {"ego_features", "max_partner_objects", "partner_features",
                  "max_road_objects", "road_features"}
@@ -334,6 +336,24 @@ def checkpoint_model_spec(checkpoint):
     args = BaseArgs(**checkpoint["args"])
     n_obs = checkpoint["spaces"]["observation_shape"][0]
     schema, architecture = checkpoint["schema_version"], checkpoint["architecture"]
+    if architecture == IDM_ARCHITECTURE:
+        from tools.waymo_task_clustering.observation_schema import ObservationLayout
+        from .idm_models import idm_model_spec
+        saved = checkpoint.get("model_spec")
+        if schema != 7 or not isinstance(saved, dict) or not isinstance(saved.get("encoder"), dict):
+            raise ValueError("IDM requires schema 7 and explicit typed encoder metadata")
+        encoder = saved["encoder"]
+        try:
+            layout = ObservationLayout(**encoder["layout"])
+            expected = idm_model_spec(args, n_obs, checkpoint["spaces"]["action_shape"][0], layout,
+                                      input_size=encoder["input_size"], hidden_size=encoder["hidden_size"])
+        except (KeyError, TypeError) as exc:
+            raise ValueError("IDM checkpoint construction metadata is incomplete") from exc
+        recorded_layout = {"schema": encoder.get("schema"), "layout": encoder.get("layout")}
+        if (saved != expected or checkpoint["spaces"]["observation_layout"] != recorded_layout
+                or checkpoint["full_args"].get("fastdsac_model_spec") != expected):
+            raise ValueError("IDM checkpoint model, schema or environment layout is inconsistent")
+        return expected
     if schema == 1 and architecture == ARCHITECTURES["native_mlp"]:
         return model_spec(args, n_obs)
     if schema not in (2, 3, 4, 5, 6) or architecture not in ARCHITECTURES.values():
@@ -394,7 +414,7 @@ def collection_spec(config, *, recurrent=False, timeout_bootstrap=None):
 def checkpoint_collection_spec(checkpoint):
     if checkpoint["schema_version"] in (1, 2):
         return {"timeout_bootstrap": "final_observation"}
-    if checkpoint["schema_version"] not in (3, 4, 5, 6):
+    if checkpoint["schema_version"] not in (3, 4, 5, 6, 7):
         raise ValueError("Unsupported FastDSAC collection schema")
     saved = checkpoint.get("collection_spec")
     if not isinstance(saved, dict) or saved.get("timeout_bootstrap") not in ("ppo_proxy", "final_observation"):

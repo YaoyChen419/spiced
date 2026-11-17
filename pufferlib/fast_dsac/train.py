@@ -98,12 +98,16 @@ def _configuration(env_name, full_args):
                      ("native_mlp" if path else full_args.get("_fastdsac_adapter_defaults", {}).get("network", "native_mlp")))
     network = select_network(full_args, saved_network)
     if network not in ARCHITECTURES:
-        raise pufferlib.APIUsageError("FastDSAC network must be native_mlp, drive, drive_lstm or drive_lstm_shared")
+        raise pufferlib.APIUsageError("FastDSAC network must be native_mlp, drive, drive_lstm, drive_lstm_shared or idm_drive_lstm_shared")
     if network != "native_mlp" and args.obs_normalization is not False:
         raise pufferlib.APIUsageError("Drive requires explicit obs_normalization=False in FastDSAC JSON")
+    if network == "idm_drive_lstm_shared" and (args.anchor_path or args.anchor_lambda != 0):
+        raise ValueError("IDM does not accept BC anchor settings")
     if checkpoint is not None:
         validate_selection(network, {"architecture": checkpoint["architecture"]})
     config = copy.deepcopy(full_args)
+    if checkpoint is not None:
+        config["load_model_path"] = checkpoint_path
     if full_args.get("load_id"):
         config["fastdsac_source_artifact"] = full_args["load_id"]
         config["load_model_path"] = checkpoint_path
@@ -175,7 +179,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
         config["fastdsac_effective"] = asdict(args)
         encoder_config = None
         recurrent = config["fastdsac_network"] in RECURRENT_NETWORKS
-        shared = config["fastdsac_network"] == "drive_lstm_shared"
+        idm = config["fastdsac_network"] == "idm_drive_lstm_shared"
+        shared = config["fastdsac_network"] in ("drive_lstm_shared", "idm_drive_lstm_shared")
         memory_config = config["fastdsac_collection_spec"]
         replay_config = config["fastdsac_replay_spec"]
         use_per = replay_config["prioritized_replay"]
@@ -183,13 +188,26 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
         if dense_history and not (recurrent and use_per and memory_config["timeout_bootstrap"] == "ppo_proxy"):
             raise pufferlib.APIUsageError("Dense history requires a recurrent Drive network, PER and ppo_proxy")
         global_learning_positions = learning_budget(replay_config, args, memory_config)
-        if config["fastdsac_network"] != "native_mlp":
-            encoder_config = drive_encoder_config(vecenv.driver_env,
-                input_size=config["policy"]["input_size"], hidden_size=config["policy"]["hidden_size"])
-        rnn_config = recurrent_config(config, encoder_config, checkpoint) if recurrent else None
-        config["fastdsac_model_spec"] = (
-            shared_model_spec(args, transitions.n_obs, encoder_config, memory_config=rnn_config) if shared else
-            model_spec(args, transitions.n_obs, encoder_config, recurrent=recurrent, memory_config=rnn_config))
+        idm_layout = None
+        if idm:
+            from .idm_models import idm_model_spec
+            if not getattr(vecenv.driver_env, "supports_policy_mean", False):
+                raise ValueError("IDM training requires IDMDrive and its policy mean channel")
+            if config['policy'] != {'input_size': 64, 'hidden_size': 256} or any(
+                    config['rnn'].get(key) != 256 for key in ('input_size', 'hidden_size')):
+                raise ValueError("Initial IDM network requires policy widths 64/256 and LSTM widths 256/256")
+            idm_layout = vecenv.driver_env.producer.layout
+            rnn_config = None
+            config['fastdsac_model_spec'] = idm_model_spec(args, transitions.n_obs, transitions.n_act, idm_layout)
+            config['fastdsac_rnn_spec'] = {role: dict(input_size=256, hidden_size=256) for role in ('actor', 'critic')}
+        else:
+            if config["fastdsac_network"] != "native_mlp":
+                encoder_config = drive_encoder_config(vecenv.driver_env,
+                    input_size=config["policy"]["input_size"], hidden_size=config["policy"]["hidden_size"])
+            rnn_config = recurrent_config(config, encoder_config, checkpoint) if recurrent else None
+            config["fastdsac_model_spec"] = (
+                shared_model_spec(args, transitions.n_obs, encoder_config, memory_config=rnn_config) if shared else
+                model_spec(args, transitions.n_obs, encoder_config, recurrent=recurrent, memory_config=rnn_config))
         config["fastdsac_interface"] = {
             "logical_step": "total-agent received-slot budget; no all-worker ID barrier",
             "receive_agents": transitions.receive_agents,
@@ -221,7 +239,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
         anchor, anchor_spec = load_anchor(args, vecenv.driver_env, device)
         config["fastdsac_anchor"] = anchor_spec
         learner = build_fastdsac(args, transitions.n_obs, transitions.n_act, device,
-                                 encoder_config=encoder_config, recurrent=recurrent, memory_config=rnn_config, shared=shared, anchor=anchor)
+                                 encoder_config=encoder_config, recurrent=recurrent, memory_config=rnn_config, shared=shared, anchor=anchor, idm_layout=idm_layout)
         collector = None
         per_kwargs = ({"alpha": replay_config["per_alpha"], "eps": replay_config["per_eps"],
                        "length": replay_config["per_sequence_length"]} if use_per else {})
@@ -326,7 +344,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                 if recurrent:
                     with autocast(device_type=learner.amp_device_type,
                                   dtype=learner.amp_dtype, enabled=learner.amp_enabled):
-                        data, valid = collector.step(learner.policy)
+                        data, valid = (collector.step(learner.policy_with_mean, with_policy_mean=True) if idm
+                                       else collector.step(learner.policy))
                 else:
                     active = torch.as_tensor(np.flatnonzero(transitions.active), device=device)
                     actions = torch.zeros((transitions.receive_agents, transitions.n_act), device=device)

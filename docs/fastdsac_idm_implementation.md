@@ -76,3 +76,11 @@ build_fastdsac新增显式idm_layout参数，要求shared/recurrent、布局与�
 Serial.send/step、Multiprocessing.send/worker增加可选policy_mean通道，执行动作shape仍为3。仅支持该通道的环境分配均值共享内存与worker有效位；每次send更新有效位，未传均值不能读取旧值。RecurrentCollector.step(...,with_policy_mean=True)接三返回值策略并传给DriveTransitions，默认两返回值调用保留。未改现有one-step回放存储、稳定ID/历史窗口或ppo_proxy语义；参考目标/权重的回放仍待接入。
 CPU验证：三图短回合终止快照与未reset长回合镜像逐项一致，地图替换保存旧世界下一观测、显式reset清除旧快照；Serial/两种多进程布局的worker路由、交替有无均值、无效输入与默认环境调用通过。真实地图Serial/Multiprocessing各验证final_observation和ppo_proxy，数据经既有RecurrentReplay分区写入/采样，current/successor历史可重建有限303维网络特征；前一步factory小更新仍通过。仅本地CPU小验证；编译产物和测试未提交，未验证CUDA/吞吐或训练效果。
 训练CLI、新checkpoint保存/重建、评估工厂、参考目标/权重回放及actor正则仍待实现，不能据本步宣称训练入口已可用。
+
+
+## 训练入口、schema7与评估重建
+
+显式idm_drive_lstm_shared选择独立IDMDrive布局、共享模型和三返回值均值采集接口；复用既有PER/dense history/周期预算/保存生命周期，不修改FastDSAC损失。首版CLI校验policy 64/256、rnn 256/256，不静默忽略宽度配置；拒绝BC配置。参考目标/权重回放及actor软正则尚未接入，当前仅新网络无正则流程。
+schema7记录typed schema/容量及物理定标、共享模型/target、共享优化器/scheduler，复用原始weights/resume恢复流程及新模拟器/空回放/零采集记忆重启约定。校验模型、环境布局及full_args一致；不能将旧架构checkpoint直接恢复为新架构。旧schema6路径仍保留。推理构造仅IDM memory和actor，不分配Q/target；工厂从保存布局恢复容量。
+HR/SP及WOSAC策略轨迹采样在原有step调用上附加当前策略均值，动作仍按原三维连续空间裁剪执行。包装器补原Drive的诊断/渲染委托及per_env_logs，并将无参数reset默认seed对齐0。生产评估90步、episode_length130、仅有统计的场景聚合保持原实现。
+CPU小验证：实际CLI配置16 agent-slot入口，PER两帧分段＋dense history，真实地图采集/更新/周期及最终保存完成；schema7读取、weights/resume、四优化器状态和动作/h/c/均值一致，版本/布局/定标篡改拒绝。旧共享schema6保存和推理一致通过。HR/SP使用短回合fixture验证原rollout调用及均值传递，WOSAC仅两步策略轨迹采样；未运行完整评分、WOSAC真实度指标、GPU/compile或正式训练。所有测试和产物仅本地，不提交。
