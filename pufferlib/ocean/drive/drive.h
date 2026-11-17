@@ -539,6 +539,8 @@ struct Drive {
     float *transition_observations;
     unsigned char *transition_terminals;
     unsigned char *transition_final_valid;
+    double *transition_idm_actors;
+    int transition_idm_frame;
     Log log;
     Log *logs;
     int num_agents;
@@ -1750,6 +1752,8 @@ void init(Drive *env) {
     env->transition_observations = NULL;
     env->transition_terminals = NULL;
     env->transition_final_valid = NULL;
+    env->transition_idm_actors = NULL;
+    env->transition_idm_frame = -1;
     env->human_agent_idx = 0;
     env->timestep = 0;
     env->idm_map = NULL;
@@ -1785,6 +1789,7 @@ void init(Drive *env) {
 void close_client(Client *client);
 
 void c_close(Drive *env) {
+    free(env->transition_idm_actors);
     if (env->client != NULL) {
         close_client(env->client);
         env->client = NULL;
@@ -2617,7 +2622,31 @@ static void move_agent_with_controller(Drive *env, int action_idx, int agent_idx
     }
 }
 
+// Scalar-only snapshot: no trajectory pointers, simulator writes or random draws.
+static void idm_actor_row(Drive *env, int index, double *row) {
+    Entity *e = &env->entities[index];
+    double values[18] = {index, e->id, e->type, e->controller, e->removed,
+        (double)e->x + env->world_mean_x, (double)e->y + env->world_mean_y, e->z,
+        atan2f(e->heading_y, e->heading_x), e->vx, e->vy, e->width, e->length,
+        (double)e->goal_position_x + env->world_mean_x, (double)e->goal_position_y + env->world_mean_y,
+        e->prev_action_dx, e->prev_action_dy, e->prev_action_dyaw};
+    memcpy(row, values, sizeof(values));
+}
+
+static void capture_idm_state(Drive *env) {
+    if (!env->transition_idm_actors) return;
+    int slot = 0;
+    for (int group = 0; group < 2; group++) {
+        int count = group == 0 ? env->active_agent_count : env->static_agent_count;
+        int *indices = group == 0 ? env->active_agent_indices : env->static_agent_indices;
+        for (int i = 0; i < count; i++, slot++)
+            idm_actor_row(env, indices[i], env->transition_idm_actors + 18 * slot);
+    }
+    env->transition_idm_frame = env->timestep;
+}
+
 void c_step(Drive *env) {
+    env->transition_idm_frame = -1;
     if (env->transition_terminals)
         memset(env->transition_terminals, 0, env->active_agent_count * sizeof(unsigned char));
     if (env->transition_final_valid)
@@ -2830,6 +2859,7 @@ void c_step(Drive *env) {
             compute_observations(env);
             env->observations = regular_observations;
             memset(env->transition_final_valid, 1, env->active_agent_count * sizeof(unsigned char));
+            capture_idm_state(env);
         }
         add_log(env);
         if (env->async_resets) {

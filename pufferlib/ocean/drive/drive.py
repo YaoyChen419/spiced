@@ -87,8 +87,12 @@ class Drive(pufferlib.PufferEnv):
         obs_partner_noise_pos=0.0,
         async_resets=True,
         capture_transitions=False,
+        capture_idm_states=False,
     ):
         self.capture_transitions = capture_transitions
+        self.capture_idm_states = capture_idm_states
+        if capture_idm_states and (not capture_transitions or not hasattr(binding, "enable_idm_capture")):
+            raise pufferlib.APIUsageError("IDM capture requires transition capture and a rebuilt binding")
         if capture_transitions:
             if not hasattr(binding, "set_transition_buffers"):
                 raise pufferlib.APIUsageError("Drive transition interface is missing; rebuild the extension")
@@ -322,6 +326,8 @@ class Drive(pufferlib.PufferEnv):
                     env_id, self.transition_observations[cur:nxt],
                     self.transition_terminals[cur:nxt], self.transition_final_valid[cur:nxt],
                 )
+            if self.capture_idm_states:
+                binding.enable_idm_capture(env_id)
             self.env_ids.append(env_id)
 
         # Approximation to check if we should ever resample or not
@@ -345,6 +351,9 @@ class Drive(pufferlib.PufferEnv):
 
     def reset(self, seed=0):
         binding.vec_reset(self.c_envs, seed)
+        if self.capture_idm_states:
+            for handle in self.env_ids:
+                binding.enable_idm_capture(handle)
         self.tick = 0
         self.truncations[:] = 0
         if self.capture_transitions:
@@ -426,6 +435,8 @@ class Drive(pufferlib.PufferEnv):
                     env_id, self.transition_observations[cur:nxt],
                     self.transition_terminals[cur:nxt], self.transition_final_valid[cur:nxt],
                 )
+            if self.capture_idm_states:
+                binding.enable_idm_capture(env_id)
             self.env_ids.append(env_id)
         self.c_envs = binding.vectorize(*self.env_ids)
         self._resample_count += 1
@@ -443,6 +454,12 @@ class Drive(pufferlib.PufferEnv):
             true_terminals = self.transition_terminals.copy()
             final_indices = np.flatnonzero(self.transition_final_valid)
             final_observations = self.transition_observations[final_indices].copy()
+            if self.capture_idm_states:
+                # Export before Python can close/replace the old map handles.
+                self.transition_offsets = list(self.agent_offsets)
+                self.transition_states = [binding.env_get(handle) for handle in self.env_ids]
+                self.transition_baseline = self.observations.copy()
+                self.transition_baseline[final_indices] = final_observations
 
         self.tick += 1
         info = []

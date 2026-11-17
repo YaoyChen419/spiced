@@ -8,9 +8,10 @@ from .idm_observations import ObservationProducer, SCHEMA_VERSION
 
 
 class IDMDrive(pufferlib.PufferEnv):
+    supports_policy_mean = True
     def __init__(self, *, layout=None, radius=50., height_tolerance=2., reference_config=None, buf=None, **kwargs):
-        if kwargs.get('capture_transitions',False):
-            raise ValueError('IDM final-observation/replay capture is not implemented yet')
+        self.capture_transitions = kwargs.get('capture_transitions', False)
+        kwargs['capture_idm_states'] = self.capture_transitions
         if kwargs.get('dynamics_model','classic')!='delta_local' or kwargs.get('action_type','discrete')!='continuous':
             raise ValueError('IDM observations currently require continuous delta_local')
         if kwargs.get('uses_memory',False) or kwargs.get('obs_partner_noise_pos',0) or kwargs.get('obs_partner_noise_speed',0):
@@ -57,6 +58,19 @@ class IDMDrive(pufferlib.PufferEnv):
             if policy_mean.shape!=actions.shape or not np.isfinite(policy_mean).all():raise ValueError('Invalid policy mean')
         _,reward,terminal,truncated,info=self.native.step(actions)
         self.rewards[:]=reward;self.terminals[:]=terminal;self.truncations[:]=truncated
+        if self.capture_transitions:
+            for entry in info:
+                if not isinstance(entry, dict) or '_spiced_transition' not in entry:
+                    continue
+                transition = entry['_spiced_transition']
+                if not len(transition['final_indices']):
+                    transition['final_observations'] = np.empty((0, self.num_obs), dtype=np.float32)
+                    continue
+                # Advance old-world context before building reset/new-map observations.
+                states = [state.get('final_state', state) for state in self.native.transition_states]
+                successors = self.producer.build(states, self.native.transition_baseline,
+                    self.native.transition_offsets, self.native.dt, actions, policy_mean)
+                transition['final_observations'] = successors[transition['final_indices']].copy()
         return self._observe(actions,policy_mean),self.rewards,self.terminals,self.truncations,info
 
     def close(self):self.native.close()

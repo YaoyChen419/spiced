@@ -11,11 +11,11 @@
 - `idm_observations.py` / `idm_drive.py`：独立 opt-in IDMDrive.reset/step 返回 float32[agents,1778]；地图缓存移除全部车辆轨迹，只用当前信号帧。当前自车/局部周车/候选车道点/边界/交通控制已产生。
 
 ## 固定边界
-- 默认 Drive、训练 CLI、旧网络入口、FastDSAC 损失/更新、PER/dense history/ppo_proxy、奖励及精度后端未改。计算工厂新增显式 IDM 路径，新布局尚不能直接训练。
+- 默认 Drive 行为、训练 CLI、旧网络入口、FastDSAC 损失/更新、PER/dense history/ppo_proxy、奖励及精度后端未改。计算工厂/采集器新增显式 IDM 路径，新布局尚不能通过训练入口启动。
 - 目标：IDM 纵向＋中心线横向均值软正则替代 BC KL；编码器/LSTM 保持 critic-only。不加 MOBIL、VAE、独立经验池、专家 Q 或梯度投影。
 - 旧归一化 12 通道原样保留；新增量为物理单位；上一动作为有界归一化命令。mask 区分合法零值和空槽。
 - 当前局部窗口 50m/高差2m，无遮挡模型；容量31周车/4车道×20点/32边界/16控制，有截断诊断，未做全量覆盖率或吞吐验收。
-- 参考已生成，但尚未接 actor loss；capture_transitions、旧追加 memory、传感器噪声模式显式拒绝。终止前新观测/回放及网络未接通，不能训练。
+- 参考已生成，尚未接 actor loss；旧追加 memory、传感器噪声模式仍显式拒绝。终止前新观测和均值采集已接入，训练 CLI/checkpoint/评估尚未接通。
 - 三维道路保持原转换器过滤；f741b7cfc3ae75a8 的 xy 距离0.08034m/高差5.81796m触发条件已复现，不声称支持多层道路。
 
 ## 已验证（仅 CPU，本地测试不提交）
@@ -49,10 +49,16 @@
 
 ## 计算工厂已接入（CPU）
 - `build_fastdsac(..., recurrent=True, shared=True, idm_layout=...)`显式选择新模型，复用既有共享优化器、损失、actor隔离与target软更新；不伪装成旧Drive布局。校验观测/动作维度、关闭整体归一化、单步回放、无BC配置和旧memory混用。
-- `policy_with_mean`一次LSTM/头前向同时返回动作、状态、均值，复用原Gaussian采样；原两返回值policy继续可用。均值不替换动作；尚未跨worker传递。
+- `policy_with_mean`一次LSTM/头前向同时返回动作、状态、均值，复用原Gaussian采样；原两返回值policy继续可用。均值不替换动作。
 - 真实4条观测、两帧上下文的一次CPU更新通过：Actor/双Q/共享干路更新、target软更新、actor阶段共享梯度清空；有限损失、默认MLP工厂、错误配置拒绝及采样/RNG一致通过。仅小验证，不是训练效果证明；测试未提交。
 
+## 采集链路已接入（CPU）
+- `drive.h/binding.c`：在现有终止捕获时点、自动reset前保存只读标量状态；仅IDM显式启用时分配，close释放，显式reset清除。`Drive`在地图替换前保留旧状态/基线/槽偏移。
+- `IDMDrive(capture_transitions=True)`重建1778维终止观测，先推进旧世界参考上下文、再生成reset/新地图观测；普通帧不重复编码。原执行动作/奖励/终止规则不变。
+- Serial/Multiprocessing的可选policy_mean侧通道和collector的with_policy_mean显式开关已接入；按当前worker切片传递，缺省帧不沿用旧均值；默认环境不分配均值共享内存、不接受均值。
+- 三图终止前观测/标量状态与未reset长回合镜像一致，显式reset和强制地图替换通过。Serial、每worker一个/多个环境路由、交替有/无均值、错误输入及旧环境兼容通过；真实地图两种backend×两种timeout模式采集→既有回放→303维网络历史重建通过。factory小更新仍通过；测试/编译产物未提交，未训练。
+
 ## 下一步
-1. 先贯通环境终止前新观测与异步worker均值侧通道，再接训练CLI/回放、checkpoint和评估工厂，最后替换正则。现有checkpoint校验仍拒绝新架构，不能用旧checkpoint直接resume；尚未实现新架构保存/重建。
+1. 接训练CLI选择、checkpoint保存/重建和评估工厂，再接IDM参考/权重回放及均值正则。现有checkpoint校验仍拒绝新架构，不能用旧checkpoint直接resume；尚未实现新架构保存/重建。
 
 依据：详细需求在 Windows 工作区 `IDM_MOBIL方案.md` 和“11.16-11.21”聊天；3.0参考固定为 `Emerge-Lab/PufferDrive@73ffdcbbe8e0c37ad82e4785af84f42daba828be` 的 torch.py、drive.h、map_data.h。静态审核、CPU接口验证和训练效果必须分开陈述。

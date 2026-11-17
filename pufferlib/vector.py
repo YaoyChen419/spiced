@@ -50,15 +50,30 @@ def send_precheck(vecenv, actions):
     return actions
 
 
+def policy_mean_precheck(vecenv, policy_mean):
+    if policy_mean is None:
+        return None
+    if not getattr(vecenv, "supports_policy_mean", False):
+        raise pufferlib.APIUsageError("Environment does not accept a policy mean side channel")
+    policy_mean = np.asarray(policy_mean, dtype=np.float32)
+    expected = (vecenv.agents_per_batch, *vecenv.single_action_space.shape)
+    if policy_mean.shape != expected or not np.isfinite(policy_mean).all():
+        raise pufferlib.APIUsageError("Policy mean shape/values differ from the current vector batch")
+    return policy_mean
+
+
 def reset(vecenv, seed=42):
     vecenv.async_reset(seed)
     obs, rewards, terminals, truncations, infos, env_ids, masks = vecenv.recv()
     return obs, infos
 
 
-def step(vecenv, actions):
+def step(vecenv, actions, *, policy_mean=None):
     actions = np.asarray(actions)
-    vecenv.send(actions)
+    if policy_mean is None:
+        vecenv.send(actions)
+    else:
+        vecenv.send(actions, policy_mean=policy_mean)
     obs, rewards, terminals, truncations, infos, env_ids, masks = vecenv.recv()
     return obs, rewards, terminals, truncations, infos  # include env_ids or no?
 
@@ -103,6 +118,7 @@ class Serial:
         self.driver_env = driver = self.envs[0]
         self.emulated = self.driver_env.emulated
         check_envs(self.envs, self.driver_env)
+        self.supports_policy_mean = all(getattr(env, "supports_policy_mean", False) for env in self.envs)
         self.agents_per_env = [env.num_agents for env in self.envs]
         assert sum(self.agents_per_env) == self.agents_per_batch
         self.agent_ids = np.arange(self.num_agents)
@@ -146,7 +162,8 @@ class Serial:
         self.infos = infos
         self._avg_infos()
 
-    def send(self, actions):
+    def send(self, actions, *, policy_mean=None):
+        policy_mean = policy_mean_precheck(self, policy_mean)
         if not actions.flags.contiguous:
             actions = np.ascontiguousarray(actions)
 
@@ -159,7 +176,10 @@ class Serial:
             if env.done:
                 o, i = env.reset()
             else:
-                o, r, d, t, i = env.step(atns)
+                if policy_mean is None:
+                    o, r, d, t, i = env.step(atns)
+                else:
+                    o, r, d, t, i = env.step(atns, policy_mean=policy_mean[ptr:end])
 
             if i:
                 _extend_infos(self.infos, i, ptr)
@@ -219,6 +239,11 @@ def _worker_process(
         actions=atn_arr,
     )
     buf["masks"][:] = True
+    policy_means = mean_valid = None
+    if "policy_means" in shm:
+        policy_means = np.ndarray((*shape, *atn_shape), dtype=np.float32, buffer=shm["policy_means"])[worker_idx]
+        mean_valid = np.ndarray(num_workers, dtype=bool, buffer=shm["policy_mean_valid"])
+
 
     if is_native and num_envs == 1:
         envs = env_creators[0](*env_args[0], **env_kwargs[0], buf=buf, seed=seed)
@@ -244,7 +269,10 @@ def _worker_process(
             seed = recv_pipe.recv()
             _, infos = envs.reset(seed=seed)
         elif sem == STEP:
-            _, _, _, _, infos = envs.step(atn_arr)
+            if mean_valid is not None and mean_valid[worker_idx]:
+                _, _, _, _, infos = envs.step(atn_arr, policy_mean=policy_means)
+            else:
+                _, _, _, _, infos = envs.step(atn_arr)
         elif sem == CLOSE:
             envs.close()
             send_pipe.send(None)
@@ -322,6 +350,7 @@ class Multiprocessing:
         # You can't send a RawArray through a pipe.
         self.driver_env = driver_env = env_creators[0](*env_args[0], **env_kwargs[0])
         is_native = isinstance(driver_env, PufferEnv)
+        self.supports_policy_mean = getattr(driver_env, "supports_policy_mean", False)
         self.emulated = False if is_native else driver_env.emulated
         self.num_agents = num_agents = driver_env.num_agents * num_envs
         self.agents_per_batch = driver_env.num_agents * batch_size
@@ -358,6 +387,9 @@ class Multiprocessing:
             semaphores=RawArray("c", num_workers),
             notify=RawArray("b", num_workers),
         )
+        if self.supports_policy_mean:
+            self.shm["policy_means"] = RawArray("f", num_agents * int(np.prod(atn_shape)))
+            self.shm["policy_mean_valid"] = RawArray("b", num_workers)
         shape = (num_workers, agents_per_worker)
         self.obs_batch_shape = (self.agents_per_batch, *obs_shape)
         self.atn_batch_shape = (self.workers_per_batch, agents_per_worker, *atn_shape)
@@ -371,6 +403,9 @@ class Multiprocessing:
             semaphores=np.ndarray(num_workers, dtype=np.uint8, buffer=self.shm["semaphores"]),
             notify=np.ndarray(num_workers, dtype=bool, buffer=self.shm["notify"]),
         )
+        if self.supports_policy_mean:
+            self.policy_means = np.ndarray((*shape, *atn_shape), dtype=np.float32, buffer=self.shm["policy_means"])
+            self.policy_mean_valid = np.ndarray(num_workers, dtype=bool, buffer=self.shm["policy_mean_valid"])
         self.buf["semaphores"][:] = MAIN
 
         from multiprocessing import Pipe, Process
@@ -505,12 +540,17 @@ class Multiprocessing:
 
         return o, r, d, t, infos, agent_ids, m
 
-    def send(self, actions):
+    def send(self, actions, *, policy_mean=None):
+        policy_mean = policy_mean_precheck(self, policy_mean)
         actions = send_precheck(self, actions).reshape(self.atn_batch_shape)
         # TODO: What shape?
 
         idxs = self.w_slice
         self.actions[idxs] = actions
+        if self.supports_policy_mean:
+            if policy_mean is not None:
+                self.policy_means[idxs] = policy_mean.reshape(self.atn_batch_shape)
+            self.policy_mean_valid[idxs] = policy_mean is not None
         self.buf["semaphores"][idxs] = STEP
 
     def async_reset(self, seed=0):

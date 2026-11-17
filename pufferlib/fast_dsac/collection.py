@@ -62,9 +62,16 @@ class DriveTransitions:
             self.dead[ids] = False
         self.active = self.masks & ~self.dead[self.ids]
 
-    def step(self, policy_actions):
+    def step(self, policy_actions, *, policy_mean=None):
         if policy_actions.shape != (self.receive_agents, self.n_act):
             raise pufferlib.APIUsageError("Policy action shape differs from the current vector batch")
+        mean_array = None
+        if policy_mean is not None:
+            if policy_mean.shape != policy_actions.shape or not torch.isfinite(policy_mean).all():
+                raise pufferlib.APIUsageError("Policy mean must match the finite current action batch")
+            if not getattr(self.vecenv, "supports_policy_mean", False):
+                raise pufferlib.APIUsageError("Vector environment does not accept policy means")
+            mean_array = policy_mean.detach().float().cpu().numpy()
         # The stable-ID bank owns the pending action before another policy call.
         policy_actions = policy_actions.detach().float()
         sent = torch.as_tensor(self.ids, device=self.device)
@@ -76,7 +83,10 @@ class DriveTransitions:
             policy_actions.cpu().numpy(),
             self.vecenv.single_action_space.low, self.vecenv.single_action_space.high,
         )
-        self.vecenv.send(executed)
+        if mean_array is None:
+            self.vecenv.send(executed)
+        else:
+            self.vecenv.send(executed, policy_mean=mean_array)
         observations, rewards, infos, ids, masks = self._receive()
         ready = self.pending[ids].copy()
         valid = self.previous_valid[ids] & masks & ready
@@ -202,13 +212,23 @@ class RecurrentCollector:
         return observations
 
     @torch.no_grad()
-    def step(self, policy):
+    def step(self, policy, *, with_policy_mean=False):
         if not self.ready:
             raise pufferlib.APIUsageError("Reset recurrent collection before stepping")
+        if with_policy_mean and not getattr(self.transitions.vecenv, "supports_policy_mean", False):
+            raise pufferlib.APIUsageError("Vector environment does not accept policy means")
         ids = torch.as_tensor(self.transitions.ids, device=self.device, dtype=torch.long)
         state = (self.h.index_select(0, ids), self.c.index_select(0, ids))
         # All slots advance memory, including dead/invalid learning context.
-        actions, next_state = policy(self.transitions.observations, state)
+        result = policy(self.transitions.observations, state)
+        if with_policy_mean:
+            actions, next_state, policy_mean = result
+            if (policy_mean.shape != actions.shape or policy_mean.device != self.device
+                    or not torch.isfinite(policy_mean).all()):
+                raise pufferlib.APIUsageError("Recurrent policy mean shape/device/values differ from collection")
+        else:
+            actions, next_state = result
+            policy_mean = None
         count = self.transitions.receive_agents
         if actions.shape != (count, self.transitions.n_act) or actions.device != self.device:
             raise pufferlib.APIUsageError("Recurrent policy action shape/device differs from collection")
@@ -227,7 +247,10 @@ class RecurrentCollector:
         self.worker_positions[workers] += 1
         finished = self.worker_positions[workers] % self.sequence_length == 0
         self.window_slots += int(finished.sum()) * width * self.sequence_length
-        data, valid = self.transitions.step(actions)
+        if with_policy_mean:
+            data, valid = self.transitions.step(actions, policy_mean=policy_mean)
+        else:
+            data, valid = self.transitions.step(actions)
         if self.timeout_bootstrap == "ppo_proxy":
             # Keep actual collector observations; only the TD successor uses A instead of B/C.
             timeout = data["next"]["truncations"].bool()

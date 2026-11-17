@@ -5,7 +5,8 @@
 #define MY_PUT
 #define MY_GET
 static PyObject *set_transition_buffers(PyObject *self, PyObject *args);
-#define MY_METHODS {"set_transition_buffers", set_transition_buffers, METH_VARARGS, "Attach optional transition outputs"}
+static PyObject *enable_idm_capture(PyObject *self, PyObject *args);
+#define MY_METHODS {"set_transition_buffers", set_transition_buffers, METH_VARARGS, "Attach optional transition outputs"}, {"enable_idm_capture", enable_idm_capture, METH_VARARGS, "Enable scalar final-state snapshots"}
 #include "../env_binding.h"
 
 static PyObject *set_transition_buffers(PyObject *self, PyObject *args) {
@@ -41,6 +42,21 @@ static PyObject *set_transition_buffers(PyObject *self, PyObject *args) {
     env->transition_observations = PyArray_DATA(arrays[0]);
     env->transition_terminals = PyArray_DATA(arrays[1]);
     env->transition_final_valid = PyArray_DATA(arrays[2]);
+    Py_RETURN_NONE;
+}
+
+static PyObject *enable_idm_capture(PyObject *self, PyObject *args) {
+    Env *env = unpack_env(args);
+    if (!env) return NULL;
+    if (!env->transition_observations) {
+        PyErr_SetString(PyExc_ValueError, "IDM capture requires transition buffers first");
+        return NULL;
+    }
+    if (!env->transition_idm_actors) {
+        env->transition_idm_actors = calloc((env->active_agent_count + env->static_agent_count) * 18, sizeof(double));
+        if (!env->transition_idm_actors) return PyErr_NoMemory();
+    }
+    env->transition_idm_frame = -1;
     Py_RETURN_NONE;
 }
 
@@ -365,28 +381,28 @@ static int my_log(PyObject *dict, Log *log) {
 
 // Read-only current simulator state for the opt-in IDM observation adapter.
 // Never expose expert trajectories or future signal states here.
-static PyObject *my_get(PyObject *dict, Env *env) {
+static PyObject *idm_state_dict(PyObject *dict, Env *env, int final) {
     PyObject *actors = PyList_New(0);
     PyObject *active = PyList_New(env->active_agent_count);
     if (!actors || !active) { Py_XDECREF(actors); Py_XDECREF(active); return NULL; }
     for (int i=0; i<env->active_agent_count; i++)
         PyList_SET_ITEM(active, i, PyLong_FromLong(env->active_agent_indices[i]));
+    int slot = 0;
     for (int group=0; group<2; group++) {
         int count = group == 0 ? env->active_agent_count : env->static_agent_count;
         int *indices = group == 0 ? env->active_agent_indices : env->static_agent_indices;
         for (int j=0; j<count; j++) {
-            int index=indices[j]; Entity *e=&env->entities[index];
-            PyObject *row=Py_BuildValue("(iiiiiddddddddddddd)", index,e->id,e->type,e->controller,e->removed,
-                (double)e->x+env->world_mean_x,(double)e->y+env->world_mean_y,(double)e->z,
-                (double)atan2f(e->heading_y,e->heading_x),(double)e->vx,(double)e->vy,
-                (double)e->width,(double)e->length,
-                (double)e->goal_position_x+env->world_mean_x,(double)e->goal_position_y+env->world_mean_y,
-                (double)e->prev_action_dx,(double)e->prev_action_dy,(double)e->prev_action_dyaw);
+            double current[18];
+            if (!final) idm_actor_row(env, indices[j], current);
+            double *r = final ? env->transition_idm_actors + 18 * slot : current;
+            slot++;
+            PyObject *row=Py_BuildValue("(iiiiiddddddddddddd)", (int)r[0],(int)r[1],(int)r[2],(int)r[3],(int)r[4],
+                r[5],r[6],r[7],r[8],r[9],r[10],r[11],r[12],r[13],r[14],r[15],r[16],r[17]);
             if (!row || PyList_Append(actors,row)<0) { Py_XDECREF(row); Py_DECREF(actors); Py_DECREF(active); return NULL; }
             Py_DECREF(row);
         }
     }
-    PyObject *step=PyLong_FromLong(env->timestep);
+    PyObject *step=PyLong_FromLong(final ? env->transition_idm_frame : env->timestep);
     PyObject *map=PyUnicode_FromString(env->map_name);
     int failed=!step || !map;
     if (!failed) failed=PyDict_SetItemString(dict,"actors",actors)<0 ||
@@ -398,4 +414,17 @@ static PyObject *my_get(PyObject *dict, Env *env) {
     else { if (PyDict_SetItemString(dict,"delta_limits",limits)<0) failed=1; Py_DECREF(limits); }
     Py_DECREF(actors); Py_DECREF(active); Py_XDECREF(step); Py_XDECREF(map);
     return failed ? NULL : dict;
+}
+
+static PyObject *my_get(PyObject *dict, Env *env) {
+    if (!idm_state_dict(dict, env, 0)) return NULL;
+    if (env->transition_idm_actors && env->transition_idm_frame >= 0) {
+        PyObject *final = PyDict_New();
+        if (!final) return NULL;
+        if (!idm_state_dict(final, env, 1) || PyDict_SetItemString(dict, "final_state", final) < 0) {
+            Py_DECREF(final); return NULL;
+        }
+        Py_DECREF(final);
+    }
+    return dict;
 }

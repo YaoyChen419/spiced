@@ -68,3 +68,11 @@ CPU验证：真实1778维观测、填充/空集合/排列与顺序、各序列�
 build_fastdsac新增显式idm_layout参数，要求shared/recurrent、布局与三维动作匹配，禁用整体观测/奖励归一化、n_step>1及BC anchor配置，拒绝混入旧Drive编码器/内存配置或非对称观测。独立idm_model_spec记录draft6布局、物理定标、宽度和critic梯度归属；不复用旧Drive的字段/维数公式。
 复用既有共享learner的优化器分区、Gaussian损失、actor no_grad边界和target软更新。collect_actions_with_mean在一次LSTM和头前向后，复用_actor_parameters/sample_actor取得动作和均值，不额外抽样；原collect_actions仍返回动作/状态两项。工厂暴露policy_with_mean，并沿既有compile开关包装；CPU验证未覆盖torch.compile/CUDA运行。
 本地CPU：4条真实观测、两帧因果上下文的一次更新，验证在线干路/Actor/双Q及target参数变化，actor阶段干路梯度清空、target冻结、损失有限；采样动作和RNG推进与原接口完全一致，确定性接口不抽样，错误配置明确拒绝，默认MLP构造通过。测试未提交。环境终止快照、异步worker均值通道、训练CLI、新checkpoint保存/评估重建及IDM损失仍待接通；不能启动完整训练。
+
+
+## 终止观测和异步均值采集接入
+
+继续复用现有C transition_observations捕获时点与Drive地图替换流程：IDM显式启用时分配scalar-only终止状态，自动reset前复制现有导出的创建者状态/帧，不复制轨迹指针，不改模拟器计算与随机流；close释放，显式reset清除。Python在旧handle关闭前复制终止状态、原基线和槽偏移，支持地图替换后槽分组变化。IDMDrive先用旧世界生成终止1778维观测，再生成当前reset/新地图观测；无终止索引的普通帧只编码一次。
+Serial.send/step、Multiprocessing.send/worker增加可选policy_mean通道，执行动作shape仍为3。仅支持该通道的环境分配均值共享内存与worker有效位；每次send更新有效位，未传均值不能读取旧值。RecurrentCollector.step(...,with_policy_mean=True)接三返回值策略并传给DriveTransitions，默认两返回值调用保留。未改现有one-step回放存储、稳定ID/历史窗口或ppo_proxy语义；参考目标/权重的回放仍待接入。
+CPU验证：三图短回合终止快照与未reset长回合镜像逐项一致，地图替换保存旧世界下一观测、显式reset清除旧快照；Serial/两种多进程布局的worker路由、交替有无均值、无效输入与默认环境调用通过。真实地图Serial/Multiprocessing各验证final_observation和ppo_proxy，数据经既有RecurrentReplay分区写入/采样，current/successor历史可重建有限303维网络特征；前一步factory小更新仍通过。仅本地CPU小验证；编译产物和测试未提交，未验证CUDA/吞吐或训练效果。
+训练CLI、新checkpoint保存/重建、评估工厂、参考目标/权重回放及actor正则仍待实现，不能据本步宣称训练入口已可用。
