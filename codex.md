@@ -11,7 +11,7 @@
 - `idm_observations.py` / `idm_drive.py`：独立 opt-in IDMDrive.reset/step 返回 float32[agents,1778]；地图缓存移除全部车辆轨迹，只用当前信号帧。当前自车/局部周车/候选车道点/边界/交通控制已产生。
 
 ## 固定边界
-- 默认 Drive、训练工厂、编码器、FastDSAC 损失/更新、PER/dense history/ppo_proxy、奖励及精度后端未改。新布局尚不能直接训练。
+- 默认 Drive、训练工厂、旧网络入口、FastDSAC 损失/更新、PER/dense history/ppo_proxy、奖励及精度后端未改。新布局尚不能直接训练。
 - 目标：IDM 纵向＋中心线横向均值软正则替代 BC KL；编码器/LSTM 保持 critic-only。不加 MOBIL、VAE、独立经验池、专家 Q 或梯度投影。
 - 旧归一化 12 通道原样保留；新增量为物理单位；上一动作为有界归一化命令。mask 区分合法零值和空槽。
 - 当前局部窗口 50m/高差2m，无遮挡模型；容量31周车/4车道×20点/32边界/16控制，有截断诊断，未做全量覆盖率或吞吐验收。
@@ -41,8 +41,13 @@
 - 契约 draft6，1778维，包含模式/目标角色/进度/停车阶段/期望速度及目标摘要；锁定目标缺席当前邻道时仍保留其几何（角色5）。`reference_snapshot()`复制目标/权重/帧供后续回放对齐，不替换动作。
 - 3.0 C对照：IDM100例＋有限位姿100例通过，位姿误差<5e-7；均值确认/完成/撤回、红绿/弯道/未知让行/停止标志放行及重置小例通过。三图288次真实动作解码及原环境对照通过，未训练，测试未提交。
 
+## 网络组件已实现（CPU，训练入口未切换）
+- `pufferlib/idm_encoder.py`：适配3.0两层分类MLP/显式mask/max pooling；车道内保留点序，车道间集合池化。新量按固定物理尺度归一化，类别one-hot、旧12通道不二次归一化。
+- `fast_dsac/idm_models.py`：复用 ObservationMemory 的LSTM/Cell及原Gaussian Actor/双Q；256维状态＋47维无参数关键摘要→303维头输入，头隐藏宽度不变。原模型只新增可选输入维度，默认参数逐项相同。
+- CPU真实观测检查通过：空槽/NaN填充、集合置换、有序点反转、step/dense/packed/历史分叉与重排对齐、target独立/数值一致、两类头实际使用摘要；按既有actor no_grad调用方式验证梯度不进共享编码器/LSTM。CPU BF16下h/c为FP32。
+- 尚未接 build_fastdsac/设置校验、checkpoint和评估工厂，不能直接训练。actor梯度隔离继续由learner调用边界负责，不由模型隐式detach。
+
 ## 下一步
-1. 接分类编码器＋LSTM＋关键摘要直达 Actor/双Q；先查3.0已有实现。
-2. 再接分类编码器＋LSTM＋摘要直达 Actor/双Q，并贯通工厂/回放/target/eval/checkpoint，最后替换正则。新布局拒绝旧 checkpoint 直接 resume。
+1. 接模型/环境工厂与配置校验，再贯通分类编码器＋LSTM＋摘要直达 Actor/双Q，并贯通工厂/回放/target/eval/checkpoint，最后替换正则。新布局拒绝旧 checkpoint 直接 resume。
 
 依据：详细需求在 Windows 工作区 `IDM_MOBIL方案.md` 和“11.16-11.21”聊天；3.0参考固定为 `Emerge-Lab/PufferDrive@73ffdcbbe8e0c37ad82e4785af84f42daba828be` 的 torch.py、drive.h、map_data.h。静态审核、CPU接口验证和训练效果必须分开陈述。

@@ -51,3 +51,13 @@ stop_sign当前关联车道与位置生成虚拟前车，低速近停车点停�
 参考不是执行器；reference_snapshot()返回目标/权重/帧的副本。回放/终止前观测、actor正则损失仍未接入。新增可观察目标摘要、模式、目标角色/进度/停车阶段/期望速度，版本draft6，1778维；动作目标本身不拼入策略观测。未知角色的锁定目标使用角色5并优先保留几何。
 CPU验证：IDM与有限位姿各100个原C对照；连续确认/完成/撤回、未给均值、当前红转绿、停止标志释放、未知让行、弯道降速、纵横独立有效性、同帧幂等和重置小例。三图288次命令解码与真实C执行量误差<3e-6；附加均值不改变执行动作、原观测、奖励或终止。未训练、未用GPU、测试不提交。
 最终验收仅保留实际边界：原1m前车估计及标线覆盖限制；新增阈值尚未闭环/训练验收，不把未验证写成已发现缺陷。
+
+## 网络组件：3.0分类编码＋既有循环内存
+
+IDMEncoder适配3.0 DriveBackbone._create_encoder/_encode_and_pool：Linear→LayerNorm→ReLU→Linear；显式洞mask替代prefix count，编码前屏蔽无效行、pool后空集合归零，首版不引入Triton fused kernel。六分支为自车/目标、周车、车道、边界、交通控制、参考上下文；融合遵循现有Drive的GELU/Linear/ReLU风格。
+有序车道点按每道原始顺序展平并带逐点mask编码，再在车道间masked pooling；不能把点本身无序max。类别以one-hot编码：车道type4类/角色6类、周车type4类、边界类型映射11类、控制类型3类/状态9类，合法零值不当padding。
+旧12通道保持原尺度；新坐标/周车距离除50m、速度约30至35m/s、角度pi、宽度4至5m；摘要横偏4m、曲率0.1/m、间距50m、接近速度30m/s；无硬裁剪。该定标是工程设计，未做训练最优性声明。
+关键直连为当前/左右邻道摘要33维＋参考目标摘要11维＋3个邻道有效位=47维，无独立可学习编码器；融合256→现有LSTM256→拼47→303维原Gaussian头输入。Actor两条首层显式适配303，其128隐藏/输出、均值/标准差规则不变；双高斯Q隐藏维度仍取原配置。结构容量扩展须用相同新网络的无正则对照，不作为算法收益证明。
+IDMObservationMemory复用原step/dense/packed/ObservationHistory unroll。摘要按状态节点token映射，不能把唯一raw token直接等同于分叉后的状态节点；重复token、多parent和重排direct plan已验证。target deepcopy保持LSTM/Cell权重别名，online/target参数独立。
+CPU验证：真实1778维观测、填充/空集合/排列与顺序、各序列路径和分叉/重排、target Q、摘要对Actor/Q的数值影响、既有no_grad边界下actor不更新memory及critic能更新memory、CPU BF16状态FP32、默认旧Actor头初始化一致。仅前向/反向检查，无optimizer训练更新，测试不提交。
+模型组件可独立构造；build_fastdsac/配置架构校验/collector均值传递/终止前新观测回放/评估/checkpoint尚未接通。不能宣称完整训练或CUDA兼容已验证。下一阶段按原清单逐项接入，继续先复用已有实现。

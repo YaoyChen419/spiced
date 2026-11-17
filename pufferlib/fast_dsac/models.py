@@ -105,16 +105,16 @@ class DriveCritic(Critic):
 
 
 def _init_gaussian_actor_heads(self, n_act, num_envs, hidden_dim, std_min,
-                               std_max, log_std_init, device):
+                               std_max, log_std_init, device, feature_dim=None):
     """Initialize unchanged recurrent Gaussian heads without another backbone."""
     self.net = nn.Identity()
     self.fc_mu = nn.Sequential(
-        nn.Linear(hidden_dim // 2, hidden_dim // 4, device=device),
+        nn.Linear(hidden_dim // 2 if feature_dim is None else feature_dim, hidden_dim // 4, device=device),
         nn.GELU(),
         nn.Linear(hidden_dim // 4, n_act, device=device),
     )
     self.fc_log = nn.Sequential(
-        nn.Linear(hidden_dim // 2, hidden_dim // 4, device=device),
+        nn.Linear(hidden_dim // 2 if feature_dim is None else feature_dim, hidden_dim // 4, device=device),
         nn.GELU(),
         nn.Linear(hidden_dim // 4, n_act, device=device),
     )
@@ -246,11 +246,11 @@ class GaussianActorHead(Actor):
     """Native Gaussian action branches consuming precomputed LSTM features."""
 
     def __init__(self, n_act, num_envs, hidden_dim, std_min, std_max,
-                 log_std_init, device):
+                 log_std_init, device, feature_dim=None):
         nn.Module.__init__(self)
         self.n_act = n_act
         _init_gaussian_actor_heads(self, n_act, num_envs, hidden_dim,
-                                   std_min, std_max, log_std_init, device)
+                                   std_min, std_max, log_std_init, device, feature_dim=feature_dim)
 
 
 class SharedRecurrentTarget(nn.Module):
