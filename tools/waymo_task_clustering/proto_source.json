@@ -1,0 +1,14 @@
+{
+  "repository": "waymo-research/waymo-open-dataset",
+  "commit": "99a4cb3ff07e2fe06c2ce73da001f850f628e45a",
+  "files": [
+    "waymo_open_dataset/dataset.proto",
+    "waymo_open_dataset/label.proto",
+    "waymo_open_dataset/protos/camera_tokens.proto",
+    "waymo_open_dataset/protos/compressed_lidar.proto",
+    "waymo_open_dataset/protos/keypoint.proto",
+    "waymo_open_dataset/protos/map.proto",
+    "waymo_open_dataset/protos/scenario.proto",
+    "waymo_open_dataset/protos/vector.proto"
+  ]
+}

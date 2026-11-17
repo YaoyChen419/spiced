@@ -1,0 +1,6 @@
+{
+  "repository": "valeoai/ScenarioMax",
+  "commit": "fcc3579970d31ee72f7db503cc9dfa5e7ab49cb3",
+  "adaptation": "waymo/__init__.py does not import the unused loader or its alternate protobuf definitions",
+  "scope": "Subset needed for WOMD to GPUDrive conversion"
+}

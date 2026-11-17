@@ -1,0 +1,21 @@
+{
+  "float relative_distance_2d(": "973a7acd0952f052557cce5103baeea77874b65f31500a4b5f3ec9a77451bff4",
+  "bool should_control_agent(": "b5473edee944fca717eaaff2549495a55d8deb4b3c23c820a50320fb844c393c",
+  "static int resolve_agent_controller(": "f609f90e6e44397e065a5f5baba47b172325024e9757619e6f5164c003c3063d",
+  "void set_active_agents(": "d8a76c358c37eb6287b2f585ec8bedef50a8630dc6c38cdaa89c1b683e2bec39",
+  "void set_means(": "b2b5b655c78cad2aa69caa177148c6ad46522d766f07599f232ffe844bcefdb9",
+  "CONTROL_VEHICLES": "0",
+  "CONTROL_AGENTS": "1",
+  "CONTROL_MIXED_PLAY": "4",
+  "CONTROLLER_STATIC": "0",
+  "CONTROLLER_POLICY": "1",
+  "CONTROLLER_REPLAY": "2",
+  "CONTROLLER_IDM": "3",
+  "CONTROLLER_CORRIDOR_IDM": "4",
+  "INIT_ALL_VALID": "0",
+  "INIT_ONLY_CONTROLLABLE_AGENTS": "1",
+  "VEHICLE": "1",
+  "PEDESTRIAN": "2",
+  "CYCLIST": "3",
+  "MIN_DISTANCE_TO_GOAL": "2.0f"
+}
