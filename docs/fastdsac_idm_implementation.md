@@ -142,3 +142,16 @@ CPU定向检查通过：新增跨车道/更远停车/同距多车及缓存淘汰
 隔离正则梯度时使用实际源观测、实际参考和当前Actor均值，固定detach后的特征：均值梯度方向朝向参考，mu头有非零梯度，标准差头与共享memory无梯度。一次仅mu头的小梯度步使同一批正则损失0.054500565→0.054479674，std完全不变。测试尺度1/容忍0仅fixture，不是训练推荐值；实际训练还包含Q/熵，合成目标不保证每次更新参考误差必降。
 发现明确的道路覆盖不足，而非网络接线缺失：源帧第一个自车局部45候选车道只保留4条，1815边界段只保留32段；19周车/7控制对象均保留。32段边界全为type102实线，距自车约1.41–3.40m；当前/其他车道点前向约8m，远小于声明的50m局部窗口。当前实现按近距选边界、逐道截取近点连续20点，导致稠密近处几何挤占容量。不能宣称道路观测完整，也不能通过扩大训练替代采样修复。
 本轮结论：RL观测→网络→动作执行及正则梯度语义通过；地图采样覆盖未通过。下一步应在保持点序/类别/显式mask及固定网络契约的前提下，修订边界空间覆盖和车道前瞻采样，核对当前/目标/左右及唯一后继道路优先保留，再重跑同一最小测试与覆盖检查。不得把此前参考控制器碰撞作为本轮放行标准；暂不放行大规模训练的直接原因是已测得的道路覆盖不足及服务器后端尚未验收。
+
+
+## PufferDrive 3.0道路观测对照（固定提交73ffdcb，2026-11-18）
+
+已直接读取上游drive.h/write_road_obs_rows与write_road_obs、map_data.h/cache_road_observation_geometry与merge_strided_observation_segments、pufferlib/config/puffer_drive.yaml。上游道路token是中点/高度/半长/方向等线段属性，车道与边界独立槽。几何可按stride抽稀，或把最多stride个近共线段合成首末点弦段，航向偏差超过约15度时断开合并；原始地图/碰撞几何不因此改写。
+该提交YAML为候选lane70/boundary50，dropout0.5/0.4，实际保留35/30；lane stride2、boundary stride1、merge=true（因此默认边界stride1并无多段合并效果）。范围是自车坐标前200/后60/侧50m，不能误用Python构造器前120/后20/侧30m及32/32槽的默认值描述该YAML。
+上游先按空间网格的螺旋顺序遍历候选，按前/后/侧范围筛选，到候选槽上限即停止；开启dropout时在已收集候选内做无放回随机子采样，不是对全窗口均匀采样，也不保证远处、各类别或各方向都有覆盖。它也不是全量道路观测，不能把增大窗口直接当作实际前瞻。
+当前实现差异：直接将稠密WOMD相邻点各占一段并按最近距离截32边界；每条车道只从最近点附近连续截20点，既无有效压缩，也未按前瞻距离安排点。因此近处稠密几何占满槽。
+拟适配路线而非声称上游原样具备：先复用近共线线段压缩/弯折保留；车道按弧长组织有序前瞻点，边界补空间覆盖选择与关键道路优先级，再以实际覆盖距离/类别与RL链验证。空间配额和4道×20点的有序适配属于本项目设计，不冒称3.0现成功能；本轮只做源代码对照，未修改采样代码。
+来源固定URL：
+https://github.com/Emerge-Lab/PufferDrive/blob/73ffdcbbe8e0c37ad82e4785af84f42daba828be/pufferlib/ocean/drive/map_data.h
+https://github.com/Emerge-Lab/PufferDrive/blob/73ffdcbbe8e0c37ad82e4785af84f42daba828be/pufferlib/ocean/drive/drive.h
+https://github.com/Emerge-Lab/PufferDrive/blob/73ffdcbbe8e0c37ad82e4785af84f42daba828be/pufferlib/config/puffer_drive.yaml
