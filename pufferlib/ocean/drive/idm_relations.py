@@ -191,7 +191,7 @@ class RoadRelations:
                     speed=max(0.,other[9]*np.cos(heading)+other[10]*np.sin(heading))
                     hits.append((other[0],speed))
             if hits:
-                actor,speed=min(hits)
+                actor,speed=min(hits,key=lambda item:(item[1],item[0]))
                 own=max(0.,ego[9]*np.cos(heading)+ego[10]*np.sin(heading))
                 # Source-compatible sampled box contact distance, not exact bumper gap.
                 return dict(actor=actor,gap=distance,closing=own-speed,valid=True,search_valid=True)

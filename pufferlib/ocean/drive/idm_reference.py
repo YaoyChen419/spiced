@@ -216,7 +216,8 @@ class ReferenceGenerator:
                     h=project(roads.lanes[st.origin][1],ego[5:8],ego[8],roads.height)
                     if h:leads.append(roads.leader(dict(h,lane_id=st.origin),ego,others))
                 found=[lead for lead in leads if lead['valid']]
-                best=min(found,key=lambda lead:lead['gap']) if found else None
+                best=min(found,key=lambda lead:idm_acceleration(speed,max(1.,desired),lead['gap'],
+                    max(0.,speed-lead['closing']),self.config)) if found else None
                 gap=best['gap'] if best else None;leader_speed=max(0.,speed-best['closing']) if best else 0.
                 long_mode=1 if best else 0
                 if not best and not all(lead['search_valid'] for lead in leads):weight*=self.config.uncertain_weight
@@ -227,7 +228,10 @@ class ReferenceGenerator:
                         old_stop,old_phase,old_unknown=self._stop(st,scenario,frame,roads,dict(origin_hit,lane_id=st.origin),ego,dt if st.frame>=0 else 0.,radius)
                         if old_stop is not None:stop=old_stop if stop is None else min(stop,old_stop)
                         phase=max(phase,old_phase);unknown=unknown or old_unknown
-                if stop is not None and (gap is None or stop<gap):gap=stop;leader_speed=0.;long_mode=2
+                if stop is not None and (gap is None or
+                        idm_acceleration(speed,max(1.,desired),stop,0.,self.config) <
+                        idm_acceleration(speed,max(1.,desired),gap,leader_speed,self.config)):
+                    gap=stop;leader_speed=0.;long_mode=2
                 if unknown:weight*=self.config.uncertain_weight
                 acceleration=idm_acceleration(speed,max(1.,desired),gap,leader_speed,self.config)
                 raw_dx=(speed+acceleration*dt)*dt

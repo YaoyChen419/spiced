@@ -173,6 +173,13 @@ class ObservationProducer:
                              neighbor_candidates=neighbor_diagnostics,reference=ref_info)
                 stats['partners']=dict(available=len(nearby),kept=min(len(nearby),self.layout.partners),truncated=max(0,len(nearby)-self.layout.partners))
                 self.diagnostics.append(stats);output.append(self.layout.pack(o))
+        # Retain only the current batch. Fifty thousand maps must not accumulate
+        # full protobuf/topology objects over a long training run.
+        live = {str(Path(state['map_path']).resolve()) for state in states}
+        for key in list(self.maps):
+            if key not in live:
+                del self.maps[key]
+                self.roads.pop(key, None)
         self.reference_frames=np.repeat([state['timestep'] for state in states],np.diff(offsets))
         self.reference_actions=np.stack(targets);self.reference_weights=np.stack(weights)
         return np.stack(output)
