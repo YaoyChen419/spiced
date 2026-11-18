@@ -84,3 +84,12 @@ CPU验证：三图短回合终止快照与未reset长回合镜像逐项一致，
 schema7记录typed schema/容量及物理定标、共享模型/target、共享优化器/scheduler，复用原始weights/resume恢复流程及新模拟器/空回放/零采集记忆重启约定。校验模型、环境布局及full_args一致；不能将旧架构checkpoint直接恢复为新架构。旧schema6路径仍保留。推理构造仅IDM memory和actor，不分配Q/target；工厂从保存布局恢复容量。
 HR/SP及WOSAC策略轨迹采样在原有step调用上附加当前策略均值，动作仍按原三维连续空间裁剪执行。包装器补原Drive的诊断/渲染委托及per_env_logs，并将无参数reset默认seed对齐0。生产评估90步、episode_length130、仅有统计的场景聚合保持原实现。
 CPU小验证：实际CLI配置16 agent-slot入口，PER两帧分段＋dense history，真实地图采集/更新/周期及最终保存完成；schema7读取、weights/resume、四优化器状态和动作/h/c/均值一致，版本/布局/定标篡改拒绝。旧共享schema6保存和推理一致通过。HR/SP使用短回合fixture验证原rollout调用及均值传递，WOSAC仅两步策略轨迹采样；未运行完整评分、WOSAC真实度指标、GPU/compile或正式训练。所有测试和产物仅本地，不提交。
+
+
+## 均值正则的选择与证据边界（2026-11-18确认）
+
+当前决定：先采用Actor分布均值正则。环境执行仍为采样后裁剪的动作；回放保留采集动作与源状态对应的参考目标/权重；训练正则使用当前Actor重新计算的均值，不使用采集时旧均值。原FastDSAC的Q/熵主目标及标准差学习保留。均值结合已发生横移判别换道意图，仅影响下一帧上下文。
+这不是成熟RL工作的统一做法：SAC主目标使用重参数化采样动作优化Q与熵；TD3+BC对确定性Actor输出施加动作回归，其没有可学习动作方差，不能直接作为随机策略只约束均值的证据；AWAC采用加权最大似然，作用于数据动作的策略概率。
+来源：SAC原作者实现 https://github.com/haarnoja/sac/blob/master/sac/algos/sac.py ；TD3+BC原作者实现 https://github.com/sfujim/TD3_BC/blob/main/TD3_BC.py ；AWAC论文 https://arxiv.org/abs/2006.09359 。这些来源说明不同优化方式，不证明本项目的IDM均值正则优越。
+采用均值正则的工程动机是使平均输出接近IDM/中心线参考，同时不给标准差额外增加直接惩罚；正则梯度不直接进入标准差头，但共享Actor参数与后续RL更新仍可能间接改变方差。均值接近参考不保证每次采样动作接近参考，也不构成安全保证。期望动作偏差或分布KL是其他设计，会影响分布/方差，当前不实施。
+此选择已获用户同意先行保留，属于待实验验证的工程设计，不声称学界统一惯例、最优性或安全性。尺度和容忍值尚未确定，正则暂不启用；最终整体check保留这一证据边界。
