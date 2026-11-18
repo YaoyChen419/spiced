@@ -259,6 +259,9 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             replay = replay_type(args.num_envs, args.buffer_size, transitions.n_obs,
                                  transitions.n_act, args.gamma, device,
                                  **({**per_kwargs, "timeout_bootstrap": memory_config["timeout_bootstrap"]} if use_per else {}))
+        if idm:
+            replay.enable_idm_references()
+            config["fastdsac_interface"]["replay_storage_bytes"] += args.num_envs * args.buffer_size * 24
         replay.partition_workers(transitions.agents_per_worker)
         observations = (collector.reset(args.seed) if recurrent else transitions.reset(args.seed))
         start_step, counters = 0, {}

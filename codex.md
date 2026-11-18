@@ -74,3 +74,10 @@
 - `fast_dsac/idm_loss.py`：按分量计算SmoothL1(max(|mu-ref|-容忍值,0)/尺度)，纵向一项、横移/朝向两项取均值；参考和门控detach，关闭项在运算前屏蔽（包括NaN填充）。后续沿既有replay_mean应用PER权重/有效mask及独立纵横系数。
 - 尺度/容忍值必须显式给出，未擅设训练默认；已向用户核对。横向两分量取均值是当前实现的归约约定。
 - 解析损失/梯度、容忍区间零梯度、参考/权重无梯度、关闭项NaN和非法尺度检查通过。测试仅本地。尚未接目标/权重回放和Actor更新，仍不能宣称完整正则流程完成。
+
+
+## 参考标签回放已接入（CPU）
+- IDMDrive在动作执行前复制当前参考目标/纵横权重/帧，随该动作的原transition返回；collector按已有稳定ID/offset映射写入当前观测的标签，不使用reset后参考。
+- 回放显式enable_idm_references后才分配三类标签（每位置24字节），worker视图共享原存储；uniform/PER沿原agent/slot索引取标签，PER重复位置沿原learning_inverse展开，dense history不把目标拼进观测。旧网络不分配这些字段。
+- Serial源快照逐值对照、Serial/Multiprocessing×两种timeout采集回放、四槽环形覆盖、PER/dense标签映射与16 agent-slot入口通过；测试仅本地。正则仍未接Actor更新，尺度/容忍值尚无用户指定数值。
+- 下一步：接显式配置及Actor均值损失，零系数保持无正则；未确定尺度时禁止启用非零正则，再做整体check。

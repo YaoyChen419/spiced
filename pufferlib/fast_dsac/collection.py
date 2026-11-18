@@ -23,6 +23,7 @@ class DriveTransitions:
             raise pufferlib.APIUsageError("FastDSAC delta_local requires a float32 continuous action space of size 3")
         if not vecenv.driver_env.capture_transitions:
             raise pufferlib.APIUsageError("Drive transition side channel must be enabled")
+        self.idm_references = getattr(vecenv.driver_env, "observation_schema", None) is not None
         self.dead = np.zeros(self.num_agents, dtype=bool)
         self.pending = np.zeros(self.num_agents, dtype=bool)
         self.previous_obs = torch.zeros((self.num_agents, self.n_obs), device=device)
@@ -97,6 +98,10 @@ class DriveTransitions:
         final_valid = np.zeros(ids.size, dtype=bool)
         covered = np.zeros(ids.size, dtype=bool)
         next_observations = observations.clone()
+        reference_values = {}
+        if self.idm_references:
+            reference_values = {name: np.zeros((ids.size, width), dtype=np.float32)
+                                for name, width in (("idm_reference", 3), ("idm_weights", 2), ("idm_frame", 1))}
         environment_infos = []
         for info in infos:
             transition = info.get("_spiced_transition") if isinstance(info, dict) else None
@@ -112,6 +117,18 @@ class DriveTransitions:
             if (metadata_rows < 0).any() or covered[metadata_rows].any():
                 raise pufferlib.APIUsageError("Transition metadata must belong to the returned worker IDs exactly once")
             covered[metadata_rows] = True
+            if self.idm_references:
+                source = transition.get("idm_reference")
+                if not isinstance(source, dict):
+                    raise pufferlib.APIUsageError("IDM transition is missing its source-observation reference")
+                for field, key, width in (("idm_reference", "actions", 3), ("idm_weights", "weights", 2), ("idm_frame", "frames", 1)):
+                    value = np.asarray(source[key])
+                    if width == 1: value = value[:, None]
+                    if value.shape != (count, width) or not np.isfinite(value).all():
+                        raise pufferlib.APIUsageError("IDM reference shape/values differ from its transition")
+                    if key == "weights" and np.any((value < 0) | (value > 1)):
+                        raise pufferlib.APIUsageError("IDM gates must be in [0,1]")
+                    reference_values[field][metadata_rows] = value
             terminal_flags = np.asarray(transition["terminals"], dtype=bool)
             truncation_flags = np.asarray(transition["truncations"], dtype=bool)
             if terminal_flags.shape != (count,) or truncation_flags.shape != (count,):
@@ -157,6 +174,8 @@ class DriveTransitions:
                 "truncations": torch.as_tensor((truncated & ~terminated)[order], device=self.device).long(),
             },
         }, batch_size=[order.size], device=self.device)
+        for name, value in reference_values.items():
+            data[name] = torch.as_tensor(value[order], device=self.device)
         self.pending[ids] = False
         self.last_environment_infos = environment_infos
         self.last_raw_rewards = rewards

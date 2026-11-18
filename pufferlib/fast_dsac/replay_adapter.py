@@ -26,6 +26,18 @@ class DriveReplay(SimpleReplayBuffer):
         self.worker_views = None
         self.is_worker_view = False
 
+    def enable_idm_references(self):
+        """Allocate labels before creating worker views; no labels enter observations."""
+        if self.ptr or self.worker_views is not None:
+            raise ValueError("Enable IDM labels before partitioning an empty replay")
+        self.idm_fields = ("idm_reference", "idm_weights", "idm_frame")
+        for name, width in zip(self.idm_fields, (3, 2, 1)):
+            setattr(self, name, torch.zeros((self.n_env, self.buffer_size, width), device=self.device))
+
+    def add_idm_labels(self, data, agents, slots):
+        for name in getattr(self, "idm_fields", ()):
+            data[name] = getattr(self, name)[agents, slots]
+
     def partition_workers(self, agents_per_worker):
         """Reuse native per-agent rings through worker-local views, without copies.
 
@@ -51,7 +63,7 @@ class DriveReplay(SimpleReplayBuffer):
             view.is_worker_view = True
             view.n_env = agents_per_worker
             region = slice(worker * agents_per_worker, (worker + 1) * agents_per_worker)
-            for name in raw_fields:
+            for name in raw_fields + getattr(self, "idm_fields", ()):
                 value = getattr(self, name, None)
                 if value is not None:
                     setattr(view, name, value[region])
@@ -120,6 +132,8 @@ class DriveReplay(SimpleReplayBuffer):
     @torch.no_grad()
     def extend(self, data, valid):
         slot = self.ptr % self.buffer_size
+        for name in getattr(self, "idm_fields", ()):
+            getattr(self, name)[:, slot] = data[name].detach()
         super().extend(data)
         if self.next_observations is None:
             self.latest_next_observations.copy_(data["next"]["observations"])
@@ -169,6 +183,8 @@ class DriveReplay(SimpleReplayBuffer):
                 "effective_n_steps": effective_n_steps,
             },
         }, batch_size=[self.n_env * batch_size], device=self.device)
+        agents = torch.arange(self.n_env, device=self.device)[:, None].expand_as(indices)
+        self.add_idm_labels(data, agents.reshape(-1), indices.reshape(-1))
         self.last_sampled = data.batch_size[0]
         valid = torch.gather(self.valid, 1, indices).reshape(self.n_env * batch_size)
         # No rejection-resampling, priorities, padding loss, or fixed-size refill.

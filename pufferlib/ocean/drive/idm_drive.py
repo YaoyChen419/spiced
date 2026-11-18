@@ -59,6 +59,7 @@ class IDMDrive(pufferlib.PufferEnv):
         if policy_mean is not None:
             policy_mean=np.asarray(policy_mean,dtype=np.float32)
             if policy_mean.shape!=actions.shape or not np.isfinite(policy_mean).all():raise ValueError('Invalid policy mean')
+        source_reference = self.reference_snapshot() if self.capture_transitions else None
         _,reward,terminal,truncated,info=self.native.step(actions,per_env_logs=per_env_logs)
         self.rewards[:]=reward;self.terminals[:]=terminal;self.truncations[:]=truncated
         if self.capture_transitions:
@@ -66,6 +67,7 @@ class IDMDrive(pufferlib.PufferEnv):
                 if not isinstance(entry, dict) or '_spiced_transition' not in entry:
                     continue
                 transition = entry['_spiced_transition']
+                transition['idm_reference'] = source_reference
                 if not len(transition['final_indices']):
                     transition['final_observations'] = np.empty((0, self.num_obs), dtype=np.float32)
                     continue
