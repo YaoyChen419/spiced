@@ -73,6 +73,24 @@ def ahead(roads, hit, distance):
     return None
 
 
+def advance_locked_lane(roads, lane_id, ego):
+    """Advance a locked lane only through unique, geometrically joined exits."""
+    seen = set()
+    while lane_id in roads.lanes and lane_id not in seen:
+        seen.add(lane_id)
+        lane, points = roads.lanes[lane_id]
+        tangent = points[-1, :2] - points[-2, :2]
+        norm = np.linalg.norm(tangent)
+        if norm < 1e-6: return None
+        if (np.asarray(ego[5:7]) - points[-1, :2]) @ (tangent / norm) <= 0:
+            return lane_id
+        exits = [x for x in lane.exit_lanes if x in roads.lanes and x not in seen]
+        if len(exits) != 1 or np.linalg.norm(roads.lanes[exits[0]][1][0] - points[-1]) > 2.:
+            return None
+        lane_id = exits[0]
+    return None
+
+
 @dataclass
 class State:
     frame: int = -1
@@ -176,7 +194,14 @@ class ReferenceGenerator:
         if st is None or frame!=st.frame+1:st=State();self.states[key]=st
         targets=np.zeros(3,np.float32);weights=np.zeros(2,np.float32)
         info={};long_mode=3;phase=0
-        if current is not None and not ego[4]:
+        topology_valid = True
+        if st.mode:
+            st.origin = advance_locked_lane(roads, st.origin, ego)
+            st.target = advance_locked_lane(roads, st.target, ego)
+            topology_valid = st.origin is not None and st.target is not None
+            if not topology_valid:
+                st.mode = 0;st.target = None;st.confirmations = 0
+        if current is not None and not ego[4] and topology_valid:
             direction=self._intent(st,ego,roads,mean,dt,limits) if st.ego else 0
             if not st.mode:
                 role=2 if direction==1 else 3

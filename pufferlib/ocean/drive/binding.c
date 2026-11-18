@@ -418,6 +418,20 @@ static PyObject *idm_state_dict(PyObject *dict, Env *env, int final) {
 
 static PyObject *my_get(PyObject *dict, Env *env) {
     if (!idm_state_dict(dict, env, 0)) return NULL;
+    // Diagnostic-only current event flags; never part of policy observations.
+    PyObject *events = PyList_New(env->active_agent_count);
+    if (!events) return NULL;
+    for (int i = 0; i < env->active_agent_count; i++) {
+        int index = env->active_agent_indices[i];
+        Entity *e = &env->entities[index];
+        PyObject *row = Py_BuildValue("(iiiiiii)", index, e->current_goal_reached,
+            e->collision_state, e->offroad_state, e->failure_before_goal, e->stopped, e->removed);
+        if (!row) { Py_DECREF(events); return NULL; }
+        PyList_SET_ITEM(events, i, row);
+    }
+    int event_failed = PyDict_SetItemString(dict, "current_events", events);
+    Py_DECREF(events);
+    if (event_failed < 0) return NULL;
     if (env->transition_idm_actors && env->transition_idm_frame >= 0) {
         PyObject *final = PyDict_New();
         if (!final) return NULL;
