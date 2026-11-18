@@ -113,6 +113,15 @@ def _configuration(env_name, full_args):
         config["load_model_path"] = checkpoint_path
         config["load_id"] = None
     config["fastdsac_network"] = network
+    from .idm_loss import regularization_spec
+    reg_values = {key: full_args['fastdsac_idm_' + key] for key in
+                  ('lambda_x', 'lambda_y', 'scales', 'tolerances')
+                  if full_args.get('fastdsac_idm_' + key) is not None}
+    if reg_values and network != 'idm_drive_lstm_shared':
+        raise ValueError('IDM regularization flags require idm_drive_lstm_shared')
+    if network == 'idm_drive_lstm_shared':
+        inherited = checkpoint.get('idm_regularization') if checkpoint is not None else None
+        config['fastdsac_idm_regularization'] = regularization_spec({**(inherited or {}), **reg_values})
     config["fastdsac_replay_spec"] = replay_configuration(config, checkpoint)
     timeout = (checkpoint_collection_spec(checkpoint)["timeout_bootstrap"] if checkpoint is not None
                and full_args.get("fastdsac_timeout_bootstrap") is None else None)
@@ -239,7 +248,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
         anchor, anchor_spec = load_anchor(args, vecenv.driver_env, device)
         config["fastdsac_anchor"] = anchor_spec
         learner = build_fastdsac(args, transitions.n_obs, transitions.n_act, device,
-                                 encoder_config=encoder_config, recurrent=recurrent, memory_config=rnn_config, shared=shared, anchor=anchor, idm_layout=idm_layout)
+                                 encoder_config=encoder_config, recurrent=recurrent, memory_config=rnn_config, shared=shared, anchor=anchor, idm_layout=idm_layout,
+                                 idm_regularization=config.get("fastdsac_idm_regularization"))
         collector = None
         per_kwargs = ({"alpha": replay_config["per_alpha"], "eps": replay_config["per_eps"],
                        "length": replay_config["per_sequence_length"]} if use_per else {})

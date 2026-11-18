@@ -1893,6 +1893,10 @@ def load_config(env_name, config_dir=None):
     parser.add_argument("--fastdsac-load-mode", choices=["weights", "resume"], default="weights",
                         help="Initialize weights or restore learner state with a fresh replay warmup")
     parser.add_argument("--fastdsac-eval-mode", choices=["stochastic", "mean"], default="stochastic")
+    parser.add_argument('--fastdsac-idm-lambda-x', type=float, default=None)
+    parser.add_argument('--fastdsac-idm-lambda-y', type=float, default=None)
+    parser.add_argument('--fastdsac-idm-scales', type=float, nargs=3, default=None)
+    parser.add_argument('--fastdsac-idm-tolerances', type=float, nargs=3, default=None)
     parser.add_argument("--fastdsac-config", type=str, default=None, help="Optional native JSON override; otherwise read the project FastDSAC INI section")
     parser.add_argument("--fastdsac-per-config", type=str, default=None,
                         help="Optional PER JSON override; otherwise read project INI or saved replay settings")

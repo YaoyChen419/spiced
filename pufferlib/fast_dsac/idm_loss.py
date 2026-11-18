@@ -39,3 +39,22 @@ def mean_regularization(mean, reference, weights, *, scales, tolerances):
     terms = F.smooth_l1_loss(error, torch.zeros_like(error), reduction="none", beta=1.)
     terms = terms * component_weights
     return terms[..., 0], terms[..., 1:].mean(-1)
+
+
+def regularization_spec(values=None):
+    values = {} if values is None else dict(values)
+    allowed = {'lambda_x', 'lambda_y', 'scales', 'tolerances'}
+    if set(values) - allowed: raise ValueError('Unknown IDM regularization settings')
+    result = dict(lambda_x=0., lambda_y=0., scales=None, tolerances=None)
+    result.update(values)
+    for key in ('lambda_x', 'lambda_y'):
+        v = result[key]
+        if type(v) not in (int, float) or not math.isfinite(v) or v < 0:
+            raise ValueError('IDM coefficients must be finite and nonnegative')
+        result[key] = float(v)
+    if result['scales'] is not None or result['tolerances'] is not None:
+        scales, tolerances = validate_error_scales(result['scales'], result['tolerances'])
+        result.update(scales=list(scales), tolerances=list(tolerances))
+    elif result['lambda_x'] or result['lambda_y']:
+        raise ValueError('Nonzero IDM coefficients require explicit scales and tolerances')
+    return result

@@ -93,3 +93,11 @@ CPU小验证：实际CLI配置16 agent-slot入口，PER两帧分段＋dense hist
 来源：SAC原作者实现 https://github.com/haarnoja/sac/blob/master/sac/algos/sac.py ；TD3+BC原作者实现 https://github.com/sfujim/TD3_BC/blob/main/TD3_BC.py ；AWAC论文 https://arxiv.org/abs/2006.09359 。这些来源说明不同优化方式，不证明本项目的IDM均值正则优越。
 采用均值正则的工程动机是使平均输出接近IDM/中心线参考，同时不给标准差额外增加直接惩罚；正则梯度不直接进入标准差头，但共享Actor参数与后续RL更新仍可能间接改变方差。均值接近参考不保证每次采样动作接近参考，也不构成安全保证。期望动作偏差或分布KL是其他设计，会影响分布/方差，当前不实施。
 此选择已获用户同意先行保留，属于待实验验证的工程设计，不声称学界统一惯例、最优性或安全性。尺度和容忍值尚未确定，正则暂不启用；最终整体check保留这一证据边界。
+
+
+## Actor正则配置与更新接入（2026-11-18）
+
+通过fastdsac-idm-lambda-x/y独立控制纵横项，默认0；scales/tolerances各三个显式参数，采用归一化delta_local输入动作单位。非零系数缺少数值直接拒绝；用户尚未指定数值，因此默认关闭，不提供未经验证的推荐值。CLI配置与native BaseArgs分开记录，避免混入原算法参数。
+共享Actor阶段复用现有no_grad历史特征和当前均值头输出，按原inverse扩展到学习位置，参考/权重从对应data字段读取。纵横误差在FP32计算后，分别沿原replay_mean做PER权重和有效mask归约，再按系数加入actor_loss；Q、alpha目标及更新频率不变。零系数不读取标签、不执行额外损失计算；门控、参考detach，损失不直接进入标准差头或共享编码器/LSTM。
+checkpoint新增idm_regularization并核对full_args；旧无正则schema7按全0解释，加载默认继承保存值，显式覆盖后resume不一致拒绝，weights用于更改配置的新实验。当前采集/回放均显式携带参考；尚未将GPU/compile运行认定为已验证。
+CPU验证包含uniform非零项、真实地图PER/dense history的16 agent-slot入口、正则配置保存和weights/resume、Actor共享干路梯度为0；显式全0与未配置更新的模型参数/alpha/RNG逐项一致。非法/负/NaN系数及非零缺尺度拒绝。所有非零数值仅为测试fixture；不是物理调参结论。整体check、物理尺度/容忍值候选验证和正式训练验收仍待进行。

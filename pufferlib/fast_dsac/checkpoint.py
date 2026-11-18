@@ -40,6 +40,15 @@ def read_checkpoint(path):
         checkpoint.get("algorithm"), checkpoint.get("algorithm_source"), checkpoint.get("platform_source")
     ) != ("fastdsac", SOURCE, PLATFORM_SOURCE):
         raise ValueError("Expected a source-identified FastDSAC SPiCED checkpoint")
+    from .idm_loss import regularization_spec
+    if checkpoint.get('architecture') == IDM_ARCHITECTURE:
+        recorded = checkpoint.get('idm_regularization')
+        expected = regularization_spec(recorded)
+        configured = checkpoint['full_args'].get('fastdsac_idm_regularization')
+        if ((recorded is not None and recorded != expected)
+                or (configured is not None and configured != expected)
+                or (recorded is not None and configured is None)):
+            raise ValueError('IDM regularization checkpoint metadata is inconsistent')
     checkpoint_model_spec(checkpoint)
     checkpoint_collection_spec(checkpoint)
     checkpoint_replay_spec(checkpoint)
@@ -84,6 +93,7 @@ def save_checkpoint(path, learner, config, env, next_step, counters, *, collecti
     modules, optimizers, schedulers = state_names(learner.model_spec["architecture"])
     state = {
         "anchor": copy.deepcopy(config.get("fastdsac_anchor")),
+        "idm_regularization": copy.deepcopy(learner.idm_regularization),
         "algorithm": "fastdsac", "schema_version": schema_version(learner.model_spec["architecture"]),
         "replay_spec": copy.deepcopy(config["fastdsac_replay_spec"]),
         "collection_spec": copy.deepcopy(config["fastdsac_collection_spec"]),
@@ -152,6 +162,10 @@ def restore_checkpoint(checkpoint, learner, config, env, mode):
     if checkpoint_collection_spec(checkpoint) != config["fastdsac_collection_spec"]:
         raise ValueError("Checkpoint timeout or memory collection settings differ from this run")
     current, saved = asdict(learner.args), checkpoint["args"]
+    if mode == 'resume' and learner.model_spec['architecture'] == IDM_ARCHITECTURE:
+        from .idm_loss import regularization_spec
+        if regularization_spec(checkpoint.get('idm_regularization')) != learner.idm_regularization:
+            raise ValueError('Resume requires identical IDM regularization settings; use weights for a new experiment')
     if mode == "resume" and checkpoint.get("anchor") is not None:
         if checkpoint["anchor"] != config.get("fastdsac_anchor"):
             raise ValueError("Resume requires identical BC anchor identity and regularization")

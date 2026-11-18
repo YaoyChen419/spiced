@@ -27,7 +27,7 @@ class IdentityWithUpdate(nn.Identity):
         return x
 
 
-def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=None, *, encoder_config=None, recurrent=False, memory_config=None, shared=False, anchor=None, idm_layout=None):
+def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=None, *, encoder_config=None, recurrent=False, memory_config=None, shared=False, anchor=None, idm_layout=None, idm_regularization=None):
     """Construct native networks and updates without creating an environment/replay.
 
     ``args.num_envs`` and the device flags must describe the caller's vector setup.
@@ -36,7 +36,12 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
     Explicit ``idm_layout`` selects the typed shared model; it does not enable the
     training CLI, terminal capture or IDM regularization on its own.
     """
+    from .idm_loss import regularization_spec, mean_regularization
+    idm_reg = regularization_spec(idm_regularization)
+    idm_enabled = bool(idm_reg['lambda_x'] or idm_reg['lambda_y'])
     idm = idm_layout is not None
+    if idm_regularization is not None and not idm:
+        raise ValueError('IDM regularization requires the typed IDM shared model')
     if idm:
         if not shared or not recurrent or encoder_config is not None or memory_config is not None or n_critic_obs is not None or anchor is not None:
             raise ValueError("IDM requires symmetric shared recurrence without legacy encoder/memory or BC anchor")
@@ -462,6 +467,19 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 logs_dict["anchor/lambda"] = raw_kl.new_tensor(args.anchor_lambda)
                 actor_loss = actor_loss + args.anchor_lambda * raw_kl
                 logs_dict["anchor/total_actor_loss"] = actor_loss.detach()
+            if idm_enabled:
+                with autocast(device_type=amp_device_type, enabled=False):
+                    longitudinal, lateral = mean_regularization(
+                        parameters[0][inverse], data['idm_reference'], data['idm_weights'],
+                        scales=idm_reg['scales'], tolerances=idm_reg['tolerances'])
+                    longitudinal = replay_mean(longitudinal, per_weights, learning_mask)
+                    lateral = replay_mean(lateral, per_weights, learning_mask)
+                    penalty = idm_reg['lambda_x'] * longitudinal + idm_reg['lambda_y'] * lateral
+                logs_dict['idm/base_actor_loss'] = actor_loss.detach()
+                logs_dict['idm/longitudinal'] = longitudinal.detach()
+                logs_dict['idm/lateral'] = lateral.detach()
+                logs_dict['idm/penalty'] = penalty.detach()
+                actor_loss = actor_loss + penalty
             total_loss = actor_loss + alpha_loss
             entropy = replay_mean(-new_log_prob, mask=learning_mask)
         if shared:
@@ -639,6 +657,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         shared_optimizer=shared_optimizer,
         shared_scheduler=shared_scheduler,
         model_spec=network,
+        idm_regularization=idm_reg if idm else None,
         recurrent=recurrent,
         args=args,
         device=device,

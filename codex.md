@@ -86,3 +86,11 @@
 ## 已确认设计决定（2026-11-18）
 - 用户确认先保留均值正则：执行采样动作，正则用当前Actor均值；不是成熟RL统一惯例，也不是安全保证。均值接近参考不约束每次采样偏差；保留原Q/熵/标准差学习，可能存在间接方差影响。
 - SAC/TD3+BC/AWAC区别、来源及证据边界已写入实施文档；不将确定性TD3+BC作为随机策略只约束均值的直接证明。尺度/容忍值仍待定，正则关闭；本次仅文档更新。
+
+
+## Actor均值正则已接入（2026-11-18，CPU）
+- `--fastdsac-idm-lambda-x/y`默认0；`--fastdsac-idm-scales`和`--fastdsac-idm-tolerances`各需3个显式值，非零系数缺失尺度/容忍值会在创建环境前拒绝。仅IDM网络接受；当前没有推荐数值。
+- 正则用当前Actor重新计算的均值，沿原inverse对齐参考标签，按原replay_mean应用PER权重/learning_mask，纵横独立系数；FP32误差项，参考和门控detach，原Q/熵/alpha及标准差主目标不变，共享干路仍critic-only。
+- checkpoint保存独立正则配置并与full_args核对；旧无正则schema7缺省按0解释；加载默认继承保存配置，resume变更拒绝，weights可用于新实验。
+- CPU：uniform非零更新、PER/dense真实地图16 agent-slot入口和配置保存/恢复通过；Actor阶段共享梯度为0，显式0与未配置的参数/alpha/RNG逐项一致，非法系数和非零缺尺度拒绝。测试数值仅fixture，不是推荐训练值；测试/产物不提交。
+- 当前实现链路已接通，默认仍无正则；下一步整体check/返修及物理尺度候选值验证，未做GPU/compile、长闭环或正式训练验收。
