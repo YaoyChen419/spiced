@@ -6,6 +6,7 @@ missing boundaries and reference states keep explicit invalid markers. New physi
 from pathlib import Path
 from .idm_relations import RoadRelations, project, curvature
 from .idm_reference import ReferenceGenerator
+from .idm_road_sampling import merge_runs, ordered_lane_indices, spatial_boundaries
 import numpy as np
 from tools.waymo_task_clustering.enhanced_bin import read
 from tools.waymo_task_clustering.observation_schema import ObservationLayout, SCHEMA_VERSION
@@ -50,27 +51,21 @@ class ObservationProducer:
                 local,valid=self._near(points,ego)
                 indices=np.flatnonzero(valid)
                 if not len(indices):continue
-                # Nearest local segment windows preserve ORIGINAL point order.
                 nearest=int(indices[np.argmin(np.linalg.norm(local[indices,:2],axis=1))])
-                start=nearest
-                for _ in range(2):
-                    if start>0 and valid[start-1]:start-=1
-                end=nearest+1
-                while end<len(valid) and valid[end]:end+=1
-                selected=np.arange(start,min(end,start+self.layout.points_per_lane))
+                selected=ordered_lane_indices(local,valid,self.layout.points_per_lane)
                 lanes.append((float(np.linalg.norm(local[nearest,:2])),feature.id,local,selected,feature.lane))
             elif kind in ('road_edge','road_line'):
                 element=getattr(feature,kind);points=np.array([[p.x,p.y,p.z] for p in element.polyline])
                 if len(points)<2:continue
                 local,valid=self._near(points,ego)
-                for i in range(len(points)-1):
-                    if not (valid[i] and valid[i+1]):continue
-                    delta=local[i+1,:2]-local[i,:2]
-                    if np.linalg.norm(delta)<=1e-6:continue
-                    # Type namespace: edge subtype 1..2, line subtype 101..108.
+                for i,j in merge_runs(local,valid):
+                    delta=local[j,:2]-local[i,:2]
+                    length=float(np.linalg.norm(delta))
+                    if length<=1e-6:continue
+                    midpoint=(local[i]+local[j])*.5
                     subtype=int(element.type)+(100 if kind=='road_line' else 0)
-                    edges.append((float(np.linalg.norm(local[i,:2])),feature.id,i,
-                        [local[i,0],local[i,1],np.arctan2(delta[1],delta[0]),np.linalg.norm(delta),subtype,int(kind=='road_line' and element.type==1),int(kind=='road_edge' or element.type in (1,2,3,6,7))]))
+                    edges.append((float(np.linalg.norm(midpoint[:2])),feature.id,i,
+                        [midpoint[0],midpoint[1],np.arctan2(delta[1],delta[0]),length,subtype,int(kind=='road_line' and element.type==1),int(kind=='road_edge' or element.type in (1,2,3,6,7))]))
             elif kind=='stop_sign':
                 if not feature.stop_sign.HasField('position'):continue
                 local,valid=self._near([[feature.stop_sign.position.x,feature.stop_sign.position.y,feature.stop_sign.position.z]],ego)
@@ -86,7 +81,8 @@ class ObservationProducer:
                 width,width_valid=roads.width(lane_id,k) if roads is not None and lane_id in roads.lanes else (0.,False)
                 o['lanes'][i,j]=[*local[k],np.arctan2(delta[1],delta[0]),width,int(width_valid),speed if speed>0 else 0,int(speed>0),int(lane.type),roles.get(lane_id,0),int(lane_id in roles)]
                 o['lanes_mask'][i,j]=True
-        for i,entry in enumerate(edges[:self.layout.boundaries]):
+        retained_edges=spatial_boundaries(edges,self.layout.boundaries)
+        for i,entry in enumerate(retained_edges):
             o['boundaries'][i]=entry[3];o['boundaries_mask'][i]=True
         # Only the current signal frame; past/future states never enter outputs.
         if 0<=frame<len(scenario.dynamic_map_states):
@@ -99,6 +95,9 @@ class ObservationProducer:
             o['controls'][i]=entry[2];o['controls_mask'][i]=True
         stats={name:dict(available=n,kept=min(n,cap),truncated=max(0,n-cap)) for name,n,cap in
                 [('lanes',len(lanes),self.layout.lanes),('boundaries',len(edges),self.layout.boundaries),('controls',len(controls),self.layout.controls)]}
+        stats['road_sampling']='pd3_merge_arc_spatial_v1'
+        stats['boundary_types_kept']=sorted({int(e[3][4]) for e in retained_edges})
+        stats['boundary_max_radius']=max((e[0] for e in retained_edges),default=0.)
         stats['lane_ids']=[int(entry[1]) for entry in lanes[:self.layout.lanes]]
         return stats
 

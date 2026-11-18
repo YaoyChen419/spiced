@@ -155,3 +155,13 @@ CPU定向检查通过：新增跨车道/更远停车/同距多车及缓存淘汰
 https://github.com/Emerge-Lab/PufferDrive/blob/73ffdcbbe8e0c37ad82e4785af84f42daba828be/pufferlib/ocean/drive/map_data.h
 https://github.com/Emerge-Lab/PufferDrive/blob/73ffdcbbe8e0c37ad82e4785af84f42daba828be/pufferlib/ocean/drive/drive.h
 https://github.com/Emerge-Lab/PufferDrive/blob/73ffdcbbe8e0c37ad82e4785af84f42daba828be/pufferlib/config/puffer_drive.yaml
+
+
+## 道路采样返修与真实RL验收（2026-11-18）
+
+实现新增idm_road_sampling.py，merge_runs适配固定3.0 map_data.h的merge_strided_observation_segments：按段数上限和约15度相对首段航向切分合并，保留弯折。上游原配置边界stride1不能解决当前WOMD稠密点，因此本项目观测侧使用stride10；这属于适配参数，不冒称原训练默认。不同feature/类型各自处理，不跨无效点或零长断口，合并为中点/完整长度/方向，不修改原始地图元数据和原生碰撞几何。
+车道继续保留4道×20有序原始索引，近处保留约5m后方，在有效连续窗口内优先两端/最近点/显著弯折，再按最大未覆盖弧长间隙补齐；不插值类别/宽度、不改变原始点序。弯折多于容量时按强度截断，仍有容量限制。边界先选各可用类型最近代表，再以最远点增量策略填剩余槽，避免单一近处密集线吞槽。后两项是适配本项目布局的覆盖策略，并非上游随机dropout本身提供的保证。
+边界坐标由原段起点改为合并段中点、线段长度为全长；flat维数仍1778，网络宽度不改，但语义版本升draft7。旧draft6模型校验拒绝直接加载，不能仅凭维度相同声称兼容。
+CPU验收：100组随机有效折线与原样抽取的3.0 C合并函数中点/长度逐项对照通过（容差2e-5）；断口/容量/原点序与空间类型覆盖小例通过。三张真实地图各4个受控槽×4步，使用真实随机初始化RL policy采样，参考未替代动作；7个网络模块hook、仅扰动车道几何导致Actor/LSTM/双Q变化、源参考回放对齐、裁剪后RL动作确实进入native、普通Drive同动作观测/奖励/终止一致及独立正则均值梯度/下降检查通过，执行解码最大误差<8e-8。三图终止/reset/换图回归和draft7实际PER/dense入口16 agent-slot、保存/恢复通过。
+首个自车源帧覆盖：地图0/1/3边界最大半径49.51/49.63/49.21m，边界类型6/5/5种，合并后候选224/158/205段仍截为32；所选车道最大前向30.66/26.27/49.83m。原重点样本当前车道前向约8m→29m、边界最远3.4m→49.5m。修复证明近处稠密几何挤槽的问题已在这些样本改善，不保证每个方向/类型/全部路口全量覆盖，车道端点和拓扑仍限制前瞻。
+本轮没有以驾驶得分或参考直接控制器碰撞作为RL接口验收标准。测试/完整观测动作链JSON及上游C对照仅留本地output，不提交。实现已可进入服务器小规模后端冒烟验证；GPU/compile、显存、吞吐及正式训练效果仍未验收，正则默认0。

@@ -1,8 +1,8 @@
-"""Step-1 observation contract, not yet wired into the simulator or policy."""
+"""Typed IDM contract; draft7 changes road sampling, preserving flat dimensions."""
 from dataclasses import dataclass
 import numpy as np
 
-SCHEMA_VERSION = 'idm_obs_v1_draft6'
+SCHEMA_VERSION = 'idm_obs_v1_draft7'
 # Continuous values are ego-frame meters, m/s, radians, seconds unless named otherwise.
 # Previous dx/dy/dyaw store bounded normalized action commands in [-1,1].
 # Categorical and validity fields remain unnormalized. Unknown != physical zero.
