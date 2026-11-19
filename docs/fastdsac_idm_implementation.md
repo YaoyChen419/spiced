@@ -165,3 +165,10 @@ https://github.com/Emerge-Lab/PufferDrive/blob/73ffdcbbe8e0c37ad82e4785af84f42da
 CPU验收：100组随机有效折线与原样抽取的3.0 C合并函数中点/长度逐项对照通过（容差2e-5）；断口/容量/原点序与空间类型覆盖小例通过。三张真实地图各4个受控槽×4步，使用真实随机初始化RL policy采样，参考未替代动作；7个网络模块hook、仅扰动车道几何导致Actor/LSTM/双Q变化、源参考回放对齐、裁剪后RL动作确实进入native、普通Drive同动作观测/奖励/终止一致及独立正则均值梯度/下降检查通过，执行解码最大误差<8e-8。三图终止/reset/换图回归和draft7实际PER/dense入口16 agent-slot、保存/恢复通过。
 首个自车源帧覆盖：地图0/1/3边界最大半径49.51/49.63/49.21m，边界类型6/5/5种，合并后候选224/158/205段仍截为32；所选车道最大前向30.66/26.27/49.83m。原重点样本当前车道前向约8m→29m、边界最远3.4m→49.5m。修复证明近处稠密几何挤槽的问题已在这些样本改善，不保证每个方向/类型/全部路口全量覆盖，车道端点和拓扑仍限制前瞻。
 本轮没有以驾驶得分或参考直接控制器碰撞作为RL接口验收标准。测试/完整观测动作链JSON及上游C对照仅留本地output，不提交。实现已可进入服务器小规模后端冒烟验证；GPU/compile、显存、吞吐及正式训练效果仍未验收，正则默认0。
+
+
+## SwanLab接入与曲线定义（2026-11-19）
+
+沿用已有原生SwanLabLogger，训练调用logger.log(step=agent_steps)直接透传累计收到的有效mask计数轴，与vector_steps、Q更新数分开。idm/base_actor_loss为原Q/熵Actor目标，idm/penalty为纵横系数乘门控/PER/有效mask归约项之和，idm/total_actor_loss及losses/actor_loss为实际Actor优化损失（alpha_loss单独优化）。0系数也记录基础/总损失及0惩罚；未计算的归一化误差项不填0。非零项idm/longitudinal/lateral不是米或弧度误差，不能当成物理指标解释。
+参考有效率collection/idm_longitudinal_valid_fraction、lateral_valid_fraction以及weight_mean按日志窗口真实有效采集位置汇总，不经PER重复采样或IS加权；0权重计入有效采集位置分母，空窗口不写伪0。系数在idm/lambda_x/y中记录。既有SPS、累计更新时间/样本数、UTD及PER曲线保留；初段SPS包含compile预热，environment统计是采集曲线，不替代固定验证集评分。
+用真实CPU入口和SwanLab后端适配器（仅替换SDK网络接收端）验证零/非零日志：step=agent_steps、基础+惩罚=总损失、有效率/权重范围及日志实际发出均通过。未在本地发起云端run；服务器需配置cloud和现有代理/登录。当前仅日志字段修改，算法、环境、更新规则及C扩展不变。

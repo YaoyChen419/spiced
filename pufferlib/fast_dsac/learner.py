@@ -467,6 +467,9 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 logs_dict["anchor/lambda"] = raw_kl.new_tensor(args.anchor_lambda)
                 actor_loss = actor_loss + args.anchor_lambda * raw_kl
                 logs_dict["anchor/total_actor_loss"] = actor_loss.detach()
+            if idm:
+                logs_dict['idm/base_actor_loss'] = actor_loss.detach()
+                logs_dict['idm/penalty'] = actor_loss.detach().new_zeros(())
             if idm_enabled:
                 with autocast(device_type=amp_device_type, enabled=False):
                     longitudinal, lateral = mean_regularization(
@@ -480,6 +483,8 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 logs_dict['idm/lateral'] = lateral.detach()
                 logs_dict['idm/penalty'] = penalty.detach()
                 actor_loss = actor_loss + penalty
+            if idm:
+                logs_dict["idm/total_actor_loss"] = actor_loss.detach()
             total_loss = actor_loss + alpha_loss
             entropy = replay_mean(-new_log_prob, mask=learning_mask)
         if shared:

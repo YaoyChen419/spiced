@@ -325,6 +325,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
         history_rejected, current_tokens, successor_tokens, empty_batches = (
             counters.get(key, 0) for key in ("history_rejected", "current_tokens", "successor_tokens", "empty_batches"))
         environment_stats = defaultdict(list)
+        idm_collection = defaultdict(float)
         all_logs = []
         train_interval = config["train"].get("train_interval_agent_steps", 0)
         if type(train_interval) is not int or train_interval < 0:
@@ -382,6 +383,9 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                 agent_steps += int(transitions.masks.sum())
                 received += transitions.receive_agents
                 valid_received += transitions.last_valid_count
+                if idm:
+                    for key, value in transitions.last_idm_counts.items():
+                        idm_collection[key] += value
                 for info in transitions.last_environment_infos:
                     for key, value in pufferlib.unroll_nested_dict(info):
                         if isinstance(value, (list, tuple, np.ndarray)):
@@ -497,13 +501,23 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                          "mean_std1": "fastdsac/mean_std1", "mean_std2": "fastdsac/mean_std2",
                          "shared_critic_grad_norm": "fastdsac/shared_critic_grad_norm",
                          "shared_actor_grad_norm": "fastdsac/shared_actor_grad_norm"}
-                logs = {names.get(key, "losses/" + key): value.detach().float().mean().item()
+                logs = {names.get(key, key if key.startswith("idm/") else "losses/" + key): value.detach().float().mean().item()
                         for key, value in (metrics.items() if metrics is not None else ())}
                 logs.update(agent_steps=agent_steps,
                             SPS=(agent_steps - last_log_step) / elapsed,
                             uptime=tick - start_time,
                             learning_rate=learner.actor_optimizer.param_groups[0]["lr"].item(),
                             ent_coef=learner.log_alpha.detach().exp().item())
+                if idm:
+                    reg = learner.idm_regularization
+                    logs.update({'idm/lambda_x': reg['lambda_x'], 'idm/lambda_y': reg['lambda_y']})
+                    count = idm_collection['eligible']
+                    if count > 0:
+                        for role in ('longitudinal', 'lateral'):
+                            logs['collection/idm_' + role + '_valid_fraction'] = idm_collection[role + '_active'] / count
+                            logs['collection/idm_' + role + '_weight_mean'] = idm_collection[role + '_weight_sum'] / count
+                        logs['collection/idm_eligible_positions'] = count
+                    idm_collection.clear()
                 logs["environment/perc_transitions_used"] = (
                     (valid_received - last_log_valid) / max(1, received - last_log_received))
                 logs.update({"performance/" + key: value["elapsed"] for key, value in profile})

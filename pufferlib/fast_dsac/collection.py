@@ -180,6 +180,14 @@ class DriveTransitions:
         self.last_environment_infos = environment_infos
         self.last_raw_rewards = rewards
         self.last_valid_count = int(np.count_nonzero(valid[order]))
+        self.last_idm_counts = {}
+        if self.idm_references:
+            eligible = reference_values['idm_weights'][order][valid[order]]
+            self.last_idm_counts = dict(eligible=len(eligible),
+                longitudinal_active=int(np.count_nonzero(eligible[:, 0] > 0)),
+                lateral_active=int(np.count_nonzero(eligible[:, 1] > 0)),
+                longitudinal_weight_sum=float(eligible[:, 0].sum()),
+                lateral_weight_sum=float(eligible[:, 1].sum()))
         self.last_cpu_events = (torch.from_numpy(valid[order]),
                                 torch.from_numpy((terminated | truncated)[order]))
         return data, torch.as_tensor(valid[order], device=self.device)

@@ -65,3 +65,10 @@
 - 三图真实RL最小链（随机初始化，4槽×4步，参考不接管）通过。首个自车边界最大半径49.51/49.63/49.21m，保留6/5/5类；所选车道最大前向30.66/26.27/49.83m。原样本当前车道约8→29m、边界3.4→49.5m。仍有固定槽截断，不称全地图完整或全场景保证。
 - 100组上游原样C合并函数对照、弯折/断点/点序/容量/类型与空间覆盖通过；三图网络输入/几何扰动/真实采样裁剪执行/正则梯度通过，执行误差<8e-8；终止/reset/换图回归及draft7的PER/dense CPU入口/checkpoint往返通过。
 - 完整观测/动作链和测试仅Windows工作区output本地，不提交。下一步服务器小规模GPU/compile/显存/吞吐验证；默认正则仍0，候选参数未认定最优，不直接放行长训练。
+
+
+## SwanLab曲线语义（2026-11-19）
+- 复用原SwanLabLogger，step为累计agent_steps。新增idm/base_actor_loss、idm/penalty、idm/total_actor_loss；0系数记录真实0惩罚，不伪造未计算的误差项。非零时idm/longitudinal、idm/lateral是带门控/PER/有效mask归约的损失，不是物理误差。
+- collection/idm_*_valid_fraction和weight_mean按当前日志窗口实际有效采集位置统计，非PER重复抽样分布；空窗口不写伪0。系数idm/lambda_x/y随曲线记录。losses/actor_loss仍为实际优化的Actor损失。
+- SwanLab适配器本地替身测试：零/非零均有实际采集和更新，横轴透传、基础+惩罚=总损失、比例范围通过；未在本地连接云端。仅日志修改，不需重编译C，不改损失/更新规则。
+- 服务器资源短跑先0系数；编译预热影响初段SPS，采集environment曲线不是固定验证集指标。独立验证增强bin未准备前不声称有eval成绩。
