@@ -163,6 +163,9 @@ def restore_checkpoint(checkpoint, learner, config, env, mode):
         if config["env"] != checkpoint["full_args"]["env"]:
             raise ValueError("Learner resume requires the same SPiCED environment configuration")
     keys -= {"anchor_path", "anchor_lambda"}
+    if mode == "resume" and current["idm_lambda"] != saved.get("idm_lambda", 0.0):
+        raise ValueError("Resume requires the same IDM coefficient")
+    keys.discard("idm_lambda")
     mismatches = [key for key in sorted(keys) if current[key] != saved[key]]
     if mismatches:
         raise ValueError(f"Checkpoint configuration differs: {mismatches}")

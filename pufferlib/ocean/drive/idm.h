@@ -709,10 +709,7 @@ static float idm_desired_speed(Drive *env, int agent_idx) {
     return IDM_DEFAULT_DESIRED_SPEED;
 }
 
-static float idm_compute_acceleration(Drive *env, int agent_idx, IDMLeader leader) {
-    Entity *agent = &env->entities[agent_idx];
-    float current_speed = fmaxf(0.0f, idm_signed_speed(agent));
-    float desired_speed = idm_desired_speed(env, agent_idx);
+static float idm_acceleration_from_speeds(float current_speed, float desired_speed, IDMLeader leader) {
     float speed_ratio = current_speed / desired_speed;
     float free_road_term = powf(speed_ratio, IDM_DELTA);
     float leader_term = 0.0f;
@@ -726,6 +723,93 @@ static float idm_compute_acceleration(Drive *env, int agent_idx, IDMLeader leade
     }
 
     return ACCEL_MAX * (1.0f - free_road_term - leader_term);
+}
+
+static float idm_compute_acceleration(Drive *env, int agent_idx, IDMLeader leader) {
+    float current_speed = fmaxf(0.0f, idm_signed_speed(&env->entities[agent_idx]));
+    return idm_acceleration_from_speeds(current_speed, idm_desired_speed(env, agent_idx), leader);
+}
+
+// Select an unambiguous nearby centerline from the existing map index.
+static int idm_following_lane(Drive *env, int index, int *lane_cache) {
+    if (lane_cache[index] != -2)
+        return lane_cache[index];
+    const Entity *agent = &env->entities[index];
+    int cell = getGridIndex(env, agent->x, agent->y);
+    if (cell < 0)
+        return -1;
+    const GridMap *grid = env->grid_map;
+    const GridMapEntity *nearby = grid->neighbor_cache_entities[cell];
+    int count = grid->neighbor_cache_count[cell];
+    if (count > MAX_ROAD_SEGMENT_OBSERVATIONS)
+        count = MAX_ROAD_SEGMENT_OBSERVATIONS;
+    int lane = -1;
+    float best = INFINITY, other = INFINITY;
+    for (int i = 0; i < count; i++) {
+        GridMapEntity entry = nearby[i];
+        Entity *road = &env->entities[entry.entity_idx];
+        int j = entry.geometry_idx;
+        if (road->type != ROAD_LANE || j + 1 >= road->array_size)
+            continue;
+        float sx = road->traj_x[j], sy = road->traj_y[j];
+        float dx = road->traj_x[j + 1] - sx, dy = road->traj_y[j + 1] - sy;
+        float length_sq = dx * dx + dy * dy;
+        if (length_sq < 1e-6f ||
+            fabsf(dx * agent->heading_x + dy * agent->heading_y) < 0.95f * sqrtf(length_sq))
+            continue;
+        float x = agent->x - sx, y = agent->y - sy;
+        float t = clip((x * dx + y * dy) / length_sq, 0.0f, 1.0f);
+        x -= t * dx;
+        y -= t * dy;
+        float z = road->traj_z[j] + t * (road->traj_z[j + 1] - road->traj_z[j]);
+        if (fabsf(agent->z - z) > 1.5f)
+            continue;
+        float distance = x * x + y * y;
+        if (entry.entity_idx == lane) {
+            best = fminf(best, distance);
+        } else if (distance < best) {
+            other = best;
+            best = distance;
+            lane = entry.entity_idx;
+        } else {
+            other = fminf(other, distance);
+        }
+    }
+    lane_cache[index] = best <= 1.0f && other - best > 0.25f ? lane : -1;
+    return lane_cache[index];
+}
+
+static float idm_following_dx_limit(Drive *env, int ego_idx, int *lane_cache) {
+    // 2 lies outside the actor's normalized action interval and means no label.
+    Entity *ego = &env->entities[ego_idx];
+    float speed = idm_signed_speed(ego);
+    if (ego->type != VEHICLE || ego->removed || !ego->valid || ego->x == INVALID_POSITION || !isfinite(speed) || speed < 0.0f)
+        return 2.0f;
+    IDMLeader leader = idm_find_leader_by_corridor(env, ego_idx);
+    if (!leader.has_leader)
+        return 2.0f;
+    Entity *front = &env->entities[leader.leader_agent_idx];
+    float alignment = ego->heading_x * front->heading_x + ego->heading_y * front->heading_y;
+    float forward = (front->x - ego->x) * ego->heading_x + (front->y - ego->y) * ego->heading_y;
+    if (front->type != VEHICLE || alignment < 0.95f || forward <= 0.0f || idm_signed_speed(front) < 0.0f)
+        return 2.0f;
+    int lane = idm_following_lane(env, ego_idx, lane_cache);
+    if (lane < 0 || idm_following_lane(env, leader.leader_agent_idx, lane_cache) != lane)
+        return 2.0f;
+
+    // A fallback speed is not a measured speed limit. In faster traffic,
+    // retain the IDM following term without braking just to meet the fallback.
+    float desired_speed = fmaxf(speed, IDM_DEFAULT_DESIRED_SPEED);
+    float acceleration = idm_acceleration_from_speeds(speed, desired_speed, leader);
+    float desired_dx = fmaxf(0.0f, speed + acceleration * env->dt) * env->dt;
+    float max_change = A_LONG_MAX * env->dt * env->dt;
+    float tolerance = 0.03f;
+    float upper = fminf(DELTA_MAX_DX, ego->prev_action_dx + max_change);
+    float lower = fmaxf(-DELTA_MAX_DX, ego->prev_action_dx - max_change);
+    // If the bound would exceed the physical upper limit, the action cannot violate it.
+    if (desired_dx + tolerance >= upper)
+        return 2.0f;
+    return clip(desired_dx + tolerance, lower, upper) / DELTA_MAX_DX;
 }
 
 static void move_idm(Drive *env, int agent_idx) {

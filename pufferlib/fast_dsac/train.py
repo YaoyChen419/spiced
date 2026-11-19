@@ -9,6 +9,7 @@ from pathlib import Path
 from uuid import uuid4
 from dataclasses import asdict, fields
 import json
+import math
 import os
 import random
 import time
@@ -101,6 +102,10 @@ def _configuration(env_name, full_args):
         raise pufferlib.APIUsageError("FastDSAC network must be native_mlp, drive, drive_lstm or drive_lstm_shared")
     if network != "native_mlp" and args.obs_normalization is not False:
         raise pufferlib.APIUsageError("Drive requires explicit obs_normalization=False in FastDSAC JSON")
+    if not math.isfinite(args.idm_lambda) or args.idm_lambda < 0:
+        raise ValueError("idm_lambda must be finite and nonnegative")
+    if args.idm_lambda and (network != "drive_lstm_shared" or args.anchor_lambda != 0):
+        raise ValueError("IDM requires drive_lstm_shared and zero BC regularization")
     if checkpoint is not None:
         validate_selection(network, {"architecture": checkpoint["architecture"]})
     config = copy.deepcopy(full_args)
@@ -134,6 +139,8 @@ def _configuration(env_name, full_args):
     config["train"]["use_rnn"] = network in RECURRENT_NETWORKS
     env.update(action_type="continuous", uses_memory=False, memory_size=0,
                capture_transitions=True, reg_mode="None")
+    if args.idm_lambda:
+        env["capture_idm_dx"] = True
     config["vec"]["seed"] = args.seed
     args.env_name = env_name
     device = torch.device(config["train"]["device"])
@@ -170,6 +177,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
     vecenv = vecenv or load_env(env_name, config)
     try:
         transitions = DriveTransitions(vecenv, device)
+        if transitions.capture_idm_dx != bool(args.idm_lambda):
+            raise ValueError("Drive label capture must match FastDSAC idm_lambda")
         args.num_envs = transitions.num_agents
         resolve_vector_units(args, config, args.num_envs)
         config["fastdsac_effective"] = asdict(args)
@@ -206,6 +215,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                 4 * (2 * transitions.n_obs + transitions.n_act + 1) + 8 + 8 + 1
             ),
         }
+        if args.idm_lambda:
+            config["fastdsac_interface"]["replay_storage_bytes"] += 4 * args.num_envs * args.buffer_size
         if recurrent:
             config["fastdsac_interface"]["replay_storage_bytes"] += (
                 args.buffer_size * 25 * (args.num_envs // transitions.agents_per_worker))
@@ -241,6 +252,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             replay = replay_type(args.num_envs, args.buffer_size, transitions.n_obs,
                                  transitions.n_act, args.gamma, device,
                                  **({**per_kwargs, "timeout_bootstrap": memory_config["timeout_bootstrap"]} if use_per else {}))
+        if args.idm_lambda:
+            replay.enable_idm_dx()
         replay.partition_workers(transitions.agents_per_worker)
         observations = (collector.reset(args.seed) if recurrent else transitions.reset(args.seed))
         start_step, counters = 0, {}
@@ -384,7 +397,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                                               fixed_shape=recurrent, dense_history=dense_history)
                         last_per_sample = batch.sample
                     else:
-                        batch = replay.sample(max(1, args.batch_size // args.num_envs))
+                        batch = replay.sample(max(1, args.batch_size // args.num_envs), include_actor=update_actor)
                     sampled += replay.last_sampled
                     if recurrent:
                         history_rejected += replay.last_history_rejected

@@ -40,6 +40,7 @@ class BaseArgs:
     # Frozen BC anchor (disabled without loading at zero).
     anchor_path: str = ""
     anchor_lambda: float = 0.0
+    idm_lambda: float = 0.0
 
     # Actor
     std_min: float = 0.001

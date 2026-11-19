@@ -4,7 +4,9 @@
 #define MY_SHARED
 #define MY_PUT
 static PyObject *set_transition_buffers(PyObject *self, PyObject *args);
-#define MY_METHODS {"set_transition_buffers", set_transition_buffers, METH_VARARGS, "Attach optional transition outputs"}
+static PyObject *set_idm_dx_buffer(PyObject *self, PyObject *args);
+#define MY_METHODS {"set_transition_buffers", set_transition_buffers, METH_VARARGS, "Attach optional transition outputs"}, \
+                   {"set_idm_dx_buffer", set_idm_dx_buffer, METH_VARARGS, "Attach longitudinal IDM labels"}
 #include "../env_binding.h"
 
 static PyObject *set_transition_buffers(PyObject *self, PyObject *args) {
@@ -40,6 +42,28 @@ static PyObject *set_transition_buffers(PyObject *self, PyObject *args) {
     env->transition_observations = PyArray_DATA(arrays[0]);
     env->transition_terminals = PyArray_DATA(arrays[1]);
     env->transition_final_valid = PyArray_DATA(arrays[2]);
+    Py_RETURN_NONE;
+}
+
+static PyObject *set_idm_dx_buffer(PyObject *self, PyObject *args) {
+    if (PyTuple_Size(args) != 2) {
+        PyErr_SetString(PyExc_TypeError, "set_idm_dx_buffer expects handle and output array");
+        return NULL;
+    }
+    Env *env = unpack_env(args);
+    if (!env) return NULL;
+    PyObject *obj = PyTuple_GetItem(args, 1);
+    if (!PyArray_Check(obj) || env->dynamics_model != DELTA_LOCAL || env->action_type != 1) {
+        PyErr_SetString(PyExc_ValueError, "IDM labels require a NumPy buffer and continuous delta_local");
+        return NULL;
+    }
+    PyArrayObject *array = (PyArrayObject *)obj;
+    if (PyArray_TYPE(array) != NPY_FLOAT32 || PyArray_NDIM(array) != 1 ||
+        !PyArray_ISCARRAY(array) || PyArray_DIM(array, 0) != env->active_agent_count) {
+        PyErr_SetString(PyExc_ValueError, "Invalid IDM label buffer");
+        return NULL;
+    }
+    env->idm_dx_limits = PyArray_DATA(array);
     Py_RETURN_NONE;
 }
 

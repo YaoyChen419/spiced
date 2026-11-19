@@ -36,6 +36,9 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
     """
     if recurrent and (encoder_config is None or args.num_steps != 1 or args.reward_normalization):
         raise ValueError("Recurrent FastDSAC requires Drive, one-step replay and reward_normalization=False")
+    use_idm = args.idm_lambda > 0
+    if use_idm and (not shared or n_act != 3 or anchor is not None or args.anchor_lambda != 0):
+        raise ValueError("IDM requires a three-action shared model without a BC anchor")
     if args.anchor_lambda > 0 and anchor is None:
         raise ValueError("Enabled BC regularization requires a frozen anchor")
     if shared and not recurrent:
@@ -386,7 +389,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         return logs_dict
 
 
-    def update_pol(data, logs_dict, history=None, inputs=None, prepared=None, anchor_target=None):
+    def update_pol(data, logs_dict, history=None, inputs=None, prepared=None, anchor_target=None, idm_upper=None):
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
         ):
@@ -449,6 +452,21 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 logs_dict["anchor/lambda"] = raw_kl.new_tensor(args.anchor_lambda)
                 actor_loss = actor_loss + args.anchor_lambda * raw_kl
                 logs_dict["anchor/total_actor_loss"] = actor_loss.detach()
+            if use_idm:
+                mean_dx = parameters[0][inverse, 0].float()
+                # One-sided Huber in normalized delta_local units. The
+                # native label includes the physical tolerance; 2 means inactive.
+                excess = (mean_dx - idm_upper).clamp_min(0.)
+                penalty = replay_mean(
+                    torch.nn.functional.smooth_l1_loss(excess, torch.zeros_like(excess),
+                                                       reduction="none", beta=0.01),
+                    per_weights, learning_mask,
+                )
+                weighted_penalty = args.idm_lambda * penalty
+                logs_dict["idm/eligible_fraction"] = replay_mean((idm_upper <= 1).float(), None, learning_mask)
+                logs_dict["idm/raw_loss"] = penalty.detach()
+                logs_dict["idm/weighted_loss"] = weighted_penalty.detach()
+                actor_loss = actor_loss + weighted_penalty
             total_loss = actor_loss + alpha_loss
             entropy = replay_mean(-new_log_prob, mask=learning_mask)
         if shared:
@@ -545,6 +563,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         anchor_target = None
         actor_due = (update_index % args.policy_frequency == 1 if args.num_updates > 1
                      else global_step % args.policy_frequency == 0)
+        idm_upper = data.pop("idm_dx_limit") if use_idm and actor_due else None
         if args.anchor_lambda > 0 and actor_due:
             from .anchor import replay_anchor_parameters
             anchor_target = replay_anchor_parameters(anchor, history, prioritized, data)
@@ -594,7 +613,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             try:
                 for parameter in parameters:
                     parameter.requires_grad_(False)
-                logs_dict = update_pol(data, logs_dict, history, inputs, prepared, anchor_target)
+                logs_dict = update_pol(data, logs_dict, history, inputs, prepared, anchor_target, idm_upper)
                 if graph_metrics:
                     logs_dict = logs_dict.clone()
             finally:

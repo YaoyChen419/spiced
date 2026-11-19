@@ -134,11 +134,11 @@ class RecurrentReplay(DriveReplay):
         return current, current_indices, successor, successor_indices, (joint, current_ids, successor_ids)
 
     @torch.no_grad()
-    def sample(self, batch_size):
+    def sample(self, batch_size, *, include_actor=True):
         if self.ptr == 0:
             raise pufferlib.APIUsageError("Collect transitions before sampling recurrent replay")
         # One native proposal draw. Locations undergo the exact same validity filter.
-        data, locations = super().sample(batch_size, return_locations=True)
+        data, locations = super().sample(batch_size, return_locations=True, include_actor=include_actor)
         self.last_valid_draws = data.batch_size[0]
         self.last_history_rejected = 0
         if data.batch_size[0] == 0:

@@ -95,7 +95,7 @@ class _PrioritizedSampling:
             setattr(self, name, cached)
         return cached[:size].view(shape)
 
-    def _data(self, agents, slots):
+    def _data(self, agents, slots, *, include_actor=True):
         # Recurrent observations are owned only by the history pool. Ordinary
         # successors reuse its interior tokens; gather replay successors only
         # for tails/forks in _histories, not for every learning position here.
@@ -106,6 +106,8 @@ class _PrioritizedSampling:
                      "truncations": self.truncations[agents, slots],
                      "effective_n_steps": torch.ones_like(dones)},
         }, batch_size=[agents.numel()], device=self.device)
+        if include_actor and self.idm_dx_limit is not None:
+            data["idm_dx_limit"] = self.idm_dx_limit[agents, slots]
         if not isinstance(self, RecurrentReplay):
             data["next", "observations"] = self.next_observations[agents, slots]
         return data
@@ -118,7 +120,7 @@ class _PrioritizedSampling:
             if not fixed_shape or not isinstance(self, RecurrentReplay) or self.timeout_bootstrap != "ppo_proxy":
                 raise pufferlib.APIUsageError("Dense history requires fixed recurrent PER with ppo_proxy")
             from .dense_history import sample_dense
-            return sample_dense(self, learning_positions, beta)
+            return sample_dense(self, learning_positions, beta, include_actor=include_actor)
         sample = self.segments.sample(learning_positions, beta, defer_weight_check=True)
         ids, draws = torch.unique(sample.segment_ids, sorted=True, return_inverse=True)
         agents = ids // self.buffer_size
@@ -135,7 +137,7 @@ class _PrioritizedSampling:
         if not positions_ok:
             raise pufferlib.APIUsageError("A PER candidate lost its learning positions; collection metadata is inconsistent")
         rows, times = mask.nonzero(as_tuple=True)
-        unique_data = self._data(agents[rows], slots[rows, times])
+        unique_data = self._data(agents[rows], slots[rows, times], include_actor=include_actor)
         lookup = self._workspace("_learning_lookup", slots.shape, torch.long).fill_(-1)
         lookup[rows, times] = self._indices(rows.numel())
         draw_rows, draw_times = mask[draws].nonzero(as_tuple=True)

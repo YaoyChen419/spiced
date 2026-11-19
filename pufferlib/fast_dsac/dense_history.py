@@ -18,7 +18,7 @@ def history(observations, layouts):
 
 
 @torch.no_grad()
-def sample_dense(replay, learning_positions, beta):
+def sample_dense(replay, learning_positions, beta, *, include_actor=True):
     from .prioritized_replay import PrioritizedBatch
     sample = replay.segments.sample(learning_positions, beta, defer_weight_check=True)
     length, device = replay.segments.length, replay.device
@@ -38,7 +38,7 @@ def sample_dense(replay, learning_positions, beta):
     if not ok_weights or not ok_positions:
         raise pufferlib.APIUsageError("Invalid dense PER weights or candidate learning positions")
     flat_agents, flat_slots = agents.flatten(), slots.flatten()
-    data = replay._data(flat_agents, flat_slots)
+    data = replay._data(flat_agents, flat_slots, include_actor=include_actor)
     # Safe finite padded loss inputs; invalid context observations are retained.
     for key, value in data.items(include_nested=True, leaves_only=True):
         valid = mask.flatten().reshape((-1,) + (1,) * (value.ndim - 1))
