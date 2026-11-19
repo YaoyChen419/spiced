@@ -7,7 +7,8 @@ adaptations. Thresholds below are engineering defaults, not measured optima.
 """
 from dataclasses import dataclass, field
 import numpy as np
-from .idm_relations import project, curvature, wrap
+from .idm_relations import wrap
+from tools.waymo_task_clustering.observation_geometry import ego_frame
 
 
 @dataclass(frozen=True)
@@ -61,7 +62,7 @@ def ahead(roads, hit, distance):
     lane_id=hit['lane_id'];s=hit['s']+max(0.,distance);seen=set()
     while lane_id not in seen:
         seen.add(lane_id);lane,points=roads.lanes[lane_id]
-        lengths=np.linalg.norm(np.diff(points[:,:2],axis=0),axis=1);cum=np.r_[0.,np.cumsum(lengths)]
+        geometry=roads.geometry[lane_id];lengths=geometry['length'];cum=geometry['cumulative']
         if s<=cum[-1]:
             j=min(int(np.searchsorted(cum,s,side='right')-1),len(lengths)-1);j=max(0,j)
             if lengths[j]<1e-6:return None
@@ -79,16 +80,31 @@ def advance_locked_lane(roads, lane_id, ego):
     while lane_id in roads.lanes and lane_id not in seen:
         seen.add(lane_id)
         lane, points = roads.lanes[lane_id]
-        tangent = points[-1, :2] - points[-2, :2]
-        norm = np.linalg.norm(tangent)
-        if norm < 1e-6: return None
-        if (np.asarray(ego[5:7]) - points[-1, :2]) @ (tangent / norm) <= 0:
+        # Like 3.0 route projection, locate the nearest segment first. A global
+        # end-tangent half-plane can contain the beginning of a winding lane.
+        hit = roads.project(lane_id, ego[5:8])
+        if hit is None: return None
+        if hit['within_extent'] or hit['t'] < 1.:
             return lane_id
         exits = [x for x in lane.exit_lanes if x in roads.lanes and x not in seen]
         if len(exits) != 1 or np.linalg.norm(roads.lanes[exits[0]][1][0] - points[-1]) > 2.:
             return None
         lane_id = exits[0]
     return None
+
+
+def lateral_projection(roads, lane_id, ego):
+    """Project only onto supported lane extent or a unique joined successor."""
+    if lane_id not in roads.lanes:return None
+    hit=roads.project(lane_id,ego[5:8],ego[8])
+    if hit is None:return None
+    if not hit['within_extent']:
+        successor=advance_locked_lane(roads,lane_id,ego)
+        if successor is None or successor==lane_id:return None
+        lane_id=successor
+        hit=roads.project(lane_id,ego[5:8],ego[8])
+        if hit is None or not hit['within_extent']:return None
+    return dict(hit,lane_id=lane_id)
 
 
 @dataclass
@@ -126,32 +142,32 @@ class ReferenceGenerator:
         if mean is None or st.match is None:return 0
         lane_id=st.origin if st.mode else st.match['lane_id']
         if lane_id not in roads.lanes:return 0
-        points=roads.lanes[lane_id][1];old=project(points,st.ego[5:8],st.ego[8],roads.height)
-        now=project(points,ego[5:8],ego[8],roads.height)
-        if old is None or now is None:return 0
+        old=roads.project(lane_id,st.ego[5:8],st.ego[8])
+        now=roads.project(lane_id,ego[5:8],ego[8])
+        if old is None or now is None or not old['within_extent'] or not now['within_extent']:return 0
         pose=np.array(st.ego[5:8],dtype=float);angle=st.ego[8];previous=st.ego[15]
         for _ in range(3):
             step=decode_delta(mean,previous,dt,limits);c,s=np.cos(angle),np.sin(angle)
             pose[:2]+=[c*step[0]-s*step[1],s*step[0]+c*step[1]]
             angle=float(wrap(angle+step[2]));previous=step[0]
-        predicted=project(points,pose,angle,roads.height)
-        if predicted is None:return 0
-        proposal=-(predicted['lateral']-old['lateral']);motion=-(now['lateral']-old['lateral'])
+        predicted=roads.project(lane_id,pose,angle)
+        if predicted is None or not predicted['within_extent']:return 0
+        proposal=-(predicted['lateral_offset']-old['lateral_offset']);motion=-(now['lateral_offset']-old['lateral_offset'])
         if abs(proposal)<=.03 or abs(motion)<=.005 or proposal*motion<=0:return 0
         return 1 if proposal>0 else -1
 
     def _start(self, st, ego, roads, target, mode):
-        hit=project(roads.lanes[target][1],ego[5:8],ego[8],roads.height)
+        hit=lateral_projection(roads,target,ego)
         if hit is None:return
-        st.target=target;st.mode=mode;st.elapsed=0.;st.completed=st.reverse=0
-        st.anchor=-hit['lateral'];st.progress=0.
+        st.target=hit['lane_id'];st.mode=mode;st.elapsed=0.;st.completed=st.reverse=0
+        st.anchor=-hit['lateral_offset'];st.progress=0.
         st.duration=max(self.config.transition_seconds,1.5*abs(st.anchor)/.5)
 
     def _stop(self, st, scenario, frame, roads, hit, ego, dt, radius):
         path,_=roads.path(hit,40.);offsets={hit['lane_id']:-hit['s']}
         for distance,point,heading,lane_id in path:
             if lane_id not in offsets:
-                h=project(roads.lanes[lane_id][1],point,heading,roads.height)
+                h=roads.project(lane_id,point,heading)
                 if h:offsets[lane_id]=distance-h['s']
         controls=[];unknown=False;phase=0
         for feature in scenario.map_features:
@@ -171,7 +187,7 @@ class ReferenceGenerator:
         candidates=[]
         for identifier,point,lane_id,is_sign in controls:
             if np.linalg.norm(point[:2]-ego[5:7])>radius or abs(point[2]-ego[7])>roads.height:continue
-            h=project(roads.lanes[lane_id][1],point,z_limit=roads.height)
+            h=roads.project(lane_id,point)
             if h is None:continue
             gap=offsets[lane_id]+h['s']-ego[12]/2-1.
             if gap< -2:continue
@@ -213,8 +229,8 @@ class ReferenceGenerator:
             else:
                 st.elapsed+=dt
                 if st.target in roads.lanes:
-                    h=project(roads.lanes[st.target][1],ego[5:8],ego[8],roads.height)
-                    done=h is not None and abs(h['lateral'])<.2 and abs(wrap(ego[8]-h['heading']))<.1
+                    h=lateral_projection(roads,st.target,ego)
+                    done=h is not None and abs(h['lateral_offset'])<.2 and abs(wrap(ego[8]-h['heading']))<.1
                     st.completed=st.completed+1 if done else 0
                     if st.completed>=self.config.confirm_frames:st.mode=0;st.target=None;st.confirmations=0
                 reversal=(direction==-1 if st.mode==1 else direction==1 if st.mode==2 else False)
@@ -222,33 +238,37 @@ class ReferenceGenerator:
                 if st.mode in (1,2) and (st.reverse>=self.config.confirm_frames or st.elapsed>2*st.duration):
                     if st.origin in roads.lanes:self._start(st,ego,roads,st.origin,3)
             target=st.target if st.mode else current['lane_id']
-            hit=project(roads.lanes[target][1],ego[5:8],ego[8],roads.height) if target in roads.lanes else None
+            lateral_hit=lateral_projection(roads,target,ego)
+            hit=lateral_hit
+            if hit is None and target in roads.lanes:
+                hit=roads.project(target,ego[5:8],ego[8])
             if hit is not None:
+                if lateral_hit is not None:target=lateral_hit['lane_id']
                 hit=dict(hit,lane_id=target)
-                lane,points=roads.lanes[target]
-                speed=max(0.,ego[9]*np.cos(hit['heading'])+ego[10]*np.sin(hit['heading']))
+                lane=roads.lanes[target][0]
+                speed=roads.longitudinal_speed(hit,ego)
                 desired=float(lane.speed_limit_mph)*.44704;weight=1.
                 if desired<=0:desired=self.config.free_speed;weight*=self.config.uncertain_weight
                 path,_=roads.path(hit,min(30.,max(5.,speed*3)))
-                curves=[abs(curvature(points,hit['segment'])[0])]
+                curves=[abs(roads.curvature(target,hit['segment'])[0])]
                 for _,point,heading,lane_id in path:
-                    p=roads.lanes[lane_id][1];h=project(p,point,heading,roads.height)
-                    if h:curves.append(abs(curvature(p,h['segment'])[0]))
+                    h=roads.project(lane_id,point,heading)
+                    if h:curves.append(abs(roads.curvature(lane_id,h['segment'])[0]))
                 maximum=max(curves)
                 if maximum>1e-5:desired=min(desired,np.sqrt(self.config.lateral_acceleration/maximum))
                 leads=[roads.leader(hit,ego,others)]
                 if st.mode and st.origin in roads.lanes and st.origin!=target:
-                    h=project(roads.lanes[st.origin][1],ego[5:8],ego[8],roads.height)
+                    h=roads.project(st.origin,ego[5:8],ego[8])
                     if h:leads.append(roads.leader(dict(h,lane_id=st.origin),ego,others))
                 found=[lead for lead in leads if lead['valid']]
                 best=min(found,key=lambda lead:idm_acceleration(speed,max(1.,desired),lead['gap'],
-                    max(0.,speed-lead['closing']),self.config)) if found else None
-                gap=best['gap'] if best else None;leader_speed=max(0.,speed-best['closing']) if best else 0.
+                    lead['leader_speed'],self.config)) if found else None
+                gap=best['gap'] if best else None;leader_speed=best['leader_speed'] if best else 0.
                 long_mode=1 if best else 0
                 if not best and not all(lead['search_valid'] for lead in leads):weight*=self.config.uncertain_weight
                 stop,phase,unknown=self._stop(st,scenario,frame,roads,hit,ego,dt if st.frame>=0 else 0.,radius)
                 if st.mode and st.origin in roads.lanes and st.origin!=target:
-                    origin_hit=project(roads.lanes[st.origin][1],ego[5:8],ego[8],roads.height)
+                    origin_hit=roads.project(st.origin,ego[5:8],ego[8])
                     if origin_hit:
                         old_stop,old_phase,old_unknown=self._stop(st,scenario,frame,roads,dict(origin_hit,lane_id=st.origin),ego,dt if st.frame>=0 else 0.,radius)
                         if old_stop is not None:stop=old_stop if stop is None else min(stop,old_stop)
@@ -259,35 +279,47 @@ class ReferenceGenerator:
                     gap=stop;leader_speed=0.;long_mode=2
                 if unknown:weight*=self.config.uncertain_weight
                 acceleration=idm_acceleration(speed,max(1.,desired),gap,leader_speed,self.config)
-                raw_dx=(speed+acceleration*dt)*dt
-                # Reference is a bounded INPUT command; execution prediction uses actual previous dx.
-                dx=max(0.,raw_dx)
-                scales=np.asarray(limits[:3]);targets[0]=np.clip(dx/scales[0],-1,1)
-                executed=decode_delta(targets,ego[15],dt,limits);weights[0]=weight
-                if abs(executed[0]-dx)>.01:weights[0]*=self.config.uncertain_weight
-                step=ahead(roads,hit,max(.01,dx))
-                if step is not None:
+                distance=max(0.,(speed+acceleration*dt)*dt)
+                origin=np.asarray(ego[5:7])
+                physical=np.zeros(3)
+                lateral_valid=False
+                step=ahead(roads,hit,distance)
+                if step is not None and lateral_hit is not None:
                     point,heading=step
                     progress=min(1.,st.elapsed/st.duration) if st.mode else 1.
                     blend=progress*progress*(3-2*progress)
                     if st.mode:
                         later=min(1.,(st.elapsed+dt)/st.duration);advance=later*later*(3-2*later)-blend
-                        observed=1-(-hit['lateral'])/st.anchor if abs(st.anchor)>1e-6 else 1.
+                        observed=1-(-hit['lateral_offset'])/st.anchor if abs(st.anchor)>1e-6 else 1.
                         blend=float(np.clip(max(blend,observed+advance),0,1));st.progress=blend
                         point=point.copy();point[:2]+=np.array([-np.sin(heading),np.cos(heading)])*st.anchor*(1-blend)
                     position,angle=limited_pose(np.asarray(ego[5:8]),ego[8],point,heading,speed,dt)
-                    delta=position-np.asarray(ego[5:7]);c,s=np.cos(ego[8]),np.sin(ego[8])
-                    dy=-s*delta[0]+c*delta[1]
-                    physical=np.array([dx,dy,float(wrap(angle-ego[8]))])
-                    scales=np.asarray(limits[:3]);targets[:]=np.clip(physical/scales,-1,1)
-                    executed=decode_delta(targets,ego[15],dt,limits)
-                    # Match reachable lateral commands, not impossible side-sliding.
-                    targets[1]=executed[1]/scales[1]
+                    # 3.0 returns a world pose; convert BOTH displacement components.
+                    local=ego_frame([position],origin,ego[8])[0]
+                    physical[:]=[local[0],local[1],float(wrap(angle-ego[8]))]
+                    lateral_valid=True
+                else:
+                    # Without a lateral path, keep an independent longitudinal
+                    # reference, still projected from lane travel to the body frame.
+                    forward=np.array([np.cos(hit['heading']),np.sin(hit['heading'])])
+                    physical[0]=ego_frame([origin+distance*forward],origin,ego[8])[0,0]
+                scales=np.asarray(limits[:3]);targets[:]=np.clip(physical/scales,-1,1)
+                if lateral_valid:
+                    # Preserve the existing reachable-lateral-input convention.
+                    targets[1]=decode_delta(targets,ego[15],dt,limits)[1]/scales[1]
+                executed=decode_delta(targets,ego[15],dt,limits)
+                # Gate against the FINAL body-frame target and execution prediction.
+                weights[0]=weight
+                if abs(executed[0]-physical[0])>.01:weights[0]*=self.config.uncertain_weight
+                if lateral_valid:
                     weights[1]=1.
-                    if abs(executed[1]-dy)>.01:weights[1]*=self.config.uncertain_weight
-                curve,curve_valid=curvature(points,hit['segment'])
+                    if (abs(executed[1]-physical[1])>.01 or
+                            abs(float(wrap(executed[2]-physical[2])))>1e-6):
+                        weights[1]*=self.config.uncertain_weight
+                curve,curve_valid=roads.curvature(target,hit['segment'])
                 limit=float(lane.speed_limit_mph)*.44704
-                info=dict(acceleration=acceleration,desired_speed=desired,gap=gap,target_lane=target,executed=executed.tolist(),
+                info=dict(acceleration=acceleration,desired_speed=desired,gap=gap,own_speed=speed,leader_speed=leader_speed,
+                          target_lane=target,executed=executed.tolist(),
                           target_summary=[hit['lateral'],float(wrap(ego[8]-hit['heading'])),curve,max(0.,limit),gap or 0.,
                           speed-leader_speed if gap is not None else 0.,1,int(limit>0),int(gap is not None),int(curve_valid),int(best is not None or stop is not None or all(lead['search_valid'] for lead in leads))])
                 if ego[9]*np.cos(ego[8])+ego[10]*np.sin(ego[8])<-.1:weights[:]=0

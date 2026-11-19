@@ -12,6 +12,7 @@ class IDMDrive(pufferlib.PufferEnv):
     def __init__(self, *, layout=None, radius=50., height_tolerance=2., reference_config=None, buf=None, **kwargs):
         self.capture_transitions = kwargs.get('capture_transitions', False)
         kwargs['capture_idm_states'] = self.capture_transitions
+        kwargs['idm_ego_observations'] = True
         if kwargs.get('dynamics_model','classic')!='delta_local' or kwargs.get('action_type','discrete')!='continuous':
             raise ValueError('IDM observations currently require continuous delta_local')
         if kwargs.get('uses_memory',False) or kwargs.get('obs_partner_noise_pos',0) or kwargs.get('obs_partner_noise_speed',0):
@@ -33,14 +34,14 @@ class IDMDrive(pufferlib.PufferEnv):
 
     def _states(self):
         states=[binding.env_get(handle) for handle in self.native.env_ids]
-        if any('delta_limits' not in state or any(len(a)<18 for a in state.get('actors',[])) for state in states):raise RuntimeError('Rebuild drive binding for current IDM state export')
+        if any(not state.get('idm_ego_observations') or 'delta_limits' not in state or any(len(a)<18 for a in state.get('actors',[])) for state in states):raise RuntimeError('Rebuild drive binding for current IDM state export')
         return states
 
-    def _observe(self, actions=None, policy_means=None):
+    def _observe(self, actions=None, policy_means=None, states=None):
         if self.native._resample_count!=self._resample_count:
             self.producer.reset();self._resample_count=self.native._resample_count
             self.num_envs = self.native.num_envs
-        self.observations[:]=self.producer.build(self._states(),self.native.observations,
+        self.observations[:]=self.producer.build(self._states() if states is None else states,self.native.observations,
             self.native.agent_offsets,self.native.dt,actions,policy_means)
         return self.observations
 
@@ -60,6 +61,7 @@ class IDMDrive(pufferlib.PufferEnv):
             policy_mean=np.asarray(policy_mean,dtype=np.float32)
             if policy_mean.shape!=actions.shape or not np.isfinite(policy_mean).all():raise ValueError('Invalid policy mean')
         source_reference = self.reference_snapshot() if self.capture_transitions else None
+        resample_count=self.native._resample_count
         _,reward,terminal,truncated,info=self.native.step(actions,per_env_logs=per_env_logs)
         self.rewards[:]=reward;self.terminals[:]=terminal;self.truncations[:]=truncated
         if self.capture_transitions:
@@ -76,7 +78,11 @@ class IDMDrive(pufferlib.PufferEnv):
                 successors = self.producer.build(states, self.native.transition_baseline,
                     self.native.transition_offsets, self.native.dt, actions, policy_mean)
                 transition['final_observations'] = successors[transition['final_indices']].copy()
-        return self._observe(actions,policy_mean),self.rewards,self.terminals,self.truncations,info
+        # Native already exported post-step/current states, including after C resets.
+        # Python map replacement closes those handles, so only that path re-exports.
+        states=(self.native.transition_states if self.capture_transitions
+                and self.native._resample_count==resample_count else None)
+        return self._observe(actions,policy_mean,states),self.rewards,self.terminals,self.truncations,info
 
     def close(self):self.native.close()
 

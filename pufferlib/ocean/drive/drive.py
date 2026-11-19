@@ -88,9 +88,11 @@ class Drive(pufferlib.PufferEnv):
         async_resets=True,
         capture_transitions=False,
         capture_idm_states=False,
+        idm_ego_observations=False,
     ):
         self.capture_transitions = capture_transitions
         self.capture_idm_states = capture_idm_states
+        self.idm_ego_observations = bool(idm_ego_observations)
         if capture_idm_states and (not capture_transitions or not hasattr(binding, "enable_idm_capture")):
             raise pufferlib.APIUsageError("IDM capture requires transition capture and a rebuilt binding")
         if capture_transitions:
@@ -320,6 +322,7 @@ class Drive(pufferlib.PufferEnv):
                 fix_rewards=int(self.fix_rewards),
                 async_resets=self.async_resets,
                 dynamics_model=self._dynamics_model_flag,
+                idm_ego_observations=int(self.idm_ego_observations),
             )
             if self.capture_transitions:
                 binding.set_transition_buffers(
@@ -426,6 +429,7 @@ class Drive(pufferlib.PufferEnv):
                 fix_rewards=int(self.fix_rewards),
                 fix_lambdas=int(self.fix_lambdas),
                 dynamics_model=self._dynamics_model_flag,
+                idm_ego_observations=int(self.idm_ego_observations),
                 obs_partner_noise_pos=self.obs_partner_noise_pos,
                 obs_partner_noise_speed=self.obs_partner_noise_speed,
                 async_resets=int(self.async_resets),

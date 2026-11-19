@@ -310,6 +310,13 @@ static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
 
     env->action_type = conf.action_type;
     env->dynamics_model = conf.dynamics_model;
+    env->idm_ego_observations = kwargs && PyDict_GetItemString(kwargs, "idm_ego_observations")
+        ? (int)unpack(kwargs, "idm_ego_observations") : 0;
+    if (env->idm_ego_observations && (conf.dynamics_model != DELTA_LOCAL ||
+            conf.obs_partner_noise_pos != 0.0f || conf.obs_partner_noise_speed != 0.0f)) {
+        PyErr_SetString(PyExc_ValueError, "IDM ego observations require delta_local and zero observation noise");
+        return -1;
+    }
     env->reward_vehicle_collision = conf.reward_vehicle_collision;
     env->reward_offroad_collision = conf.reward_offroad_collision;
     env->obs_partner_noise_speed = conf.obs_partner_noise_speed;
@@ -402,6 +409,11 @@ static PyObject *idm_state_dict(PyObject *dict, Env *env, int final) {
             Py_DECREF(row);
         }
     }
+    PyObject *ego_only=PyBool_FromLong(env->idm_ego_observations);
+    if (!ego_only || PyDict_SetItemString(dict,"idm_ego_observations",ego_only)<0) {
+        Py_XDECREF(ego_only); Py_DECREF(actors); Py_DECREF(active); return NULL;
+    }
+    Py_DECREF(ego_only);
     PyObject *step=PyLong_FromLong(final ? env->transition_idm_frame : env->timestep);
     PyObject *map=PyUnicode_FromString(env->map_name);
     int failed=!step || !map;

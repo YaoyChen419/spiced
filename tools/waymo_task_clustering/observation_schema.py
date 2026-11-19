@@ -1,8 +1,8 @@
-"""Typed IDM contract; draft7 changes road sampling, preserving flat dimensions."""
+"""Typed IDM contract; draft9 fixes curved-road longitudinal closing-speed semantics."""
 from dataclasses import dataclass
 import numpy as np
 
-SCHEMA_VERSION = 'idm_obs_v1_draft7'
+SCHEMA_VERSION = 'idm_obs_v1_draft9'
 # Continuous values are ego-frame meters, m/s, radians, seconds unless named otherwise.
 # Previous dx/dy/dyaw store bounded normalized action commands in [-1,1].
 # Categorical and validity fields remain unnormalized. Unknown != physical zero.
@@ -19,12 +19,13 @@ FIELDS = {
     'boundaries': ('x', 'y', 'heading', 'length', 'type', 'crossing_rule', 'crossing_rule_valid'),
     'controls': ('x', 'y', 'type', 'state', 'state_valid', 'lane_role', 'lane_role_valid'),
     'reference': ('lateral_mode', 'target_role', 'progress', 'stop_phase', 'valid', 'longitudinal_mode', 'desired_speed'),
-    'summary': ('lateral_error', 'heading_error', 'curvature', 'speed_limit', 'lead_gap',
+    'lane_summaries': ('lateral_error', 'heading_error', 'curvature', 'speed_limit', 'lead_gap',
                 'closing_speed', 'lane_valid', 'speed_limit_valid', 'lead_valid', 'curvature_valid', 'lead_search_valid'),
 }
+# closing_speed: own velocity projected on the nearest raw query segment minus
+# leader velocity projected on its contact-sample tangent; never reverse-infer speed.
 # Fixed slots: current lane, confirmed-crossable left, confirmed-crossable right.
-FIELDS['lane_summaries'] = FIELDS['summary']
-FIELDS['reference_summary'] = FIELDS['summary']
+FIELDS['reference_summary'] = FIELDS['lane_summaries']
 
 
 @dataclass(frozen=True)

@@ -4,7 +4,7 @@ No actor/reference decisions or expert trajectories are accessed. Road geometry 
 missing boundaries and reference states keep explicit invalid markers. New physical channels are not normalized yet.
 """
 from pathlib import Path
-from .idm_relations import RoadRelations, project, curvature
+from .idm_relations import RoadRelations
 from .idm_reference import ReferenceGenerator
 from .idm_road_sampling import merge_runs, ordered_lane_indices, spatial_boundaries
 import numpy as np
@@ -43,19 +43,22 @@ class ObservationProducer:
     def _static(self, o, scenario, ego, frame, roles=None, roads=None):
         roles=roles or {}
         lanes=[];edges=[];controls=[]
-        for feature in scenario.map_features:
+        features=scenario.map_features if roads is None else roads.nearby_features(ego[5:8],self.radius)
+        for feature in features:
             kind=feature.WhichOneof('feature_data')
             if kind=='lane':
-                points=np.array([[p.x,p.y,p.z] for p in feature.lane.polyline])
+                if roads is not None and feature.id not in roads.geometry:continue
+                points=roads.geometry[feature.id]['points'] if roads is not None else np.array([[p.x,p.y,p.z] for p in feature.lane.polyline])
                 if len(points)<2:continue
                 local,valid=self._near(points,ego)
                 indices=np.flatnonzero(valid)
                 if not len(indices):continue
                 nearest=int(indices[np.argmin(np.linalg.norm(local[indices,:2],axis=1))])
-                selected=ordered_lane_indices(local,valid,self.layout.points_per_lane)
-                lanes.append((float(np.linalg.norm(local[nearest,:2])),feature.id,local,selected,feature.lane))
+                lanes.append((float(np.linalg.norm(local[nearest,:2])),feature.id,local,valid,feature.lane))
             elif kind in ('road_edge','road_line'):
-                element=getattr(feature,kind);points=np.array([[p.x,p.y,p.z] for p in element.polyline])
+                element=getattr(feature,kind)
+                if roads is not None and feature.id not in roads.geometry:continue
+                points=roads.geometry[feature.id]['points'] if roads is not None else np.array([[p.x,p.y,p.z] for p in element.polyline])
                 if len(points)<2:continue
                 local,valid=self._near(points,ego)
                 for i,j in merge_runs(local,valid):
@@ -73,7 +76,8 @@ class ObservationProducer:
                 role=next(iter(linked)) if len(linked)==1 else 0
                 if valid[0]:controls.append((float(np.linalg.norm(local[0,:2])),feature.id,[*local[0,:2],1,0,0,role,int(role!=0)]))
         lanes.sort(key=lambda x:((0 if roles.get(x[1])==5 else roles.get(x[1],6)),x[0],x[1]));edges.sort(key=lambda x:x[:3])
-        for i,(_,lane_id,local,selected,lane) in enumerate(lanes[:self.layout.lanes]):
+        for i,(_,lane_id,local,valid,lane) in enumerate(lanes[:self.layout.lanes]):
+            selected=ordered_lane_indices(local,valid,self.layout.points_per_lane)
             for j,k in enumerate(selected):
                 a=max(0,k-1);b=min(len(local)-1,k+1);delta=local[b,:2]-local[a,:2]
                 if np.linalg.norm(delta)<=1e-6:continue
@@ -107,6 +111,7 @@ class ObservationProducer:
             scenario=self.metadata(state['map_path']);frame=state['timestep']
             actors={row[0]:row for row in state['actors']}
             roads=self.roads[str(Path(state['map_path']).resolve())]
+            roads._leader_cache={}
             clock=(world,state['map_path']);last=self.lane_previous.get(clock)
             prior=last[1] if last is not None and frame in (last[0],last[0]+1) else {}
             matches={i:roads.match(a,prior[i]['lane_id'] if prior.get(i) else None) for i,a in actors.items()}
@@ -157,21 +162,21 @@ class ObservationProducer:
                 if current is not None:
                     for lane_id,role in roles.items():
                         if role not in (1,2,3):continue
-                        lane,points=roads.lanes[lane_id]
-                        hit=current if role==1 else project(points,ego[5:8],ego[8],self.height_tolerance)
+                        lane=roads.lanes[lane_id][0]
+                        hit=current if role==1 else roads.project(lane_id,ego[5:8],ego[8])
                         if hit is None:continue
                         if role!=1:hit=dict(hit,lane_id=lane_id,error=float(relative_heading([ego[8]],hit['heading'])[0]))
-                        curve,curve_valid=curvature(points,hit['segment'])
+                        curve,curve_valid=roads.curvature(lane_id,hit['segment'])
                         lead=roads.leader(hit,ego,visible);leaders[role]=lead
                         speed=float(lane.speed_limit_mph)*.44704
                         value=[hit['lateral'],hit['error'],curve,speed if speed>0 else 0,
                                lead['gap'],lead['closing'],1,int(speed>0),int(lead['valid']),int(curve_valid),int(lead['search_valid'])]
                         o['lane_summaries'][role-1]=value;o['lane_summaries_mask'][role-1]=True
-                        if role==1:o['summary'][:]=value
                 stats.update(current_lane=current['lane_id'] if current else None,roles=roles,leaders=leaders,
                              neighbor_candidates=neighbor_diagnostics,reference=ref_info)
                 stats['partners']=dict(available=len(nearby),kept=min(len(nearby),self.layout.partners),truncated=max(0,len(nearby)-self.layout.partners))
                 self.diagnostics.append(stats);output.append(self.layout.pack(o))
+            roads._leader_cache=None
         # Retain only the current batch. Fifty thousand maps must not accumulate
         # full protobuf/topology objects over a long training run.
         live = {str(Path(state['map_path']).resolve()) for state in states}

@@ -337,12 +337,14 @@ def checkpoint_model_spec(checkpoint):
     n_obs = checkpoint["spaces"]["observation_shape"][0]
     schema, architecture = checkpoint["schema_version"], checkpoint["architecture"]
     if architecture == IDM_ARCHITECTURE:
-        from tools.waymo_task_clustering.observation_schema import ObservationLayout
+        from tools.waymo_task_clustering.observation_schema import ObservationLayout, SCHEMA_VERSION
         from .idm_models import idm_model_spec
         saved = checkpoint.get("model_spec")
         if schema != 7 or not isinstance(saved, dict) or not isinstance(saved.get("encoder"), dict):
             raise ValueError("IDM requires schema 7 and explicit typed encoder metadata")
         encoder = saved["encoder"]
+        if encoder.get("schema") != SCHEMA_VERSION:
+            raise ValueError(f"IDM observation schema {encoder.get('schema')!r} is incompatible with {SCHEMA_VERSION!r}")
         try:
             layout = ObservationLayout(**encoder["layout"])
             expected = idm_model_spec(args, n_obs, checkpoint["spaces"]["action_shape"][0], layout,

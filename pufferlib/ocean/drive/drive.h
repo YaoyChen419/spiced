@@ -541,6 +541,7 @@ struct Drive {
     unsigned char *transition_final_valid;
     double *transition_idm_actors;
     int transition_idm_frame;
+    int idm_ego_observations; // Opt-in: retain native stride, compute only ego fields.
     Log log;
     Log *logs;
     int num_agents;
@@ -2288,6 +2289,7 @@ void compute_observations(Drive *env) {
             obs[10] = 0.0f; // Can be deleted later
             obs[11] = ego_entity->type / 3.0f;
         }
+        if (env->idm_ego_observations) continue;
         // Relative Pos of other cars
         int obs_idx = ego_dim;
         int cars_seen = 0;
