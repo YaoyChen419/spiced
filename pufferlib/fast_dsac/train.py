@@ -280,6 +280,10 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                     "losses/actor_grad_norm": "Actor heads only, unscaled, before clipping; zero when clipping disabled",
                     "fastdsac/shared_critic_grad_norm": "trunk only in Critic phase, unscaled, before clipping; measured even if clipping disabled",
                     "fastdsac/shared_actor_grad_norm": "zero by design: Actor gradients do not enter the shared trunk"})
+            if args.joint_shared_update:
+                norms = config["fastdsac_logging"]["gradient_norms"]
+                del norms["fastdsac/shared_critic_grad_norm"], norms["fastdsac/shared_actor_grad_norm"]
+                norms["fastdsac/shared_joint_grad_norm"] = "trunk only, unscaled and before clipping; includes Actor on its update batches"
         if legacy_axis_reset:
             print("Logging: legacy checkpoint has no received-mask counter; agent_steps restarts at zero in this new logger run")
         if logger is None:
@@ -295,6 +299,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             counters.get(key, 0) for key in ("history_rejected", "current_tokens", "successor_tokens", "empty_batches"))
         environment_stats = defaultdict(list)
         all_logs = []
+        pending_shared_gradients = {}
         train_interval = config["train"].get("train_interval_agent_steps", 0)
         if type(train_interval) is not int or train_interval < 0:
             raise ValueError("train_interval_agent_steps must be a nonnegative integer")
@@ -380,7 +385,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                     if use_per:
                         if replay.segments.num_ready == 0:
                             break
-                        batch = replay.sample(global_learning_positions, beta, include_actor=update_actor,
+                        batch = replay.sample(global_learning_positions, beta, include_actor=update_actor and not shared,
                                               fixed_shape=recurrent, dense_history=dense_history)
                         last_per_sample = batch.sample
                     else:
@@ -404,6 +409,10 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                     if update_actor:
                         actor_updates += 1
                         actor_samples += learned_positions
+            if args.shared_grad_log_interval and metrics is not None:
+                keys = [key for key in metrics.keys() if key.startswith("shared_gradients/")]
+                # Hold the latest sample until the next regular log tick.
+                pending_shared_gradients.update((key, metrics.pop(key).detach().clone()) for key in keys)
             learner.step_schedulers()
             if global_step % profile.frequency == 0:
                 profile.end()
@@ -464,7 +473,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                          "qf_max": "fastdsac/target_q1_max",
                          "mean_std1": "fastdsac/mean_std1", "mean_std2": "fastdsac/mean_std2",
                          "shared_critic_grad_norm": "fastdsac/shared_critic_grad_norm",
-                         "shared_actor_grad_norm": "fastdsac/shared_actor_grad_norm"}
+                         "shared_actor_grad_norm": "fastdsac/shared_actor_grad_norm",
+                         "shared_joint_grad_norm": "fastdsac/shared_joint_grad_norm"}
                 logs = {names.get(key, "losses/" + key): value.detach().float().mean().item()
                         for key, value in (metrics.items() if metrics is not None else ())}
                 logs.update(agent_steps=agent_steps,
@@ -527,6 +537,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                 environment_stats.clear()
                 logs.update({key: value for key, value in evaluation_logs.items()
                              if isinstance(value, (int, float))})
+                logs.update({key: value.item() for key, value in pending_shared_gradients.items()})
+                pending_shared_gradients.clear()
                 logger.log({**logs, **evaluation_logs}, step=agent_steps)
                 with (directory / "metrics.jsonl").open("a", encoding="utf-8") as file:
                     file.write(json.dumps(logs) + "\n")

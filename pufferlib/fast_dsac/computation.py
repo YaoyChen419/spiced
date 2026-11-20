@@ -168,13 +168,20 @@ def _critic_features(critic, inputs, successor=False):
     return critic.encoder(observations) if hasattr(critic, "encoder") else observations
 
 
-def _critic_heads(critic, features, actions, mean_only=False):
+def _critic_heads(critic, features, actions, mean_only=False, *, frozen=False):
     # Share the input concatenation; Q1/Q2 still own independent native nets.
     joined = torch.cat((features, actions), 1)
     values = []
     for head in (critic.qnet1, critic.qnet2):
-        x = head.net(joined)
-        mu = head.mu(x)
+        if frozen:
+            # Detach weights at this call site while keeping the action differentiable.
+            x = torch.func.functional_call(
+                head.net, {name: p.detach() for name, p in head.net.named_parameters()}, (joined,))
+            mu = torch.func.functional_call(
+                head.mu, {name: p.detach() for name, p in head.mu.named_parameters()}, (x,))
+        else:
+            x = head.net(joined)
+            mu = head.mu(x)
         mu = torch.clamp(mu, head.v_min, head.v_max).squeeze(-1)
         if mean_only:
             values.append(mu)
@@ -254,10 +261,11 @@ def shared_features(memory, history, inputs=None, *, successor=False, unique=Fal
     return memory.sequence(context)[indices]
 
 
-def shared_current_q(critic, memory, history, inputs=None):
+def shared_current_q(critic, memory, history, inputs=None, *, encoded=None):
     """Evaluate replay Q heads once per unique PER state/action position."""
     if inputs is None:
-        return _critic_heads(critic, shared_features(memory, history), history.data["actions"])
-    features, inverse = shared_features(memory, history, inputs, unique=True)
+        features = shared_features(memory, history) if encoded is None else encoded[0][encoded[1]]
+        return _critic_heads(critic, features, history.data["actions"])
+    features, inverse = shared_features(memory, history, inputs, unique=True) if encoded is None else encoded
     values = _critic_heads(critic, features, inputs.current_actions)
     return tuple((mu[inverse], std[inverse]) for mu, std in values)

@@ -159,10 +159,13 @@ def restore_checkpoint(checkpoint, learner, config, env, mode):
         if checkpoint_replay_spec(checkpoint) != config["fastdsac_replay_spec"]:
             raise ValueError("Learner resume requires identical PER semantics and settings")
         keys = set(current) - {"cuda", "device_rank", "checkpoint_path", "use_wandb",
-                               "project", "exp_name", "eval_interval", "render_interval", "save_interval"}
+                               "project", "exp_name", "eval_interval", "render_interval", "save_interval",
+                               "shared_grad_log_interval"}
         if config["env"] != checkpoint["full_args"]["env"]:
             raise ValueError("Learner resume requires the same SPiCED environment configuration")
     keys -= {"anchor_path", "anchor_lambda"}
+    # Checkpoints created before the joint mode used sequential updates.
+    saved = {"joint_shared_update": False, "joint_shared_actor_grad": True, **saved}
     mismatches = [key for key in sorted(keys) if current[key] != saved[key]]
     if mismatches:
         raise ValueError(f"Checkpoint configuration differs: {mismatches}")

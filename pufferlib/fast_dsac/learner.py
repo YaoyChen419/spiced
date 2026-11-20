@@ -36,6 +36,17 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
     """
     if recurrent and (encoder_config is None or args.num_steps != 1 or args.reward_normalization):
         raise ValueError("Recurrent FastDSAC requires Drive, one-step replay and reward_normalization=False")
+    if type(args.joint_shared_update) is not bool or (args.joint_shared_update and not shared):
+        raise ValueError("joint_shared_update requires a boolean and the shared Drive-LSTM network")
+    if type(args.joint_shared_actor_grad) is not bool or (
+            not args.joint_shared_actor_grad and not args.joint_shared_update):
+        raise ValueError("joint_shared_actor_grad=False requires joint_shared_update")
+    actor_updates_trunk = args.joint_shared_update and args.joint_shared_actor_grad
+    grad_log_interval = args.shared_grad_log_interval
+    if type(grad_log_interval) is not int or grad_log_interval < 0:
+        raise ValueError("shared_grad_log_interval must be a nonnegative integer")
+    if grad_log_interval and not args.joint_shared_update:
+        raise ValueError("shared gradient diagnostics require joint_shared_update")
     if args.anchor_lambda > 0 and anchor is None:
         raise ValueError("Enabled BC regularization requires a frozen anchor")
     if shared and not recurrent:
@@ -224,7 +235,36 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         return prev.mul_(1 - tau).add_(tau * cur)
 
 
-    def update_main(data, meanstd, logs_dict, history=None, return_td_errors=False, inputs=None, prepared=None):
+    if grad_log_interval:
+        memory = shared_model.memory
+        grad_groups = {"drive_encoder": tuple(memory.encoder.parameters()),
+                       "lstm": tuple(memory.lstm.parameters())}
+        diagnostic_parameters = tuple(p for group in grad_groups.values() for p in group)
+    grad_log_countdown = grad_log_interval
+
+    def measure_shared_gradients(td_loss, policy_loss, logs_dict):
+        # Diagnostic VJPs never accumulate into .grad; retain the graph for the real backward.
+        td = torch.autograd.grad(scaler.scale(td_loss), diagnostic_parameters,
+                                 retain_graph=True, materialize_grads=True)
+        actor = torch.autograd.grad(scaler.scale(policy_loss), diagnostic_parameters,
+                                    retain_graph=True, materialize_grads=True)
+        scale = scaler.scale(torch.ones_like(td_loss.detach()))
+        offset = 0
+        for name, group in grad_groups.items():
+            end = offset + len(group)
+            q = torch.cat([g.detach().flatten().float() for g in td[offset:end]]) / scale
+            a = torch.cat([g.detach().flatten().float() for g in actor[offset:end]]) / scale
+            q_norm, a_norm = q.norm(), a.norm()
+            prefix = f"shared_gradients/{name}"
+            logs_dict[f"{prefix}_td_norm"] = q_norm
+            logs_dict[f"{prefix}_actor_norm"] = a_norm
+            logs_dict[f"{prefix}_td_to_actor_norm"] = q_norm / a_norm.clamp_min(1e-12)
+            logs_dict[f"{prefix}_cosine"] = ((q / q_norm.clamp_min(1e-12)) @
+                                            (a / a_norm.clamp_min(1e-12))).clamp(-1, 1)
+            offset = end
+
+    def update_main(data, meanstd, logs_dict, history=None, return_td_errors=False, inputs=None, prepared=None,
+                    *, joint=False, anchor_target=None, measure_gradients=False):
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
         ):
@@ -302,8 +342,9 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                     qf_target_next_value_sample = 0.5 * (
                         qf1_target_next_value_sample + qf2_target_next_value_sample
                     )
+            encoded = shared_features(shared_model.memory, history, inputs, unique=True) if joint else None
             (qf1, qf1_std), (qf2, qf2_std) = (
-                shared_current_q(qnet, shared_model.memory, history, inputs) if shared else
+                shared_current_q(qnet, shared_model.memory, history, inputs, encoded=encoded) if shared else
                 current_q(qnet, inputs) if inputs is not None else
                 (qnet(critic_observations, actions) if history is None else
                  qnet.sequence_values(history.current_history, history.current_indices, actions)))
@@ -352,15 +393,23 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 * qf2_std, per_weights, learning_mask
             )
             qf_loss = qf1_loss + qf2_loss
+            total_loss = qf_loss
+            if joint:
+                actor_loss, alpha_loss = policy_losses(
+                    data, logs_dict, history, inputs, anchor_target=anchor_target, encoded=encoded)
+                total_loss = total_loss + (actor_loss + alpha_loss)
+        if measure_gradients:
+            measure_shared_gradients(qf_loss, actor_loss, logs_dict)
         if shared:
             clear_shared_phase()
         else:
             q_optimizer.zero_grad(set_to_none=True)
-        scaler.scale(qf_loss).backward()
+        scaler.scale(total_loss).backward()
         scaler.unscale_(q_optimizer)
         if shared:
             scaler.unscale_(shared_optimizer)
-            logs_dict["shared_critic_grad_norm"] = shared_grad_norm()
+            norm_key = "shared_joint_grad_norm" if args.joint_shared_update else "shared_critic_grad_norm"
+            logs_dict[norm_key] = shared_grad_norm()
         if args.use_grad_norm_clipping:
             critic_grad_norm = torch.nn.utils.clip_grad_norm_(
                 list(qnet.parameters()) + shared_parameters,
@@ -368,9 +417,15 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             )
         else:
             critic_grad_norm = torch.tensor(0.0, device=device)
+        if measure_gradients:
+            clip_scale = (args.max_grad_norm / (critic_grad_norm + 1e-6)).clamp(max=1.0) if (
+                args.use_grad_norm_clipping and args.max_grad_norm > 0) else critic_grad_norm.new_ones(())
+            logs_dict["shared_gradients/q_and_trunk_clip_scale"] = clip_scale.detach()
         if shared:
             scaler.step(shared_optimizer)
         scaler.step(q_optimizer)
+        if joint:
+            step_policy(logs_dict)
         scaler.update()
         logs_dict["critic_grad_norm"] = critic_grad_norm.detach()
         logs_dict["qf_loss"] = qf_loss.detach()
@@ -386,7 +441,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         return logs_dict
 
 
-    def update_pol(data, logs_dict, history=None, inputs=None, prepared=None, anchor_target=None):
+    def policy_losses(data, logs_dict, history, inputs, prepared=None, anchor_target=None, *, encoded=None):
         with autocast(
             device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
         ):
@@ -398,10 +453,14 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             per_weights = None if inputs is None else inputs.weights
             learning_mask = None if inputs is None else inputs.batch.learning_mask
             if shared:
-                # Rebuild after the Q step; only Critic trains the shared memory.
-                with torch.no_grad():
-                    features, inverse = shared_features(shared_model.memory, history, inputs, unique=True)
-                parameters = _actor_parameters(actor, features)
+                if encoded is None:
+                    # The sequential policy update runs after the Q step.
+                    with torch.no_grad():
+                        features, inverse = shared_features(shared_model.memory, history, inputs, unique=True)
+                else:
+                    features, inverse = encoded
+                actor_features = features if actor_updates_trunk else features.detach()
+                parameters = _actor_parameters(actor, actor_features)
                 new_actions, new_log_prob = sample_actor(actor, parameters, inverse)
                 if anchor_target is not None:
                     parameters = tuple(p[inverse] for p in parameters)
@@ -422,10 +481,9 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             else:
                 new_actions, new_log_prob = actor.sequence_actions(
                     history.current_history, history.current_indices)
-            # Recompute Q history after the preceding Q optimizer step.
             if shared:
                 qf1_value, qf2_value = _critic_heads(
-                    qnet, features[inverse], new_actions, mean_only=True)
+                    qnet, features.detach()[inverse], new_actions, mean_only=True, frozen=encoded is not None)
             elif inputs is not None:
                 qf1_value, qf2_value = policy_q(qnet, inputs, new_actions)
             else:
@@ -449,17 +507,14 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 logs_dict["anchor/lambda"] = raw_kl.new_tensor(args.anchor_lambda)
                 actor_loss = actor_loss + args.anchor_lambda * raw_kl
                 logs_dict["anchor/total_actor_loss"] = actor_loss.detach()
-            total_loss = actor_loss + alpha_loss
             entropy = replay_mean(-new_log_prob, mask=learning_mask)
-        if shared:
-            clear_shared_phase()
-        else:
-            actor_optimizer.zero_grad(set_to_none=True)
-            alpha_optimizer.zero_grad(set_to_none=True)
-        scaler.scale(total_loss).backward()
+        logs_dict["actor_loss"] = (logs_dict["anchor/base_actor_loss"] if anchor_target is not None else actor_loss.detach())
+        logs_dict["entropy"] = entropy.detach()
+        logs_dict["alpha_loss"] = alpha_loss.detach()
+        return actor_loss, alpha_loss
+
+    def step_policy(logs_dict):
         scaler.unscale_(actor_optimizer)
-        if shared:
-            logs_dict["shared_actor_grad_norm"] = shared_grad_norm()
         if args.use_grad_norm_clipping:
             actor_grad_norm = torch.nn.utils.clip_grad_norm_(
                 list(actor.parameters()),
@@ -477,12 +532,22 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             alpha_grad_norm = torch.tensor(0.0, device=device)
         scaler.step(actor_optimizer)
         scaler.step(alpha_optimizer)
-        scaler.update()
         logs_dict["actor_grad_norm"] = actor_grad_norm.detach()
-        logs_dict["actor_loss"] = (logs_dict["anchor/base_actor_loss"] if anchor_target is not None else actor_loss.detach())
-        logs_dict["entropy"] = entropy.detach()
         logs_dict["alpha_grad_norm"] = alpha_grad_norm.detach()
-        logs_dict["alpha_loss"] = alpha_loss.detach()
+
+    def update_pol(data, logs_dict, history=None, inputs=None, prepared=None, anchor_target=None):
+        actor_loss, alpha_loss = policy_losses(data, logs_dict, history, inputs, prepared, anchor_target)
+        total_loss = actor_loss + alpha_loss
+        if shared:
+            clear_shared_phase()
+        else:
+            actor_optimizer.zero_grad(set_to_none=True)
+            alpha_optimizer.zero_grad(set_to_none=True)
+        scaler.scale(total_loss).backward()
+        if shared:
+            logs_dict["shared_actor_grad_norm"] = shared_grad_norm()
+        step_policy(logs_dict)
+        scaler.update()
         return logs_dict
 
 
@@ -493,6 +558,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         torch._foreach_mul_(tgt_ps, 1.0 - tau)
         torch._foreach_add_(tgt_ps, src_ps, alpha=tau)
 
+    update_main_eager = update_main
     if args.compile:
         compile_mode = args.compile_mode
         update_main = torch.compile(update_main, mode=compile_mode)
@@ -521,6 +587,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         PER additionally supplies replay.update_priorities as priority_feedback;
         the training entry does not enable PER until its lifecycle wiring is ready.
         """
+        nonlocal grad_log_countdown
         from .prioritized_replay import PrioritizedBatch
         prioritized = data if isinstance(data, PrioritizedBatch) else None
         if prioritized is not None:
@@ -576,7 +643,19 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 device_type=amp_device_type, dtype=amp_dtype, enabled=amp_enabled
             ):
                 prepared = prepare_history_actor(actor, history, update_actor)
-        logs_dict = update_main(data, meanstd, logs_dict, history, prioritized is not None, inputs, prepared)
+        joint = args.joint_shared_update and update_actor
+        measure_gradients = False
+        if grad_log_interval and joint:
+            grad_log_countdown -= 1
+            measure_gradients = grad_log_countdown == 0
+            if measure_gradients:
+                grad_log_countdown = grad_log_interval
+        # AOTAutograd may donate backward buffers, which forbids retain_graph.
+        # Only the sampled update needs an eager graph for the diagnostic VJPs.
+        main_update = update_main_eager if measure_gradients else update_main
+        logs_dict = main_update(data, meanstd, logs_dict, history, prioritized is not None, inputs, prepared,
+                                joint=joint, anchor_target=anchor_target if joint else None,
+                                measure_gradients=measure_gradients)
         if prioritized is not None:
             # Consume graph-owned errors before another compiled update can reuse
             # their buffers. The callback owns only metadata and detached scores.
@@ -587,7 +666,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         graph_metrics = args.compile and device.type == "cuda" and args.compile_mode == "reduce-overhead"
         if graph_metrics:
             logs_dict = logs_dict.clone()
-        if update_actor:
+        if update_actor and not joint:
             # Q has already stepped. Keep dQ/da, without unused Q-parameter grads.
             parameters = list(qnet.parameters())
             requires_grad = [parameter.requires_grad for parameter in parameters]
@@ -617,7 +696,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         # Collection dimensions belong to the recurrent policy, not its head.
         hidden_size=(shared_model.hidden_size if shared else actor.hidden_size) if recurrent else None,
         shared=shared,
-        shared_trunk_gradient_owner="critic" if shared else None,
+        shared_trunk_gradient_owner=("actor_critic" if actor_updates_trunk else "critic") if shared else None,
         shared_model=shared_model,
         target_model=target_model,
         shared_optimizer=shared_optimizer,

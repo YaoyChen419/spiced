@@ -31,6 +31,9 @@ class BaseArgs:
     tau: float = 0.1
 
     # Optimizer
+    joint_shared_update: bool = False
+    joint_shared_actor_grad: bool = True
+    shared_grad_log_interval: int = 0  # Actor updates between samples; zero disables diagnostics.
     critic_learning_rate: float = 3e-4
     actor_learning_rate: float = 3e-4
     critic_learning_rate_end: float = 3e-4
