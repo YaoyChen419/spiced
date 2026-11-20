@@ -41,6 +41,9 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
     if type(args.joint_shared_actor_grad) is not bool or (
             not args.joint_shared_actor_grad and not args.joint_shared_update):
         raise ValueError("joint_shared_actor_grad=False requires joint_shared_update")
+    if type(args.td_only_updates_trunk) is not bool or (
+            not args.td_only_updates_trunk and not args.joint_shared_update):
+        raise ValueError("td_only_updates_trunk=False requires joint_shared_update")
     actor_updates_trunk = args.joint_shared_update and args.joint_shared_actor_grad
     grad_log_interval = args.shared_grad_log_interval
     if type(grad_log_interval) is not int or grad_log_interval < 0:
@@ -342,7 +345,13 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                     qf_target_next_value_sample = 0.5 * (
                         qf1_target_next_value_sample + qf2_target_next_value_sample
                     )
-            encoded = shared_features(shared_model.memory, history, inputs, unique=True) if joint else None
+            update_trunk = shared and (joint or args.td_only_updates_trunk)
+            encoded = None
+            if joint:
+                encoded = shared_features(shared_model.memory, history, inputs, unique=True)
+            elif shared and not update_trunk:
+                with torch.no_grad():
+                    encoded = shared_features(shared_model.memory, history, inputs, unique=True)
             (qf1, qf1_std), (qf2, qf2_std) = (
                 shared_current_q(qnet, shared_model.memory, history, inputs, encoded=encoded) if shared else
                 current_q(qnet, inputs) if inputs is not None else
@@ -406,8 +415,9 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             q_optimizer.zero_grad(set_to_none=True)
         scaler.scale(total_loss).backward()
         scaler.unscale_(q_optimizer)
-        if shared:
+        if update_trunk:
             scaler.unscale_(shared_optimizer)
+        if shared:
             norm_key = "shared_joint_grad_norm" if args.joint_shared_update else "shared_critic_grad_norm"
             logs_dict[norm_key] = shared_grad_norm()
         if args.use_grad_norm_clipping:
@@ -421,7 +431,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             clip_scale = (args.max_grad_norm / (critic_grad_norm + 1e-6)).clamp(max=1.0) if (
                 args.use_grad_norm_clipping and args.max_grad_norm > 0) else critic_grad_norm.new_ones(())
             logs_dict["shared_gradients/q_and_trunk_clip_scale"] = clip_scale.detach()
-        if shared:
+        if update_trunk:
             scaler.step(shared_optimizer)
         scaler.step(q_optimizer)
         if joint:

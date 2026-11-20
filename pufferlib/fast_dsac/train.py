@@ -273,7 +273,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
         if shared:
             config["fastdsac_logging"].update(
                 shared_trunk_gradient_owner=learner.shared_trunk_gradient_owner,
-                shared_updates="q_updates; attempted optimizer steps, including any FP16-skipped steps",
+                shared_updates=("q_updates" if args.td_only_updates_trunk else "actor_updates") +
+                               "; attempted optimizer steps, including any FP16-skipped steps",
                 shared_learning_rate="single trunk optimizer; critic LR and outer-loop schedule",
                 gradient_norms={
                     "losses/critic_grad_norm": "trunk + Q heads, unscaled, before joint clipping; zero when clipping disabled",
@@ -499,7 +500,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                              "replay/empty_batches": empty_batches})
                 if shared:
                     logs.update({"fastdsac/shared_learning_rate": learner.shared_optimizer.param_groups[0]["lr"].item(),
-                                 "fastdsac/shared_updates": q_updates})
+                                 "fastdsac/shared_updates": q_updates if args.td_only_updates_trunk else actor_updates})
                 if use_per:
                     segments = replay.segments
                     logs.update({"replay/ready_segments": segments.num_ready,
