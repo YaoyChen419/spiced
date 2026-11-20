@@ -293,10 +293,14 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             learning_mask = None if inputs is None else inputs.batch.learning_mask
             with torch.no_grad():
                 if shared:
-                    next_features, next_inverse = shared_features(
-                        shared_model.memory, history, inputs, successor=True, unique=True)
-                    next_state_actions, next_log_prob = sample_actor(
-                        actor, _actor_parameters(actor, next_features), next_inverse, clip=policy_noise)
+                    # These online weights are reused below with gradients enabled.
+                    # Older AMP versions can cache their no-grad casts until autocast exits.
+                    with autocast(device_type=amp_device_type, dtype=amp_dtype,
+                                  enabled=amp_enabled, cache_enabled=False):
+                        next_features, next_inverse = shared_features(
+                            shared_model.memory, history, inputs, successor=True, unique=True)
+                        next_state_actions, next_log_prob = sample_actor(
+                            actor, _actor_parameters(actor, next_features), next_inverse, clip=policy_noise)
                 elif prepared is not None:
                     next_state_actions, next_log_prob = sample_actor(
                         actor, prepared.successor,
