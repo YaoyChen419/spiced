@@ -74,6 +74,8 @@ class Drive(pufferlib.PufferEnv):
         non_sdc_controller="policy",
         non_vehicle_controller="auto",
         max_controlled_agents=32,
+        max_scene_actors=32,
+        mask_partner_padding=False,
         map_dir="resources/drive/binaries/training",
         ini_file_path="pufferlib/config/ocean/drive.ini",
         reg_mode="None",
@@ -120,6 +122,10 @@ class Drive(pufferlib.PufferEnv):
         self.memory_size = memory_size
         self.total_num_samples = 0
         self.max_controlled_agents = max_controlled_agents
+        if not 1 <= max_scene_actors <= 128:
+            raise ValueError("max_scene_actors must be between 1 and 128")
+        self.max_scene_actors = max_scene_actors
+        self.mask_partner_padding = mask_partner_padding
         self.anchor_cpt_path = anchor_cpt_path
         self.fix_rewards = fix_rewards
         self.fix_lambdas = fix_lambdas
@@ -260,6 +266,7 @@ class Drive(pufferlib.PufferEnv):
             goal_behavior=self.goal_behavior,
             goal_target_distance=self.goal_target_distance,
             max_controlled_agents=self.max_controlled_agents,
+            max_scene_actors=self.max_scene_actors,
         )
 
         self.num_agents = agent_offsets[-1]
@@ -310,6 +317,7 @@ class Drive(pufferlib.PufferEnv):
                 non_vehicle_controller=self.non_vehicle_controller,
                 map_dir=map_dir,
                 max_controlled_agents=self.max_controlled_agents,
+                max_scene_actors=self.max_scene_actors,
                 render_mode=render_mode,
                 lambda_value=lambda_value,
                 fix_lambdas=self.fix_lambdas,
@@ -372,6 +380,7 @@ class Drive(pufferlib.PufferEnv):
             goal_speed=self.goal_speed,
             map_dir=self.map_dir,
             max_controlled_agents=self.max_controlled_agents,
+            max_scene_actors=self.max_scene_actors,
         )
         self.agent_offsets = agent_offsets
         self.map_ids = map_ids
@@ -412,6 +421,7 @@ class Drive(pufferlib.PufferEnv):
                 map_dir=self.map_dir,
                 termination_mode=(int(self.termination_mode) if self.termination_mode is not None else 0),
                 max_controlled_agents=self.max_controlled_agents,
+                max_scene_actors=self.max_scene_actors,
                 render_mode=self.render_mode,
                 lambda_value=self.lambda_value,
                 fix_rewards=int(self.fix_rewards),

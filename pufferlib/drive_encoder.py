@@ -11,7 +11,7 @@ import pufferlib.pytorch
 
 
 def drive_encoder_config(env, input_size=128, hidden_size=128):
-    return dict(
+    config = dict(
         observation_size=env.single_observation_space.shape[0],
         ego_features=env.ego_features,
         max_partner_objects=env.max_partner_objects,
@@ -21,17 +21,21 @@ def drive_encoder_config(env, input_size=128, hidden_size=128):
         input_size=input_size,
         hidden_size=hidden_size,
     )
+    if getattr(env, "mask_partner_padding", False):
+        config["mask_partner_padding"] = True
+    return config
 
 
 class DriveEncoder(nn.Module):
     def __init__(self, observation_size, ego_features, max_partner_objects,
                  partner_features, max_road_objects, road_features,
-                 input_size=128, hidden_size=128):
+                 input_size=128, hidden_size=128, mask_partner_padding=False):
         super().__init__()
         self.hidden_size = hidden_size
         self.observation_size = observation_size
         self.max_partner_objects = max_partner_objects
         self.partner_features = partner_features
+        self.mask_partner_padding = mask_partner_padding
         self.max_road_objects = max_road_objects
         self.road_features = road_features
         self.road_features_after_onehot = road_features + 6  # 6 is the number of one-hot encoded categories
@@ -78,7 +82,14 @@ class DriveEncoder(nn.Module):
         road_onehot = F.one_hot(road_categorical.long(), num_classes=7)  # Shape: [batch, ROAD_MAX_OBJECTS, 7]
         road_objects = torch.cat([road_continuous, road_onehot], dim=2)
         ego_features = self.ego_encoder(ego_obs)
-        partner_features, _ = self.partner_encoder(partner_objects).max(dim=1)
+        partner_embeddings = self.partner_encoder(partner_objects)
+        if getattr(self, "mask_partner_padding", False):
+            valid_partners = partner_objects.ne(0).any(dim=-1, keepdim=True)
+            partner_embeddings = partner_embeddings.masked_fill(~valid_partners, -torch.inf)
+            partner_features = partner_embeddings.amax(dim=1)
+            partner_features = partner_features.masked_fill(~valid_partners.any(dim=1), 0)
+        else:
+            partner_features, _ = partner_embeddings.max(dim=1)
         road_features, _ = self.road_encoder(road_objects).max(dim=1)
 
         concat_features = torch.cat([ego_features, road_features, partner_features], dim=1)

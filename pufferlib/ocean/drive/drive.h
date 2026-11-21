@@ -111,6 +111,7 @@
 #ifndef MAX_AGENTS
 #define MAX_AGENTS 32
 #endif
+#define MAX_SCENE_ACTORS 128
 #define STOP_AGENT 1
 #define REMOVE_AGENT 2
 
@@ -549,6 +550,7 @@ struct Drive {
     Entity *entities;
     int num_entities;
     int num_actors;
+    int max_scene_actors;
     int num_objects;
     int num_roads;
     int static_agent_count;
@@ -1340,7 +1342,7 @@ int collision_check(Drive *env, int agent_idx) {
     if (agent->removed == 1)
         return car_collided_with_index; // Skip removed entities
 
-    for (int i = 0; i < MAX_AGENTS; i++) {
+    for (int i = 0; i < env->active_agent_count + env->static_agent_count; i++) {
         int index = -1;
         if (i < env->active_agent_count) {
             index = env->active_agent_indices[i];
@@ -1584,8 +1586,9 @@ void set_active_agents(Drive *env) {
     env->num_actors = 0;                // Total agents created (there is always the SDC)
 
     int active_agent_indices[MAX_AGENTS];
-    int static_agent_indices[MAX_AGENTS];
-    int expert_static_agent_indices[MAX_AGENTS];
+    int static_agent_indices[MAX_SCENE_ACTORS];
+    int expert_static_agent_indices[MAX_SCENE_ACTORS];
+    int scene_limit = env->max_scene_actors > 0 ? MIN(env->max_scene_actors, MAX_SCENE_ACTORS) : MAX_AGENTS;
 
     if (env->num_agents == 0) {
         env->num_agents = MAX_AGENTS;
@@ -1593,9 +1596,9 @@ void set_active_agents(Drive *env) {
 
     int control_limit;
     if (env->control_mode == CONTROL_MIXED_PLAY) {
-        control_limit = MIN(env->max_controlled_agents, env->num_agents);
+        control_limit = MIN(MIN(env->max_controlled_agents, env->num_agents), MAX_AGENTS);
     } else {
-        control_limit = env->num_agents;
+        control_limit = MIN(env->num_agents, MAX_AGENTS);
     }
 
     // SDC-only modes: only the SDC is active; all other valid agents replay
@@ -1615,7 +1618,7 @@ void set_active_agents(Drive *env) {
     }
 
     // Iterate through entities to find agents to create and/or control
-    for (int i = 0; i < env->num_objects && env->num_actors < MAX_AGENTS; i++) {
+    for (int i = 0; i < env->num_objects && env->num_actors < scene_limit; i++) {
 
         // Skip if its the SDC
         if (i == sdc_index) {
@@ -2231,6 +2234,19 @@ void c_get_road_edge_polylines(Drive *env, float *x_out, float *y_out, int *leng
     }
 }
 
+typedef struct {
+    int index;
+    float distance_sq;
+} PartnerCandidate;
+
+static int compare_partner_distance(const void *left, const void *right) {
+    const PartnerCandidate *a = left;
+    const PartnerCandidate *b = right;
+    if (a->distance_sq != b->distance_sq)
+        return a->distance_sq < b->distance_sq ? -1 : 1;
+    return (a->index > b->index) - (a->index < b->index);
+}
+
 void compute_observations(Drive *env) {
     int ego_dim = (env->dynamics_model == JERK) ? EGO_FEATURES_JERK : EGO_FEATURES;
     int max_obs = ego_dim + PARTNER_FEATURES * (MAX_AGENTS - 1) + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS;
@@ -2286,9 +2302,33 @@ void compute_observations(Drive *env) {
         // Relative Pos of other cars
         int obs_idx = ego_dim;
         int cars_seen = 0;
-        for (int j = 0; j < MAX_AGENTS; j++) {
+        PartnerCandidate visible[MAX_SCENE_ACTORS];
+        int actor_count = env->active_agent_count + env->static_agent_count;
+        int partner_count = actor_count;
+        if (actor_count > MAX_AGENTS) {
+            partner_count = 0;
+            for (int j = 0; j < actor_count; j++) {
+                int index = j < env->active_agent_count ? env->active_agent_indices[j] :
+                    env->static_agent_indices[j - env->active_agent_count];
+                Entity *other = &env->entities[index];
+                if (index == env->active_agent_indices[i] || other->removed || other->x == INVALID_POSITION)
+                    continue;
+                float dx = other->x - ego_entity->x;
+                float dy = other->y - ego_entity->y;
+                float distance_sq = dx * dx + dy * dy;
+                if (distance_sq <= 2500.0f)
+                    visible[partner_count++] = (PartnerCandidate){index, distance_sq};
+            }
+            if (partner_count > MAX_AGENTS - 1) {
+                qsort(visible, partner_count, sizeof(*visible), compare_partner_distance);
+                partner_count = MAX_AGENTS - 1;
+            }
+        }
+        for (int j = 0; j < partner_count; j++) {
             int index = -1;
-            if (j < env->active_agent_count) {
+            if (actor_count > MAX_AGENTS) {
+                index = visible[j].index;
+            } else if (j < env->active_agent_count) {
                 index = env->active_agent_indices[j];
             } else if (j < env->num_actors && env->static_agent_count > 0) {
                 index = env->static_agent_indices[j - env->active_agent_count];
@@ -4225,7 +4265,7 @@ void draw_sensor_noise_view(Drive *env, Client *client) {
     float sin_h = ego->heading_y;
     int num_samples = 5;
 
-    for (int j = 0; j < MAX_AGENTS; j++) {
+    for (int j = 0; j < env->active_agent_count + env->static_agent_count; j++) {
         int index = -1;
         if (j < env->active_agent_count)
             index = env->active_agent_indices[j];
