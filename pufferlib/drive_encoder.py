@@ -85,8 +85,11 @@ class DriveEncoder(nn.Module):
         partner_embeddings = self.partner_encoder(partner_objects)
         if getattr(self, "mask_partner_padding", False):
             valid_partners = partner_objects.ne(0).any(dim=-1, keepdim=True)
-            partner_embeddings = partner_embeddings.masked_fill(~valid_partners, -torch.inf)
-            partner_features = partner_embeddings.amax(dim=1)
+            # Keep empty rows finite throughout the compiled backward.
+            partner_embeddings = partner_embeddings.masked_fill(
+                ~valid_partners, torch.finfo(partner_embeddings.dtype).min
+            )
+            partner_features, _ = partner_embeddings.max(dim=1)
             partner_features = partner_features.masked_fill(~valid_partners.any(dim=1), 0)
         else:
             partner_features, _ = partner_embeddings.max(dim=1)

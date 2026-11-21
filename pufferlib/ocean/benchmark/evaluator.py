@@ -848,6 +848,7 @@ class Evaluator:
         if type(num_maps) is not int or num_maps <= 0:
             raise ValueError("eval.num_eval_maps must be a positive integer")
         eval_config["env"]["num_maps"] = num_maps
+        eval_config["env"]["max_scene_actors"] = eval_config["eval"].get("max_scene_actors", 32)
         eval_config["env"]["num_agents"] = eval_config["eval"]["num_eval_agents"]
         eval_config["env"]["episode_length"] = 130
         eval_config["vec"] = dict(backend=backend, num_envs=1)
