@@ -69,14 +69,8 @@ class PuffeRL:
         torch.backends.cudnn.deterministic = config["torch_deterministic"]
         torch.backends.cudnn.benchmark = True
 
-        # Reproducibility
-        seed = config["seed"]
-        # random.seed(seed)
-        # np.random.seed(seed)
-        # torch.manual_seed(seed)
-
         # Vecenv info
-        vecenv.async_reset(seed)
+        vecenv.async_reset(config["seed"])
         obs_space = vecenv.single_observation_space
         atn_space = vecenv.single_action_space
         # The number of concurrent agents running in the vectorized environments
@@ -1303,6 +1297,12 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         args["env"]["uses_memory"] = True
         args["env"]["memory_size"] = args["train"]["rollout_horizon"]
 
+    # Seed before worker construction and policy parameter initialization.
+    seed = args["train"]["seed"]
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    args["vec"]["seed"] = seed
     vecenv = vecenv or load_env(env_name, args)
     policy = policy or load_policy(args, vecenv, env_name)
 
