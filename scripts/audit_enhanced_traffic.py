@@ -116,6 +116,8 @@ def audit(path, caps, init_step, radius):
         raise ValueError("SDC has no valid vehicle state at init_step")
     eligible = [sdc] + [i for i, t in enumerate(tracks) if i != sdc and state(t, init_step) is not None]
     ticks = range(init_step, len(tracks[sdc].frames))
+    all_recorded = [i for i, track in enumerate(tracks) if any(frame[-1] == 1 for frame in track.frames[init_step:])]
+    admitted_by_cap = {cap: eligible[:cap] if cap else all_recorded for cap in caps}
     return {
         "file": path.name,
         "scenario_id": scenario,
@@ -129,10 +131,10 @@ def audit(path, caps, init_step, radius):
         ),
         "caps": {
             str(cap): {
-                "admitted_actors": len(eligible[:cap]),
-                "admitted_vehicles": sum(tracks[i].kind == 1 for i in eligible[:cap]),
-                **measure(tracks, sdc, eligible[:cap], ticks, radius),
-            } for cap in caps
+                "admitted_actors": len(admitted),
+                "admitted_vehicles": sum(tracks[i].kind == 1 for i in admitted),
+                **measure(tracks, sdc, admitted, ticks, radius),
+            } for cap, admitted in admitted_by_cap.items()
         },
     }
 
@@ -147,7 +149,7 @@ def summarize(rows, caps):
         selected = [r["caps"][str(cap)] for r in rows]
         output[str(cap)] = {
             "maps_at_cap": sum(r["admitted_actors"] == cap for r in selected),
-            "maps_with_actors_truncated": sum(row["valid_actors_at_init"] > cap for row in rows),
+            "maps_with_actors_truncated": sum(row["valid_actors_at_init"] > cap for row in rows) if cap else 0,
             "median_admitted_vehicles": statistics.median(r["admitted_vehicles"] for r in selected),
             "median_mean_scene_moving_vehicles": statistics.median(
                 r["mean_scene_moving_vehicles"] for r in selected
@@ -180,16 +182,17 @@ def main():
     parser.add_argument("source", type=Path, help="enhanced BIN directory or a single BIN")
     parser.add_argument("--sample", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--caps", type=int, nargs="+", default=[32, 64, 128])
+    parser.add_argument("--caps", type=int, nargs="+", default=[32, 64, 128],
+                        help="0 replays all recorded tracks, including late arrivals")
     parser.add_argument("--init-step", type=int, default=0)
     parser.add_argument("--radius", type=float, default=50)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.sample < 1 or args.init_step < 0 or not math.isfinite(args.radius) or args.radius <= 0:
         parser.error("sample and radius must be positive, init-step must be nonnegative")
-    if any(not 1 <= cap <= 128 for cap in args.caps):
-        parser.error("each cap must be between 1 and 128")
-    caps = sorted(set(args.caps))
+    if any(not 0 <= cap <= 128 for cap in args.caps):
+        parser.error("each cap must be 0 for full replay or between 1 and 128")
+    caps = sorted(set(args.caps), key=lambda cap: (cap == 0, cap))
     maps = [args.source] if args.source.is_file() else sorted(args.source.glob("map_*.bin"))
     if not maps:
         parser.error("source contains no maps")

@@ -122,8 +122,10 @@ class Drive(pufferlib.PufferEnv):
         self.memory_size = memory_size
         self.total_num_samples = 0
         self.max_controlled_agents = max_controlled_agents
-        if not 1 <= max_scene_actors <= 128:
-            raise ValueError("max_scene_actors must be between 1 and 128")
+        if type(max_scene_actors) is not int or not 0 <= max_scene_actors <= 128:
+            raise ValueError("max_scene_actors must be 0 for full replay or between 1 and 128")
+        if max_scene_actors == 0 and init_mode != "create_all_valid":
+            raise ValueError("Full replay requires init_mode=create_all_valid")
         self.max_scene_actors = max_scene_actors
         self.mask_partner_padding = mask_partner_padding
         self.anchor_cpt_path = anchor_cpt_path

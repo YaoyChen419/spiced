@@ -18,7 +18,7 @@ p.add_argument('--maps', type=Path, nargs='+', required=True, help='Specific .bi
 p.add_argument('--output', type=Path, required=True)
 p.add_argument('--carla', action='store_true')
 p.add_argument('--steps', type=int, default=None)
-p.add_argument('--scene-actors', type=int, default=32)
+p.add_argument('--scene-actors', type=int, default=32, help='0 replays all recorded background tracks')
 p.add_argument('--mask-partner-padding', action='store_true')
 p.add_argument('--device', default='cuda')
 p.add_argument('--repeats', type=int, default=1)
@@ -31,8 +31,8 @@ p.add_argument('--view', choices=['follow', 'full'], default='follow',
 opt = p.parse_args()
 if opt.repeats < 1 or (opt.steps is not None and opt.steps < 1):
     p.error('steps and repeats must be positive')
-if not 1 <= opt.scene_actors <= 128:
-    p.error('scene-actors must be between 1 and 128')
+if not 0 <= opt.scene_actors <= 128:
+    p.error('scene-actors must be 0 for full replay or between 1 and 128')
 if opt.agent == 'fastdsac' and opt.lambda_value != 0:
     p.error('FastDSAC environment lambda must be 0')
 root = Path.cwd().resolve()

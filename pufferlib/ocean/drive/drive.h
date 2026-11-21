@@ -112,6 +112,7 @@
 #define MAX_AGENTS 32
 #endif
 #define MAX_SCENE_ACTORS 128
+#define FULL_SCENE_REPLAY -1
 #define STOP_AGENT 1
 #define REMOVE_AGENT 2
 
@@ -1354,8 +1355,8 @@ int collision_check(Drive *env, int agent_idx) {
         if (index == agent_idx)
             continue;
         Entity *entity = &env->entities[index];
-        if (entity->removed == 1)
-            continue; // Skip removed entities
+        if (entity->removed || entity->x == INVALID_POSITION)
+            continue;
         float x1 = entity->x;
         float y1 = entity->y;
         float dist = ((x1 - agent->x) * (x1 - agent->x) + (y1 - agent->y) * (y1 - agent->y));
@@ -1586,9 +1587,16 @@ void set_active_agents(Drive *env) {
     env->num_actors = 0;                // Total agents created (there is always the SDC)
 
     int active_agent_indices[MAX_AGENTS];
-    int static_agent_indices[MAX_SCENE_ACTORS];
-    int expert_static_agent_indices[MAX_SCENE_ACTORS];
-    int scene_limit = env->max_scene_actors > 0 ? MIN(env->max_scene_actors, MAX_SCENE_ACTORS) : MAX_AGENTS;
+    bool full_replay = env->max_scene_actors == FULL_SCENE_REPLAY;
+    int capacity = env->max_scene_actors > 0 ? MIN(env->max_scene_actors, MAX_SCENE_ACTORS) : MAX_AGENTS;
+    int scene_limit = full_replay ? env->num_objects : MIN(capacity, env->num_objects);
+    env->static_agent_indices = malloc((size_t)scene_limit * sizeof(int));
+    env->expert_static_agent_indices = malloc((size_t)scene_limit * sizeof(int));
+    if (scene_limit > 0 && (!env->static_agent_indices || !env->expert_static_agent_indices)) {
+        fprintf(stderr, "Failed to allocate background actors\n");
+        abort();
+    }
+    int initial_actors = 0;
 
     if (env->num_agents == 0) {
         env->num_agents = MAX_AGENTS;
@@ -1611,6 +1619,7 @@ void set_active_agents(Drive *env) {
 
     if (sdc_index >= 0) {
         active_agent_indices[0] = sdc_index;
+        initial_actors++;
         env->num_actors++;
         env->active_agent_count++;
         env->entities[sdc_index].active_agent = 1;
@@ -1627,9 +1636,15 @@ void set_active_agents(Drive *env) {
 
         Entity *entity = &env->entities[i];
 
-        // Skip if not valid at initialization
-        if (entity->traj_valid[env->init_steps] != 1) {
-            continue;
+        bool valid_at_init = env->init_steps >= 0 && env->init_steps < entity->array_size &&
+                             entity->traj_valid[env->init_steps] == 1;
+        if (!valid_at_init) {
+            if (!full_replay)
+                continue;
+            int tick = env->init_steps >= 0 ? env->init_steps + 1 : 0;
+            for (; tick < entity->array_size && entity->traj_valid[tick] != 1; tick++) {}
+            if (tick >= entity->array_size)
+                continue;
         }
 
         // Determine if entity should be created
@@ -1646,9 +1661,10 @@ void set_active_agents(Drive *env) {
             continue;
 
         env->num_actors++;
+        initial_actors += valid_at_init;
 
-        // Preserve the original policy candidates when adding background slots.
-        bool extra_background = env->num_actors > MAX_AGENTS;
+        // Late arrivals can replay but must not change the policy candidates.
+        bool extra_background = !valid_at_init || initial_actors > MAX_AGENTS;
         bool is_controlled = !extra_background && should_control_agent(env, i, control_limit);
 
         if (is_controlled) {
@@ -1657,19 +1673,19 @@ void set_active_agents(Drive *env) {
             env->entities[i].active_agent = 1;
             env->entities[i].controller = resolve_agent_controller(env, i, 1, 0);
         } else if (env->init_mode != INIT_ONLY_CONTROLLABLE_AGENTS) {
-            static_agent_indices[env->static_agent_count] = i;
+            env->static_agent_indices[env->static_agent_count] = i;
             env->static_agent_count++; // Includes expert replay and static agents
             env->entities[i].active_agent = 0;
             int requested_controller =
                 env->entities[i].type == VEHICLE ? env->non_sdc_controller : env->non_vehicle_controller;
-            int replay_by_default = extra_background || env->entities[i].mark_as_expert != 0 ||
+            int replay_by_default = full_replay || extra_background || env->entities[i].mark_as_expert != 0 ||
                                     env->active_agent_count >= control_limit ||
                                     (sdc_only_mode && requested_controller == CONTROLLER_POLICY);
             env->entities[i].controller = resolve_agent_controller(env, i, 0, replay_by_default);
             // Replay-controlled backgrounds move through the expert list so
             // move_expert teleports them along their logged trajectories.
             if (env->entities[i].controller == CONTROLLER_REPLAY) {
-                expert_static_agent_indices[env->expert_static_agent_count] = i;
+                env->expert_static_agent_indices[env->expert_static_agent_count] = i;
                 env->expert_static_agent_count++;
                 env->entities[i].mark_as_expert = 1;
             }
@@ -1678,17 +1694,9 @@ void set_active_agents(Drive *env) {
 
     // Set up initial active agents
     env->active_agent_indices = (int *)malloc(env->active_agent_count * sizeof(int));
-    env->static_agent_indices = (int *)malloc(env->static_agent_count * sizeof(int));
-    env->expert_static_agent_indices = (int *)malloc(env->expert_static_agent_count * sizeof(int));
     for (int i = 0; i < env->active_agent_count; i++) {
         env->active_agent_indices[i] = active_agent_indices[i];
     };
-    for (int i = 0; i < env->static_agent_count; i++) {
-        env->static_agent_indices[i] = static_agent_indices[i];
-    }
-    for (int i = 0; i < env->expert_static_agent_count; i++) {
-        env->expert_static_agent_indices[i] = expert_static_agent_indices[i];
-    }
     // printf("Total actors: %d, Active agents: %d, Static agents: %d, Expert static agents: %d\n", env->num_actors,
     //        env->active_agent_count, env->static_agent_count, env->expert_static_agent_count);
     // printf("Control mode: %d, max controlled agents: %d\n", env->control_mode, env->max_controlled_agents);
@@ -2252,6 +2260,8 @@ void compute_observations(Drive *env) {
     int max_obs = ego_dim + PARTNER_FEATURES * (MAX_AGENTS - 1) + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS;
     memset(env->observations, 0, max_obs * env->active_agent_count * sizeof(float));
     float (*observations)[max_obs] = (float (*)[max_obs])env->observations;
+    int actor_count = env->active_agent_count + env->static_agent_count;
+    PartnerCandidate visible[actor_count > 0 ? actor_count : 1];
     for (int i = 0; i < env->active_agent_count; i++) {
         float *obs = &observations[i][0];
         Entity *ego_entity = &env->entities[env->active_agent_indices[i]];
@@ -2302,8 +2312,6 @@ void compute_observations(Drive *env) {
         // Relative Pos of other cars
         int obs_idx = ego_dim;
         int cars_seen = 0;
-        PartnerCandidate visible[MAX_SCENE_ACTORS];
-        int actor_count = env->active_agent_count + env->static_agent_count;
         int partner_count = actor_count;
         if (actor_count > MAX_AGENTS) {
             partner_count = 0;
@@ -2502,6 +2510,10 @@ void sample_new_goal(Drive *env, int agent_idx) {
 void c_reset(Drive *env) {
     env->timestep = env->init_steps;
     set_start_position(env);
+    if (env->max_scene_actors == FULL_SCENE_REPLAY) {
+        for (int i = 0; i < env->expert_static_agent_count; i++)
+            move_expert(env, env->actions, env->expert_static_agent_indices[i]);
+    }
     idm_reset_agent_states(env);
     for (int x = 0; x < env->active_agent_count; x++) {
         env->logs[x] = (Log){0};
@@ -2690,7 +2702,8 @@ void c_step(Drive *env) {
     // Move background agents according to their per-agent controller.
     for (int i = 0; i < env->static_agent_count; i++) {
         int background_idx = env->static_agent_indices[i];
-        if (env->entities[background_idx].x == INVALID_POSITION)
+        if (env->entities[background_idx].x == INVALID_POSITION &&
+                (env->max_scene_actors != FULL_SCENE_REPLAY || env->entities[background_idx].controller != CONTROLLER_REPLAY))
             continue;
         move_agent_with_controller(env, -1, background_idx);
     }
@@ -3911,7 +3924,7 @@ void draw_scene(Drive *env, Client *client, int mode, int obs_only, int lasers, 
                 continue;
             }
 
-            if (env->entities[i].removed) {
+            if (env->entities[i].removed || env->entities[i].x == INVALID_POSITION) {
                 continue;
             }
 
