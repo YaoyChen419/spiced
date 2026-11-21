@@ -1647,10 +1647,9 @@ void set_active_agents(Drive *env) {
 
         env->num_actors++;
 
-        // Determine if this agent should be policy-controlled
-        bool is_controlled = false;
-
-        is_controlled = should_control_agent(env, i, control_limit);
+        // Preserve the original policy candidates when adding background slots.
+        bool extra_background = env->num_actors > MAX_AGENTS;
+        bool is_controlled = !extra_background && should_control_agent(env, i, control_limit);
 
         if (is_controlled) {
             active_agent_indices[env->active_agent_count] = i;
@@ -1663,7 +1662,8 @@ void set_active_agents(Drive *env) {
             env->entities[i].active_agent = 0;
             int requested_controller =
                 env->entities[i].type == VEHICLE ? env->non_sdc_controller : env->non_vehicle_controller;
-            int replay_by_default = env->entities[i].mark_as_expert != 0 || env->active_agent_count >= control_limit ||
+            int replay_by_default = extra_background || env->entities[i].mark_as_expert != 0 ||
+                                    env->active_agent_count >= control_limit ||
                                     (sdc_only_mode && requested_controller == CONTROLLER_POLICY);
             env->entities[i].controller = resolve_agent_controller(env, i, 0, replay_by_default);
             // Replay-controlled backgrounds move through the expert list so
