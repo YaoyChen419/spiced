@@ -39,6 +39,7 @@ class BaseArgs:
     actor_learning_rate: float = 3e-4
     critic_learning_rate_end: float = 3e-4
     actor_learning_rate_end: float = 3e-4
+    alpha_lr_anneal_steps: int = 0  # Agent steps; zero uses the run budget.
     weight_decay: float = 0.1
 
     # Frozen BC anchor (disabled without loading at zero).

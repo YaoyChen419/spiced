@@ -59,6 +59,8 @@ def _configuration(env_name, full_args):
     if any(type(getattr(args, key)) is not int or getattr(args, key) <= 0
            for key in ("buffer_size", "total_timesteps", "batch_size", "num_updates", "policy_frequency")):
         raise pufferlib.APIUsageError("Native sizes, update counts and vector-iteration budget must be positive integers")
+    if type(args.alpha_lr_anneal_steps) is not int or args.alpha_lr_anneal_steps < 0:
+        raise pufferlib.APIUsageError("alpha_lr_anneal_steps must be a nonnegative agent-step count")
     if type(args.learning_starts) is not int or args.learning_starts < 0:
         raise pufferlib.APIUsageError("learning_starts must be a nonnegative native vector-iteration count")
     if any(type(getattr(args, key)) is not int or getattr(args, key) < 0

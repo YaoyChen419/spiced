@@ -175,9 +175,12 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         T_max=args.total_timesteps,
         eta_min=torch.tensor(args.actor_learning_rate_end, device=device),
     )
+    alpha_horizon = args.total_timesteps
+    if args.alpha_lr_anneal_steps:
+        alpha_horizon = (args.alpha_lr_anneal_steps + args.num_envs - 1) // args.num_envs
     alpha_scheduler = optim.lr_scheduler.CosineAnnealingLR(
         alpha_optimizer,
-        T_max=args.total_timesteps,
+        T_max=alpha_horizon,
         eta_min=torch.tensor(args.actor_learning_rate_end, device=device),
     )
     shared_parameters = list(shared_model.memory.parameters()) if shared else []
@@ -711,7 +714,8 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         """Call once at the end of each native outer vector iteration."""
         actor_scheduler.step()
         q_scheduler.step()
-        alpha_scheduler.step()
+        if not args.alpha_lr_anneal_steps or alpha_scheduler.last_epoch < alpha_horizon:
+            alpha_scheduler.step()
         if shared:
             shared_scheduler.step()
 
