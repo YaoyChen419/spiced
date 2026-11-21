@@ -670,10 +670,12 @@ class PuffeRL:
         done_training = self.global_step >= config["total_timesteps"]
 
         # Intermittent evaluations
-        if self.epoch % self.config["eval"]["eval_interval"] == 0 or done_training:
-            human_replay_eval = self.config["eval"]["human_replay_eval"]
-            self_play_eval = self.config["eval"]["self_play_eval"]
-
+        eval_config = self.config["eval"]
+        interval = eval_config["eval_interval"]
+        human_replay_eval = eval_config["human_replay_eval"]
+        self_play_eval = eval_config["self_play_eval"]
+        if (interval > 0 and (human_replay_eval or self_play_eval)
+                and (self.epoch % interval == 0 or done_training)):
             self.evaluator = Evaluator(self.full_args, self.logger)
 
             if human_replay_eval:
@@ -717,6 +719,7 @@ class PuffeRL:
 
             if self.config["eval"]["wosac_realism_eval"]:
                 pufferlib.utils.run_wosac_eval_in_subprocess(self.config, self.logger, self.global_step)
+        return logs
 
     def mean_and_log(self):
         config = self.config
@@ -1338,18 +1341,17 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             if pufferl.global_step > 0.20 * train_config["total_timesteps"]:
                 all_logs = [logs]
 
-    # Final eval. You can reset the env here, but depending on
-    # your env, this can skew data (i.e. you only collect the shortest
-    # rollouts within a fixed number of epochs)
-    i = 0
-    stats = {}
-    while i < 32 or not stats:
-        stats = pufferl.evaluate()
-        i += 1
+    if train_config["eval"]["eval_interval"] > 0:
+        # Preserve the original final collection when evaluation is enabled.
+        i = 0
+        stats = {}
+        while i < 32 or not stats:
+            stats = pufferl.evaluate()
+            i += 1
 
-    logs = pufferl.mean_and_log()
-    if logs is not None:
-        all_logs.append(logs)
+        logs = pufferl.mean_and_log()
+        if logs is not None:
+            all_logs.append(logs)
 
     pufferl.print_dashboard()
     model_path = pufferl.close()
