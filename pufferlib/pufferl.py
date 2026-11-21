@@ -1229,6 +1229,10 @@ class SwanLabLogger:
         path = Path(path).resolve()
         self.run.save(path.name, base_path=str(path.parent), policy="now")
 
+    def close(self, model_path):
+        self.checkpoint(model_path)
+        self.finish(True)
+
     def finish(self, success):
         self.run.finish(state="success" if success else "crashed",
                         error=None if success else "FastDSAC training or environment shutdown failed")
@@ -1272,8 +1276,8 @@ class WandbLogger:
 
 def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     args = args or load_config(env_name)
-    if args.get("swanlab") and args.get("agent", "ppo") != "fastdsac":
-        raise pufferlib.APIUsageError("SwanLab currently supports the FastDSAC training entry")
+    if args.get("swanlab") and (args.get("wandb") or args.get("neptune")):
+        raise pufferlib.APIUsageError("Select only one external logger")
     if args.get("agent", "ppo") == "fastdsac":
         from pufferlib.fast_dsac.train import train as train_fastdsac
         return train_fastdsac(env_name, args, vecenv=vecenv, policy=policy, logger=logger)
@@ -1315,6 +1319,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         logger = NeptuneLogger(args)
     elif args["wandb"]:
         logger = WandbLogger(args)
+    elif args.get("swanlab") and logger is None:
+        logger = SwanLabLogger(args)
 
     train_config = dict(**args["train"], env=env_name, eval=args.get("eval", {}))
     pufferl = PuffeRL(train_config, vecenv, policy, logger, full_args=args)
@@ -1908,7 +1914,7 @@ def load_config(env_name, config_dir=None):
     parser.add_argument("--wandb", action="store_true", help="Use wandb for logging")
     parser.add_argument("--wandb-project", type=str, default="pufferlib")
     parser.add_argument("--wandb-group", type=str, default="debug")
-    parser.add_argument("--swanlab", action="store_true", help="Use SwanLab for FastDSAC logging")
+    parser.add_argument("--swanlab", action="store_true", help="Use SwanLab for training logs")
     parser.add_argument("--swanlab-project", type=str, default="spiced_self_play")
     parser.add_argument("--swanlab-group", type=str, default="fastdsac")
     parser.add_argument("--swanlab-run-name", type=str, default=None)

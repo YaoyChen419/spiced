@@ -1120,24 +1120,18 @@ class Evaluator:
 
     def collect_stats(self):
         stats = {}
-
-        if self.human_replay_stats is not None:
-            populated = [log for log in self.human_replay_stats if log and log.get("n", 0) > 0]
-            if populated:
-                collisions_per_agent = np.array([log["collisions_per_agent"] for log in populated])
-                did_collide = np.array([log["collision_rate"] for log in populated])
-                stats["eval/hr_mean_collisions_per_agent"] = float(np.mean(collisions_per_agent))
-                stats["eval/hr_mean_did_collide"] = float(np.mean(did_collide))
-                stats["eval/hr_score"] = float(np.mean([log["score"] for log in populated]))
-
-        if self.self_play_stats is not None:
-            populated = [log for log in self.self_play_stats if log and log.get("n", 0) > 0]
-            if populated:
-                collisions_per_agent = np.array([log["collisions_per_agent"] for log in populated])
-                did_collide = np.array([log["collision_rate"] for log in populated])
-                stats["eval/sp_mean_collisions_per_agent"] = float(np.mean(collisions_per_agent))
-                stats["eval/sp_mean_did_collide"] = float(np.mean(did_collide))
-                stats["eval/sp_score"] = float(np.mean([log["score"] for log in populated]))
-                stats["eval/sp_num_agents"] = float(np.mean([log["n"] for log in populated]))
-
+        for prefix, records in (("hr", self.human_replay_stats), ("sp", self.self_play_stats)):
+            if records is None:
+                continue
+            populated = [row for row in records if row and row.get("n", 0) > 0]
+            stats[f"eval/{prefix}_scene_slots"] = len(records)
+            stats[f"eval/{prefix}_populated_scenes"] = len(populated)
+            stats[f"eval/{prefix}_logged_agents"] = float(sum(row["n"] for row in populated))
+            if not populated:
+                continue
+            for metric, key in (("mean_collisions_per_agent", "collisions_per_agent"),
+                                ("mean_did_collide", "collision_rate"), ("score", "score")):
+                stats[f"eval/{prefix}_{metric}"] = float(np.mean([row[key] for row in populated]))
+            if prefix == "sp":
+                stats["eval/sp_num_agents"] = float(np.mean([row["n"] for row in populated]))
         return stats
