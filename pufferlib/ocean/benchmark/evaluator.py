@@ -860,6 +860,11 @@ class Evaluator:
         eval_config["env"]["obs_partner_noise_speed"] = 0.0
         eval_config["env"]["obs_partner_noise_pos"] = 0.0
 
+        if os.path.realpath(eval_config["env"]["map_dir"]) != os.path.realpath(configs["env"]["map_dir"]):
+            # Ranked training metadata indexes its own BIN directory.
+            eval_config["env"]["ranked_manifest"] = ""
+            eval_config["env"]["ranked_tasks_path"] = ""
+
         self.hr_eval_config = copy.deepcopy(eval_config)
         self.hr_eval_config["env"]["control_mode"] = "control_sdc_only"
         self.hr_eval_config["env"]["goal_behavior"] = 0  # Remove and terminate at goal
