@@ -144,6 +144,8 @@ def _configuration(env_name, full_args):
     config["train"]["use_rnn"] = network in RECURRENT_NETWORKS
     env.update(action_type="continuous", uses_memory=False, memory_size=0,
                capture_transitions=True, reg_mode="None")
+    if args.idm_lambda > 0:
+        env["capture_idm_dx"] = True
     config["vec"]["seed"] = args.seed
     args.env_name = env_name
     device = torch.device(config["train"]["device"])
@@ -255,6 +257,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             replay = replay_type(args.num_envs, args.buffer_size, transitions.n_obs,
                                  transitions.n_act, args.gamma, device,
                                  **({**per_kwargs, "timeout_bootstrap": memory_config["timeout_bootstrap"]} if use_per else {}))
+        if transitions.capture_idm_dx:
+            replay.enable_idm_dx()
         replay.partition_workers(transitions.agents_per_worker)
         observations = (collector.reset(args.seed) if recurrent else transitions.reset(args.seed))
         start_step, counters = 0, {}

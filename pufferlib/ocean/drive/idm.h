@@ -709,10 +709,7 @@ static float idm_desired_speed(Drive *env, int agent_idx) {
     return IDM_DEFAULT_DESIRED_SPEED;
 }
 
-static float idm_compute_acceleration(Drive *env, int agent_idx, IDMLeader leader) {
-    Entity *agent = &env->entities[agent_idx];
-    float current_speed = fmaxf(0.0f, idm_signed_speed(agent));
-    float desired_speed = idm_desired_speed(env, agent_idx);
+static float idm_acceleration_from_speeds(float current_speed, float desired_speed, IDMLeader leader) {
     float speed_ratio = current_speed / desired_speed;
     float free_road_term = powf(speed_ratio, IDM_DELTA);
     float leader_term = 0.0f;
@@ -726,6 +723,157 @@ static float idm_compute_acceleration(Drive *env, int agent_idx, IDMLeader leade
     }
 
     return ACCEL_MAX * (1.0f - free_road_term - leader_term);
+}
+
+static float idm_compute_acceleration(Drive *env, int agent_idx, IDMLeader leader) {
+    float current_speed = fmaxf(0.0f, idm_signed_speed(&env->entities[agent_idx]));
+    return idm_acceleration_from_speeds(current_speed, idm_desired_speed(env, agent_idx), leader);
+}
+
+// Outside the normalized action range: this row has no active IDM upper bound.
+#define IDM_DX_INACTIVE 2.0f
+#define IDM_DX_TOLERANCE_M 0.03f
+
+typedef struct {
+    int lane_idx;
+    int segment;
+    float segment_offset;
+    float progress;
+    float speed;
+} IDMFollowingMatch;
+
+static IDMFollowingMatch idm_match_following_lane(Drive *env, int agent_idx) {
+    IDMFollowingMatch match = {.lane_idx = -1};
+    const Entity *agent = &env->entities[agent_idx];
+    if (agent->type != VEHICLE || agent->removed || !agent->valid || agent->x == INVALID_POSITION ||
+        !isfinite(agent->x) || !isfinite(agent->y) || !isfinite(agent->z) ||
+        !isfinite(agent->vx) || !isfinite(agent->vy))
+        return match;
+    int cell = getGridIndex(env, agent->x, agent->y);
+    if (cell < 0)
+        return match;
+
+    const GridMap *grid = env->grid_map;
+    const GridMapEntity *nearby = grid->neighbor_cache_entities[cell];
+    float best = INFINITY, second = INFINITY;
+    for (int i = 0; i < grid->neighbor_cache_count[cell]; i++) {
+        GridMapEntity entry = nearby[i];
+        const Entity *road = &env->entities[entry.entity_idx];
+        int j = entry.geometry_idx;
+        if (road->type != ROAD_LANE || j + 1 >= road->array_size)
+            continue;
+        float x = road->traj_x[j], y = road->traj_y[j];
+        float dx = road->traj_x[j + 1] - x, dy = road->traj_y[j + 1] - y;
+        float length = hypotf(dx, dy);
+        if (!(length > 1e-3f))
+            continue;
+        float tx = dx / length, ty = dy / length;
+        if (!(tx * agent->heading_x + ty * agent->heading_y >= 0.95f))
+            continue;
+        float offset = clip((agent->x - x) * tx + (agent->y - y) * ty, 0.0f, length);
+        float z = road->traj_z[j] + (road->traj_z[j + 1] - road->traj_z[j]) * (offset / length);
+        if (!(fabsf(agent->z - z) <= 1.5f))
+            continue;
+        float error_x = agent->x - (x + offset * tx), error_y = agent->y - (y + offset * ty);
+        float distance_sq = error_x * error_x + error_y * error_y;
+        if (distance_sq >= best) {
+            if (entry.entity_idx != match.lane_idx)
+                second = fminf(second, distance_sq);
+            continue;
+        }
+        if (entry.entity_idx != match.lane_idx)
+            second = best;
+        best = distance_sq;
+        match.lane_idx = entry.entity_idx;
+        match.segment = j;
+        match.segment_offset = offset;
+        match.speed = agent->vx * tx + agent->vy * ty;
+    }
+    if (best > 1.0f || second - best <= 0.25f || !(match.speed >= 0.0f)) {
+        match.lane_idx = -1;
+        return match;
+    }
+    const Entity *road = &env->entities[match.lane_idx];
+    match.progress = match.segment_offset;
+    for (int j = 0; j < match.segment; j++)
+        match.progress += hypotf(road->traj_x[j + 1] - road->traj_x[j], road->traj_y[j + 1] - road->traj_y[j]);
+    return match;
+}
+
+static void idm_consider_following_leaders(Drive *env, int ego_idx, const IDMFollowingMatch *matches,
+                                          const int *indices, int count, IDMLeader *best) {
+    const Entity *ego = &env->entities[ego_idx];
+    const IDMFollowingMatch *match = &matches[ego_idx];
+    float lookahead = clip(match->speed * IDM_LOOKAHEAD_TIME, IDM_MIN_LOOKAHEAD, IDM_MAX_LOOKAHEAD);
+    for (int i = 0; i < count; i++) {
+        int other_idx = indices[i];
+        const IDMFollowingMatch *other = &matches[other_idx];
+        if (other->lane_idx != match->lane_idx || other->progress <= match->progress)
+            continue;
+        float gap = other->progress - match->progress - 0.5f * (ego->length + env->entities[other_idx].length);
+        if (isfinite(gap) && gap <= lookahead)
+            idm_update_best_leader(best, other_idx, gap, other->speed);
+    }
+}
+
+static float idm_following_dx_limit(Drive *env, int ego_idx, const IDMFollowingMatch *matches) {
+    const Entity *ego = &env->entities[ego_idx];
+    const IDMFollowingMatch *match = &matches[ego_idx];
+    if (ego->controller != CONTROLLER_POLICY || match->lane_idx < 0 || !isfinite(ego->prev_action_dx))
+        return IDM_DX_INACTIVE;
+
+    IDMLeader leader = idm_no_leader();
+    idm_consider_following_leaders(env, ego_idx, matches, env->active_agent_indices, env->active_agent_count, &leader);
+    idm_consider_following_leaders(env, ego_idx, matches, env->static_agent_indices, env->static_agent_count, &leader);
+    if (!leader.has_leader)
+        return IDM_DX_INACTIVE;
+
+    // The fallback speed supplies the free-road term without imposing a lower speed limit.
+    float desired_speed = fmaxf(match->speed, IDM_DEFAULT_DESIRED_SPEED);
+    float acceleration = idm_acceleration_from_speeds(match->speed, desired_speed, leader);
+    float remaining = fmaxf(0.0f, match->speed + acceleration * env->dt) * env->dt;
+    const Entity *road = &env->entities[match->lane_idx];
+    float local_dx = 0.0f;
+    for (int j = match->segment; j + 1 < road->array_size && remaining > 0.0f; j++) {
+        float dx = road->traj_x[j + 1] - road->traj_x[j], dy = road->traj_y[j + 1] - road->traj_y[j];
+        float length = hypotf(dx, dy);
+        if (length <= 1e-3f)
+            continue;
+        float available = j == match->segment ? length - match->segment_offset : length;
+        float distance = fminf(remaining, available);
+        local_dx += distance * ((dx * ego->heading_x + dy * ego->heading_y) / length);
+        remaining -= distance;
+    }
+    if (remaining > 1e-3f || !isfinite(local_dx))
+        return IDM_DX_INACTIVE;
+
+    float max_change = A_LONG_MAX * env->dt * env->dt;
+    float upper = fminf(DELTA_MAX_DX, ego->prev_action_dx + max_change);
+    float lower = fmaxf(-DELTA_MAX_DX, ego->prev_action_dx - max_change);
+    float reference = fmaxf(0.0f, local_dx) + IDM_DX_TOLERANCE_M;
+    if (reference >= upper || lower > upper)
+        return IDM_DX_INACTIVE;
+    return clip(reference, lower, upper) / DELTA_MAX_DX;
+}
+
+// Called before stepping the simulator; one label per active action slot.
+static inline void idm_compute_following_dx_limits(Drive *env, float *limits) {
+    if (env->dynamics_model != DELTA_LOCAL || env->action_type != 1 || !isfinite(env->dt) || env->dt <= 0.0f) {
+        for (int i = 0; i < env->active_agent_count; i++)
+            limits[i] = IDM_DX_INACTIVE;
+        return;
+    }
+    IDMFollowingMatch matches[env->num_objects > 0 ? env->num_objects : 1];
+    for (int i = 0; i < env->active_agent_count; i++) {
+        int idx = env->active_agent_indices[i];
+        matches[idx] = idm_match_following_lane(env, idx);
+    }
+    for (int i = 0; i < env->static_agent_count; i++) {
+        int idx = env->static_agent_indices[i];
+        matches[idx] = idm_match_following_lane(env, idx);
+    }
+    for (int i = 0; i < env->active_agent_count; i++)
+        limits[i] = idm_following_dx_limit(env, env->active_agent_indices[i], matches);
 }
 
 static void move_idm(Drive *env, int agent_idx) {

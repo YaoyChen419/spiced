@@ -129,6 +129,7 @@ class Drive(pufferlib.PufferEnv):
         obs_partner_noise_pos=0.0,
         async_resets=True,
         capture_transitions=False,
+        capture_idm_dx=False,
     ):
         if ranked_tasks_path and not ranked_manifest:
             raise ValueError("ranked_tasks_path requires ranked_manifest")
@@ -146,6 +147,9 @@ class Drive(pufferlib.PufferEnv):
             self._ranked_maps = load_ranked_maps(ranked_manifest, ranked_tasks_path, num_maps)
             max_scene_actors = 0
         self.capture_transitions = capture_transitions
+        self.capture_idm_dx = bool(capture_transitions and capture_idm_dx)
+        if self.capture_idm_dx and not hasattr(binding, "set_idm_dx_buffer"):
+            raise pufferlib.APIUsageError("IDM label capture requires a rebuilt Drive binding")
         if capture_transitions:
             if not hasattr(binding, "set_transition_buffers"):
                 raise pufferlib.APIUsageError("Drive transition interface is missing; rebuild the extension")
@@ -337,6 +341,7 @@ class Drive(pufferlib.PufferEnv):
         )
         self.transition_terminals = np.zeros(self.num_agents, dtype=np.uint8) if capture_transitions else None
         self.transition_final_valid = np.zeros(self.num_agents, dtype=np.uint8) if capture_transitions else None
+        self.idm_dx_limits = np.empty(self.num_agents, dtype=np.float32) if self.capture_idm_dx else None
         self.env_ids = []
         for i in range(num_envs):
             cur = agent_offsets[i]
@@ -390,6 +395,8 @@ class Drive(pufferlib.PufferEnv):
                     env_id, self.transition_observations[cur:nxt],
                     self.transition_terminals[cur:nxt], self.transition_final_valid[cur:nxt],
                 )
+                if self.capture_idm_dx:
+                    binding.set_idm_dx_buffer(env_id, self.idm_dx_limits[cur:nxt])
             self.env_ids.append(env_id)
 
         # Approximation to check if we should ever resample or not
@@ -499,6 +506,8 @@ class Drive(pufferlib.PufferEnv):
                     env_id, self.transition_observations[cur:nxt],
                     self.transition_terminals[cur:nxt], self.transition_final_valid[cur:nxt],
                 )
+                if self.capture_idm_dx:
+                    binding.set_idm_dx_buffer(env_id, self.idm_dx_limits[cur:nxt])
             self.env_ids.append(env_id)
         self.c_envs = binding.vectorize(*self.env_ids)
         self._resample_count += 1
@@ -516,6 +525,8 @@ class Drive(pufferlib.PufferEnv):
             true_terminals = self.transition_terminals.copy()
             final_indices = np.flatnonzero(self.transition_final_valid)
             final_observations = self.transition_observations[final_indices].copy()
+            if self.capture_idm_dx:
+                idm_dx_limit = self.idm_dx_limits.copy()
 
         self.tick += 1
         info = []
@@ -541,13 +552,16 @@ class Drive(pufferlib.PufferEnv):
                 self.resample_maps()
 
         if self.capture_transitions:
-            info.append({"_spiced_transition": {
+            transition = {
                 "offset": 0, "count": self.num_agents,
                 "terminals": true_terminals,
                 "truncations": self.truncations.copy(),
                 "final_indices": final_indices,
                 "final_observations": final_observations,
-            }})
+            }
+            if self.capture_idm_dx:
+                transition["idm_dx_limit"] = idm_dx_limit
+            info.append({"_spiced_transition": transition})
         return (self.observations, self.rewards, self.terminals, self.truncations, info)
 
     def get_global_agent_state(self):

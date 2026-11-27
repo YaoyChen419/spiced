@@ -24,6 +24,7 @@ class DriveTransitions:
             raise pufferlib.APIUsageError("FastDSAC delta_local requires a float32 continuous action space of size 3")
         if not vecenv.driver_env.capture_transitions:
             raise pufferlib.APIUsageError("Drive transition side channel must be enabled")
+        self.capture_idm_dx = getattr(vecenv.driver_env, "capture_idm_dx", False)
         self.dead = np.zeros(self.num_agents, dtype=bool)
         self.pending = np.zeros(self.num_agents, dtype=bool)
         self.previous_obs = torch.zeros((self.num_agents, self.n_obs), device=device)
@@ -88,6 +89,7 @@ class DriveTransitions:
         final_valid = np.zeros(ids.size, dtype=bool)
         covered = np.zeros(ids.size, dtype=bool)
         next_observations = observations.clone()
+        idm_dx_limit = np.empty(ids.size, dtype=np.float32) if self.capture_idm_dx else None
         environment_infos = []
         for info in infos:
             transition = info.get("_spiced_transition") if isinstance(info, dict) else None
@@ -103,6 +105,11 @@ class DriveTransitions:
             if (metadata_rows < 0).any() or covered[metadata_rows].any():
                 raise pufferlib.APIUsageError("Transition metadata must belong to the returned worker IDs exactly once")
             covered[metadata_rows] = True
+            if idm_dx_limit is not None:
+                limits = np.asarray(transition.get("idm_dx_limit"))
+                if limits.shape != (count,) or limits.dtype != np.float32:
+                    raise pufferlib.APIUsageError("IDM limits differ from the declared agent count or dtype")
+                idm_dx_limit[metadata_rows] = limits
             terminal_flags = np.asarray(transition["terminals"], dtype=bool)
             truncation_flags = np.asarray(transition["truncations"], dtype=bool)
             if terminal_flags.shape != (count,) or truncation_flags.shape != (count,):
@@ -151,6 +158,8 @@ class DriveTransitions:
                 "truncations": torch.as_tensor((truncated & ~terminated)[order], device=self.device).long(),
             },
         }, batch_size=[order.size], device=self.device)
+        if idm_dx_limit is not None:
+            data["idm_dx_limit"] = torch.as_tensor(idm_dx_limit[order], device=self.device)
         self.pending[ids] = False
         self.last_environment_infos = environment_infos
         self.last_raw_rewards = rewards

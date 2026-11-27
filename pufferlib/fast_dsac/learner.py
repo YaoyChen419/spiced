@@ -46,6 +46,12 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             not args.td_only_updates_trunk and not args.joint_shared_update):
         raise ValueError("td_only_updates_trunk=False requires joint_shared_update")
     actor_updates_trunk = args.joint_shared_update and args.joint_shared_actor_grad
+    if not math.isfinite(args.idm_lambda) or args.idm_lambda < 0:
+        raise ValueError("idm_lambda must be finite and nonnegative")
+    use_idm = args.idm_lambda > 0
+    if use_idm and (not actor_updates_trunk or not recurrent or n_act != 3
+                    or anchor is not None or args.anchor_lambda != 0):
+        raise ValueError("IDM requires Mode B shared Drive-LSTM, continuous delta_local and no BC anchor")
     grad_log_interval = args.shared_grad_log_interval
     if type(grad_log_interval) is not int or grad_log_interval < 0:
         raise ValueError("shared_grad_log_interval must be a nonnegative integer")
@@ -249,16 +255,16 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         diagnostic_parameters = tuple(p for group in grad_groups.values() for p in group)
     grad_log_countdown = grad_log_interval
 
-    def measure_shared_gradients(td_loss, policy_loss, logs_dict, *, weighted_kl=None):
+    def measure_shared_gradients(td_loss, policy_loss, logs_dict, *, weighted_regularizer=None):
         # Diagnostic VJPs never accumulate into .grad; retain the graph for the real backward.
         td = torch.autograd.grad(scaler.scale(td_loss), diagnostic_parameters,
                                  retain_graph=True, materialize_grads=True)
         actor = torch.autograd.grad(scaler.scale(policy_loss), diagnostic_parameters,
                                     retain_graph=True, materialize_grads=True)
-        bc = None
-        if weighted_kl is not None:
-            bc = torch.autograd.grad(scaler.scale(weighted_kl), diagnostic_parameters,
-                                     retain_graph=True, materialize_grads=True)
+        regularizer = None
+        if weighted_regularizer is not None:
+            regularizer = torch.autograd.grad(scaler.scale(weighted_regularizer), diagnostic_parameters,
+                                              retain_graph=True, materialize_grads=True)
         scale = scaler.scale(torch.ones_like(td_loss.detach()))
         offset = 0
         for name, group in grad_groups.items():
@@ -272,9 +278,10 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             logs_dict[f"{prefix}_td_to_actor_norm"] = q_norm / a_norm.clamp_min(1e-12)
             logs_dict[f"{prefix}_cosine"] = ((q / q_norm.clamp_min(1e-12)) @
                                             (a / a_norm.clamp_min(1e-12))).clamp(-1, 1)
-            if bc is not None:
-                bc_norm = torch.cat([g.detach().flatten().float() for g in bc[offset:end]]).norm()
-                logs_dict[f"{prefix}_bc_weighted_norm"] = bc_norm / scale
+            if regularizer is not None:
+                reg_norm = torch.cat([g.detach().flatten().float() for g in regularizer[offset:end]]).norm()
+                name = "idm" if use_idm else "bc"
+                logs_dict[f"{prefix}_{name}_weighted_norm"] = reg_norm / scale
             offset = end
 
     def update_main(data, meanstd, logs_dict, history=None, return_td_errors=False, inputs=None, prepared=None,
@@ -419,11 +426,11 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             qf_loss = qf1_loss + qf2_loss
             total_loss = qf_loss
             if joint:
-                actor_loss, alpha_loss, weighted_kl = policy_losses(
+                actor_loss, alpha_loss, weighted_regularizer = policy_losses(
                     data, logs_dict, history, inputs, anchor_target=anchor_target, encoded=encoded)
                 total_loss = total_loss + (actor_loss + alpha_loss)
         if measure_gradients:
-            measure_shared_gradients(qf_loss, actor_loss, logs_dict, weighted_kl=weighted_kl)
+            measure_shared_gradients(qf_loss, actor_loss, logs_dict, weighted_regularizer=weighted_regularizer)
         if shared:
             clear_shared_phase()
         else:
@@ -521,24 +528,39 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             else:
                 qf_value = (qf1_value + qf2_value) / 2.0
             actor_loss = replay_mean(-qf_value + log_alpha.exp().detach() * new_log_prob, per_weights, learning_mask)
+            logs_dict["actor_loss"] = actor_loss.detach()
             alpha_loss = -log_alpha * replay_mean(new_log_prob.detach() + target_entropy, per_weights, learning_mask)
-            weighted_kl = None
+            weighted_regularizer = None
             if anchor_target is not None:
                 from .anchor import kl_anchor
                 with autocast(device_type=amp_device_type, enabled=False):
                     raw_kl = replay_mean(kl_anchor(parameters, anchor_target), per_weights, learning_mask)
                 logs_dict["anchor/base_actor_loss"] = actor_loss.detach()
                 logs_dict["anchor/raw_kl"] = raw_kl.detach()
-                weighted_kl = args.anchor_lambda * raw_kl
-                logs_dict["anchor/weighted_kl"] = weighted_kl.detach()
+                weighted_regularizer = args.anchor_lambda * raw_kl
+                logs_dict["anchor/weighted_kl"] = weighted_regularizer.detach()
                 logs_dict["anchor/lambda"] = raw_kl.new_tensor(args.anchor_lambda)
-                actor_loss = actor_loss + weighted_kl
+                actor_loss = actor_loss + weighted_regularizer
                 logs_dict["anchor/total_actor_loss"] = actor_loss.detach()
+            if use_idm:
+                mean_dx = parameters[0][inverse, 0].float()
+                upper = data["idm_dx_limit"].detach()
+                eligible = (upper >= -1.0) & (upper <= 1.0)
+                upper = torch.where(eligible, upper, 1.0)
+                excess = (mean_dx - upper).clamp_min(0.0)
+                penalty = nn.functional.smooth_l1_loss(excess, torch.zeros_like(excess),
+                                                       reduction="none", beta=0.01)
+                raw_idm = replay_mean(penalty, per_weights, learning_mask)
+                weighted_regularizer = args.idm_lambda * raw_idm
+                actor_loss = actor_loss + weighted_regularizer
+                logs_dict["idm/eligible_fraction"] = replay_mean(eligible.float(), mask=learning_mask)
+                logs_dict["idm/violation_fraction"] = replay_mean((excess > 0).float(), mask=learning_mask)
+                logs_dict["idm/raw_loss"] = raw_idm.detach()
+                logs_dict["idm/weighted_loss"] = weighted_regularizer.detach()
             entropy = replay_mean(-new_log_prob, mask=learning_mask)
-        logs_dict["actor_loss"] = (logs_dict["anchor/base_actor_loss"] if anchor_target is not None else actor_loss.detach())
         logs_dict["entropy"] = entropy.detach()
         logs_dict["alpha_loss"] = alpha_loss.detach()
-        return actor_loss, alpha_loss, weighted_kl
+        return actor_loss, alpha_loss, weighted_regularizer
 
     def step_policy(logs_dict):
         scaler.unscale_(actor_optimizer)

@@ -20,6 +20,7 @@ def history(observations, layouts):
 @torch.no_grad()
 def sample_dense(replay, learning_positions, beta):
     from .prioritized_replay import PrioritizedBatch
+    from .replay_adapter import IDM_DX_INACTIVE
     sample = replay.segments.sample(learning_positions, beta, defer_weight_check=True)
     length, device = replay.segments.length, replay.device
     count = sample.segment_ids.numel()
@@ -43,6 +44,8 @@ def sample_dense(replay, learning_positions, beta):
     for key, value in data.items(include_nested=True, leaves_only=True):
         valid = mask.flatten().reshape((-1,) + (1,) * (value.ndim - 1))
         data[key] = torch.where(valid, value, torch.zeros_like(value))
+    if replay.idm_dx_limit is not None:
+        data["idm_dx_limit"].masked_fill_(~mask.flatten(), IDM_DX_INACTIVE)
     raw = replay.observations[agents, slots]
     raw = torch.where(context[..., None], raw, torch.zeros_like(raw))
     current_layout = torch.arange(learning_positions, device=device).reshape(count, length)

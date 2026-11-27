@@ -19,7 +19,9 @@ case "$agent" in
       --fastdsac-timeout-bootstrap ppo_proxy --fastdsac-platform-rounding ceil
       --fastdsac.joint-shared-update True --fastdsac.joint-shared-actor-grad True
       --fastdsac.td-only-updates-trunk True --fastdsac.anchor-lambda 0
-      --fastdsac.shared-grad-log-interval 0 --train.train-interval-agent-steps 16384
+      --fastdsac.idm-lambda "${IDM_LAMBDA:-0}"
+      --fastdsac.shared-grad-log-interval "${SHARED_GRAD_LOG_INTERVAL:-0}"
+      --train.train-interval-agent-steps 16384
       --fastdsac.buffer-size 128 --fastdsac.batch-size 32768 --fastdsac.learning-starts 10
       --fastdsac.num-updates 2 --fastdsac.policy-frequency 2 --fastdsac.num-steps 1
       --fastdsac.gamma 0.99 --fastdsac.tau 0.1 --fastdsac.bias 0.1 --fastdsac.use-cdq True
@@ -58,6 +60,9 @@ case "$agent" in
 esac
 
 run="${agent}-enhanced2000-cap${cap}-200M-seed42-$(date +%Y%m%d-%H%M%S)"
+if [[ "$agent" == fastdsac && -n "${IDM_LAMBDA:-}" ]]; then
+  run="${run}-idm${IDM_LAMBDA}"
+fi
 common=(
   --agent "$agent"
   --env.map-dir "$maps" --env.num-maps 2000

@@ -539,6 +539,7 @@ struct Drive {
     unsigned char *truncations;
     // Optional Python-owned transition outputs; normal simulator buffers are untouched.
     float *transition_observations;
+    float *idm_dx_limits;
     unsigned char *transition_terminals;
     unsigned char *transition_final_valid;
     Log log;
@@ -1823,6 +1824,7 @@ void remove_bad_trajectories(Drive *env) {
 
 void init(Drive *env) {
     env->transition_observations = NULL;
+    env->idm_dx_limits = NULL;
     env->transition_terminals = NULL;
     env->transition_final_valid = NULL;
     env->human_agent_idx = 0;
@@ -2745,6 +2747,8 @@ static void move_agent_with_controller(Drive *env, int action_idx, int agent_idx
 }
 
 void c_step(Drive *env) {
+    if (env->idm_dx_limits)
+        idm_compute_following_dx_limits(env, env->idm_dx_limits);
     if (env->transition_terminals)
         memset(env->transition_terminals, 0, env->active_agent_count * sizeof(unsigned char));
     if (env->transition_final_valid)

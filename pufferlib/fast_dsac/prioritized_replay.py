@@ -106,6 +106,8 @@ class _PrioritizedSampling:
                      "truncations": self.truncations[agents, slots],
                      "effective_n_steps": torch.ones_like(dones)},
         }, batch_size=[agents.numel()], device=self.device)
+        if self.idm_dx_limit is not None:
+            data["idm_dx_limit"] = self.idm_dx_limit[agents, slots]
         if not isinstance(self, RecurrentReplay):
             data["next", "observations"] = self.next_observations[agents, slots]
         return data

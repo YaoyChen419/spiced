@@ -12,6 +12,9 @@ from tensordict import TensorDict
 
 from .utils import SimpleReplayBuffer
 
+# Matches the Drive C reference label outside the normalized action interval.
+IDM_DX_INACTIVE = 2.0
+
 
 class DriveReplay(SimpleReplayBuffer):
     def __init__(self, num_agents, buffer_size, n_obs, n_act, gamma, device, *, compact_successors=False):
@@ -25,6 +28,13 @@ class DriveReplay(SimpleReplayBuffer):
         self.last_sampled = 0
         self.worker_views = None
         self.is_worker_view = False
+        self.idm_dx_limit = None
+
+    def enable_idm_dx(self):
+        if self.ptr or self.worker_views is not None or self.is_worker_view:
+            raise ValueError("Enable IDM labels before partitioning an empty replay")
+        self.idm_dx_limit = torch.full((self.n_env, self.buffer_size), IDM_DX_INACTIVE,
+                                       dtype=torch.float32, device=self.device)
 
     def partition_workers(self, agents_per_worker):
         """Reuse native per-agent rings through worker-local views, without copies.
@@ -44,7 +54,7 @@ class DriveReplay(SimpleReplayBuffer):
                 setattr(self, name, value.expand(workers, -1).clone())
         self.worker_views = []
         raw_fields = ("observations", "actions", "rewards", "dones", "truncations", "next_observations", "valid",
-                      "latest_next_observations", "latest_slots")
+                      "latest_next_observations", "latest_slots", "idm_dx_limit")
         for worker in range(workers):
             view = copy.copy(self)
             view.worker_views = None
@@ -120,6 +130,8 @@ class DriveReplay(SimpleReplayBuffer):
     @torch.no_grad()
     def extend(self, data, valid):
         slot = self.ptr % self.buffer_size
+        if self.idm_dx_limit is not None:
+            self.idm_dx_limit[:, slot].copy_(data["idm_dx_limit"])
         super().extend(data)
         if self.next_observations is None:
             self.latest_next_observations.copy_(data["next"]["observations"])
@@ -169,6 +181,8 @@ class DriveReplay(SimpleReplayBuffer):
                 "effective_n_steps": effective_n_steps,
             },
         }, batch_size=[self.n_env * batch_size], device=self.device)
+        if self.idm_dx_limit is not None:
+            data["idm_dx_limit"] = torch.gather(self.idm_dx_limit, 1, indices).flatten()
         self.last_sampled = data.batch_size[0]
         valid = torch.gather(self.valid, 1, indices).reshape(self.n_env * batch_size)
         # No rejection-resampling, priorities, padding loss, or fixed-size refill.
