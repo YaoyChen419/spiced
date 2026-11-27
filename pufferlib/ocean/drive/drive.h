@@ -546,6 +546,13 @@ struct Drive {
     int num_agents;
     int active_agent_count;
     int *active_agent_indices;
+    const int *ranked_tasks;          // (Waymo track ID, takeover frame, goal frame)
+    int ranked_task_count;
+    const double *ranked_frame_times; // Recorded seconds relative to the first log frame
+    int ranked_frames;
+    int ranked_sdc_start;
+    int ranked_start[MAX_AGENTS];
+    unsigned char *ranked_masks;      // Puffer vector validity buffer for policy slots
     int action_type;
     int human_agent_idx;
     Entity *entities;
@@ -614,6 +621,8 @@ static void move_corridor_idm(Drive *env, int agent_idx);
 
 void add_log(Drive *env) {
     for (int i = 0; i < env->active_agent_count; i++) {
+        if (env->ranked_frames && env->logs[i].episode_length == 0)
+            continue;
         Entity *e = &env->entities[env->active_agent_indices[i]];
 
         env->log.goals_reached_this_episode += e->goals_reached_this_episode;
@@ -645,7 +654,8 @@ void add_log(Drive *env) {
         } else {
             // Agent timed out without reaching goal: compute from final position
             float unused_lateral = 0.0f, unused_long = 0.0f, unused_disp = 0.0f;
-            env->log.route_progress += compute_route_progress_and_errors(e, e->x, e->y, env->init_steps, env->timestep,
+            int start = env->ranked_frames ? env->ranked_start[i] : env->init_steps;
+            env->log.route_progress += compute_route_progress_and_errors(e, e->x, e->y, start, env->timestep,
                                                                          &unused_lateral, &unused_long, &unused_disp);
         }
 
@@ -1578,7 +1588,61 @@ static int resolve_agent_controller(Drive *env, int agent_idx, int is_active, in
     return requested_controller;
 }
 
+static void add_ranked_agent(Drive *env, int index, int start) {
+    int slot = env->active_agent_count++;
+    env->active_agent_indices[slot] = index;
+    env->ranked_start[slot] = start;
+    env->entities[index].active_agent = 1;
+    env->entities[index].controller = CONTROLLER_POLICY;
+}
+
+static void set_ranked_agents(Drive *env) {
+    int limit = MIN(MIN(env->num_agents ? env->num_agents : MAX_AGENTS, MAX_AGENTS),
+                    env->max_controlled_agents);
+    env->active_agent_indices = malloc((size_t)limit * sizeof(int));
+    env->static_agent_indices = malloc((size_t)env->num_objects * sizeof(int));
+    env->expert_static_agent_indices = malloc((size_t)env->num_objects * sizeof(int));
+    if (!env->active_agent_indices || !env->static_agent_indices || !env->expert_static_agent_indices)
+        abort();
+    env->active_agent_count = env->static_agent_count = env->expert_static_agent_count = 0;
+    env->num_actors = env->num_objects;
+    for (int i = 0; i < env->num_objects; i++)
+        env->entities[i].active_agent = 0;
+
+    int sdc = env->sdc_track_index;
+    add_ranked_agent(env, sdc, env->ranked_sdc_start);
+    for (int i = 0; i < env->ranked_task_count && env->active_agent_count < limit; i++) {
+        const int *task = env->ranked_tasks + 3*i;
+        for (int index = 0; index < env->num_objects; index++) {
+            Entity *entity = &env->entities[index];
+            if (entity->id == task[0] && !entity->active_agent) {
+                add_ranked_agent(env, index, task[1]);
+                break;
+            }
+        }
+    }
+    // Fill remaining policy slots with the original vehicle eligibility rules.
+    for (int i = 0; i < env->num_objects && env->active_agent_count < limit; i++) {
+        Entity *entity = &env->entities[i];
+        if (!entity->active_agent && entity->type == VEHICLE && entity->traj_valid[0] &&
+                should_control_agent(env, i, limit))
+            add_ranked_agent(env, i, 0);
+    }
+    for (int i = 0; i < env->num_objects; i++) {
+        Entity *entity = &env->entities[i];
+        if (entity->active_agent)
+            continue;
+        entity->controller = CONTROLLER_REPLAY;
+        env->static_agent_indices[env->static_agent_count++] = i;
+        env->expert_static_agent_indices[env->expert_static_agent_count++] = i;
+    }
+}
+
 void set_active_agents(Drive *env) {
+    if (env->ranked_frames) {
+        set_ranked_agents(env);
+        return;
+    }
 
     // Initialize
     env->active_agent_count = 0;        // Policy-controlled agents
@@ -1766,7 +1830,8 @@ void init(Drive *env) {
     env->idm_map = NULL;
     env->idm_agent_states = NULL;
     init_action_space();
-    env->entities = load_map_binary(env->map_name, env);
+    if (!env->entities)
+        env->entities = load_map_binary(env->map_name, env);
     set_means(env);
     init_grid_map(env);
     env->grid_map->vision_range = 21; // TODO: Why is this hardcoded?
@@ -1805,6 +1870,7 @@ void c_close(Drive *env) {
     }
     free(env->entities);
     free(env->active_agent_indices);
+    free((void *)env->ranked_frame_times);
     free(env->logs);
     // GridMap cleanup
     int grid_cell_count = env->grid_map->grid_cols * env->grid_map->grid_rows;
@@ -1987,7 +2053,7 @@ void move_dynamics(Drive *env, int action_idx, int agent_idx) {
         // prev_action_* stores the previously-executed (post-constraint) values.
 
         // A. Longitudinal acceleration bound.
-        //    Implied previous speed = prev_action_dx / dt. Limit change to ±A_LONG_MAX*dt.
+        //    Limit the speed change to ±A_LONG_MAX*dt.
         {
             float prev_speed = agent->prev_action_dx / env->dt;
             float speed_lo = prev_speed - A_LONG_MAX * env->dt;
@@ -2187,7 +2253,7 @@ void c_get_global_agent_state(Drive *env, float *x_out, float *y_out, float *z_o
 
 void c_get_global_ground_truth_trajectories(Drive *env, float *x_out, float *y_out, float *z_out, float *heading_out,
                                             int *valid_out, int *id_out, bool *is_vehicle_out,
-                                            bool *is_track_to_predict_out, char *scenario_id_out) {
+                                            bool *is_track_to_predict_out, char *scenario_id_out, int stride) {
     for (int i = 0; i < env->active_agent_count; i++) {
         int agent_idx = env->active_agent_indices[i];
         Entity *agent = &env->entities[agent_idx];
@@ -2198,8 +2264,9 @@ void c_get_global_ground_truth_trajectories(Drive *env, float *x_out, float *y_o
         // The scenario_id is an array of 16 char
         memcpy(scenario_id_out + (i * 16), env->scenario_id, 16);
 
-        for (int t = env->init_steps; t < agent->array_size; t++) {
-            int out_idx = i * (agent->array_size - env->init_steps) + (t - env->init_steps);
+        int stop = MIN(agent->array_size, env->init_steps + stride);
+        for (int t = env->init_steps; t < stop; t++) {
+            int out_idx = i * stride + (t - env->init_steps);
             // Add world means back to get original world coordinates
             x_out[out_idx] = agent->traj_x[t] + env->world_mean_x;
             y_out[out_idx] = agent->traj_y[t] + env->world_mean_y;
@@ -2264,6 +2331,8 @@ void compute_observations(Drive *env) {
     PartnerCandidate visible[actor_count > 0 ? actor_count : 1];
     for (int i = 0; i < env->active_agent_count; i++) {
         float *obs = &observations[i][0];
+        if (env->ranked_frames && env->timestep < env->ranked_start[i])
+            continue;
         Entity *ego_entity = &env->entities[env->active_agent_indices[i]];
         if (ego_entity->type > 3)
             break;
@@ -2518,6 +2587,11 @@ void c_reset(Drive *env) {
     for (int x = 0; x < env->active_agent_count; x++) {
         env->logs[x] = (Log){0};
         int agent_idx = env->active_agent_indices[x];
+        bool present = !env->ranked_frames || env->ranked_start[x] <= env->timestep;
+        if (env->ranked_masks)
+            env->ranked_masks[x] = present;
+        if (!present)
+            env->entities[agent_idx].x = env->entities[agent_idx].y = INVALID_POSITION;
         env->entities[agent_idx].failure_before_goal = 0;
         env->entities[agent_idx].goals_reached_this_episode = 0.0f;
         env->entities[agent_idx].goals_sampled_this_episode = 1.0f;
@@ -2564,7 +2638,8 @@ void c_reset(Drive *env) {
             env->entities[agent_idx].reward_offroad_cond = env->reward_offroad_collision + u * range;
             env->entities[agent_idx].reward_goal_cond = env->reward_goal;
         }
-        compute_agent_metrics(env, agent_idx);
+        if (present)
+            compute_agent_metrics(env, agent_idx);
     }
     compute_observations(env);
 }
@@ -2711,8 +2786,23 @@ void c_step(Drive *env) {
     // Process actions for all active agents
     for (int i = 0; i < env->active_agent_count; i++) {
         env->logs[i].score = 0.0f;
-        env->logs[i].episode_length += 1;
         int agent_idx = env->active_agent_indices[i];
+        if (env->ranked_frames && env->timestep <= env->ranked_start[i]) {
+            if (env->timestep == env->ranked_start[i]) {
+                move_expert(env, env->actions, agent_idx);
+                Entity *agent = &env->entities[agent_idx];
+                agent->prev_action_dx = (agent->vx * agent->heading_x + agent->vy * agent->heading_y) * env->dt;
+                agent->init_x = agent->x;
+                agent->init_y = agent->y;
+                agent->init_heading_x = agent->heading_x;
+                agent->init_heading_y = agent->heading_y;
+                agent->init_dist_to_goal = relative_distance_2d(
+                    agent->x, agent->y, agent->goal_position_x, agent->goal_position_y);
+                env->ranked_masks[i] = 1;
+            }
+            continue;
+        }
+        env->logs[i].episode_length += 1;
 
         if (env->entities[agent_idx].removed)
             continue;
@@ -2738,7 +2828,7 @@ void c_step(Drive *env) {
         env->entities[agent_idx].offroad_state = 0;
         env->entities[agent_idx].rear_collision_state = 0;
 
-        if (agent_is_done)
+        if (agent_is_done || (env->ranked_frames && env->timestep <= env->ranked_start[i]))
             continue;
 
         compute_agent_metrics(env, agent_idx);
@@ -2806,8 +2896,9 @@ void c_step(Drive *env) {
         if (!agent_is_done && !env->entities[agent_idx].removed) {
 
             float lateral_err = 0.0f, long_err = 0.0f, disp_err = 0.0f;
+            int start = env->ranked_frames ? env->ranked_start[i] : env->init_steps;
             compute_route_progress_and_errors(&env->entities[agent_idx], env->entities[agent_idx].x,
-                                              env->entities[agent_idx].y, env->init_steps, env->timestep, &lateral_err,
+                                              env->entities[agent_idx].y, start, env->timestep, &lateral_err,
                                               &long_err, &disp_err);
             env->logs[i].lateral_error_avg += lateral_err;
             env->logs[i].longitudinal_error_avg += fabsf(long_err);
@@ -2882,7 +2973,10 @@ void c_step(Drive *env) {
             env->observations = env->transition_observations;
             compute_observations(env);
             env->observations = regular_observations;
-            memset(env->transition_final_valid, 1, env->active_agent_count * sizeof(unsigned char));
+            if (env->ranked_masks)
+                memcpy(env->transition_final_valid, env->ranked_masks, env->active_agent_count);
+            else
+                memset(env->transition_final_valid, 1, env->active_agent_count * sizeof(unsigned char));
         }
         add_log(env);
         if (env->async_resets) {
@@ -3899,10 +3993,8 @@ void draw_scene(Drive *env, Client *client, int mode, int obs_only, int lasers, 
             for (int j = 0; j < env->active_agent_count; j++) {
                 if (env->active_agent_indices[j] == i) {
                     agent_index = j;
-                    if (!env->entities[agent_index].removed) {
-                        is_active_agent = true;
-                        break;
-                    }
+                    is_active_agent = !env->entities[i].removed;
+                    break;
                 }
             }
 
@@ -4126,8 +4218,13 @@ void draw_scene(Drive *env, Client *client, int mode, int obs_only, int lasers, 
                 client->camera.target = client->default_camera_target;
                 client->camera.up = (Vector3){0, 0, 1};
             }
-            // Draw goal position for active agents
-            if (!is_active_agent || env->entities[i].valid == 0) {
+            if (!is_active_agent) {
+                continue;
+            }
+            // Ranked vehicles can enter after the frame used to initialize Entity.valid.
+            bool present = env->ranked_frames ? env->timestep >= env->ranked_start[agent_index]
+                                              : env->entities[i].valid != 0;
+            if (!present) {
                 continue;
             }
             if (!IsKeyDown(KEY_LEFT_CONTROL) && obs_only == 0 && env->control_mode != CONTROL_REPLAY_LOGS &&

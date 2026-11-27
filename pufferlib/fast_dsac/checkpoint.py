@@ -166,7 +166,8 @@ def restore_checkpoint(checkpoint, learner, config, env, mode):
     keys -= {"anchor_path", "anchor_lambda"}
     # Missing fields preserve the update behavior of older checkpoints.
     saved = {"joint_shared_update": False, "joint_shared_actor_grad": True,
-             "td_only_updates_trunk": True, "alpha_lr_anneal_steps": 0, **saved}
+             "td_only_updates_trunk": True, "alpha_lr_anneal_steps": 0,
+             "target_q_sample_utd": 0.0, **saved}
     mismatches = [key for key in sorted(keys) if current[key] != saved[key]]
     if mismatches:
         raise ValueError(f"Checkpoint configuration differs: {mismatches}")
@@ -179,7 +180,12 @@ def restore_checkpoint(checkpoint, learner, config, env, mode):
         return 0, {}
     if mode != "resume":
         raise ValueError("Load mode must be weights or resume")
-    if not 0 <= checkpoint["next_step"] < learner.args.total_timesteps:
+    projection = config.get("fastdsac_platform_projection", {})
+    budget = projection["values"].get("train.total_timesteps") if projection.get("ranked_agent_clock") else None
+    if budget is not None:
+        if not 0 <= checkpoint["counters"].get("agent_steps", -1) < budget:
+            raise ValueError("Checkpoint has no remaining valid agent steps in this budget")
+    elif not 0 <= checkpoint["next_step"] < learner.args.total_timesteps:
         raise ValueError("Checkpoint has no remaining native vector iterations in this budget")
     for name in modules:
         getattr(learner, name).load_state_dict(checkpoint["modules"][name], strict=True)

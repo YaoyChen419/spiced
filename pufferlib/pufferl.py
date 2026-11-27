@@ -127,6 +127,8 @@ class PuffeRL:
         # Tracks which agents have hit a terminal and should be ignored until world reset
         self.agent_dead = torch.zeros(total_agents, device=device, dtype=torch.bool)
         self.masks = torch.ones(segments, rollout_horizon, device=device)
+        ranked_drive = getattr(getattr(vecenv, "driver_env", None), "_ranked_maps", None) is not None
+        self.ranked_previous_action_valid = torch.zeros_like(self.agent_dead) if ranked_drive else None
 
         # LSTM
         if config["use_rnn"]:
@@ -261,6 +263,7 @@ class PuffeRL:
 
         config = self.config
         device = config["device"]
+        ranked_drive = self.ranked_previous_action_valid is not None
 
         if config["use_rnn"]:
             for k in self.lstm_h:
@@ -326,6 +329,10 @@ class PuffeRL:
                 truncation_flag = t > 0  # world-level reset
 
                 valid = (~self.agent_dead[env_id]).float()
+                if ranked_drive:
+                    present = torch.as_tensor(mask, device=device, dtype=torch.bool)
+                    observation_valid = present & (~self.agent_dead[env_id] | truncation_flag)
+                    valid = observation_valid.float()
                 self.masks[batch_rows, l] = valid
 
                 # Mark agents dead for all future timesteps in this segment
@@ -341,6 +348,10 @@ class PuffeRL:
                 if l > 0:
                     trunc_mask = (t > 0) & (d == 0)
                     r = r + trunc_mask.to(r.dtype) * config["gamma"] * self.values[batch_rows, l - 1]
+                if ranked_drive:
+                    # The reward arrives from the last action; the observation may already be reset.
+                    r = torch.where(self.ranked_previous_action_valid[env_id], r, 0.0)
+                    self.ranked_previous_action_valid[env_id] = observation_valid & ~terminal_flag
                 self.rewards[batch_rows, l] = r
                 self.terminals[batch_rows, l] = done_mask.float()
                 self.truncations[batch_rows, l] = t.float()
@@ -386,8 +397,9 @@ class PuffeRL:
             )
 
         # --- Apply post-terminal mask to buffers before training ---
-        # Zero rewards and values for invalid (post-terminal) timesteps
-        self.rewards *= self.masks
+        # Ranked rewards were already masked on receipt using the previous action.
+        if not ranked_drive:
+            self.rewards *= self.masks
         self.values *= self.masks
         # Force dones=1 for invalid timesteps so advantage propagation is cut
         self.terminals[self.masks == 0] = 1.0

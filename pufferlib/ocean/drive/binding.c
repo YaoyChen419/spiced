@@ -4,8 +4,32 @@
 #define MY_SHARED
 #define MY_PUT
 static PyObject *set_transition_buffers(PyObject *self, PyObject *args);
-#define MY_METHODS {"set_transition_buffers", set_transition_buffers, METH_VARARGS, "Attach optional transition outputs"}
+static PyObject *ranked_scene_info(PyObject *self, PyObject *args);
+static PyObject *collect_ranked_sdc_il(PyObject *self, PyObject *args);
+static PyObject *ranked_map_version(PyObject *self, PyObject *unused) {
+    return PyLong_FromLong(2);
+}
+#define MY_METHODS {"set_transition_buffers", set_transition_buffers, METH_VARARGS, "Attach optional transition outputs"}, \
+                   {"ranked_map_version", ranked_map_version, METH_NOARGS, "Ranked map interface version"}, \
+                   {"ranked_scene_info", ranked_scene_info, METH_VARARGS, "Read ranked arena counts and timing"}, \
+                   {"collect_ranked_sdc_il", collect_ranked_sdc_il, METH_VARARGS, "Collect offline ranked SDC data"}
 #include "../env_binding.h"
+#include "ranked_il.h"
+
+static PyObject *ranked_scene_info(PyObject *self, PyObject *args) {
+    if (PyTuple_GET_SIZE(args) != 1) {
+        PyErr_SetString(PyExc_TypeError, "ranked_scene_info expects one environment handle");
+        return NULL;
+    }
+    Drive *env = unpack_env(args);
+    if (!env)
+        return NULL;
+    double logged_time = env->ranked_frames ? env->ranked_frame_times[env->timestep] : 0.0;
+    return Py_BuildValue("{s:i,s:i,s:i,s:i,s:i,s:f,s:d}",
+                        "actors", env->num_actors, "policy_slots", env->active_agent_count,
+                        "replay", env->expert_static_agent_count, "frames", env->ranked_frames,
+                        "frame", env->timestep, "dt", env->dt, "logged_time_s", logged_time);
+}
 
 static PyObject *set_transition_buffers(PyObject *self, PyObject *args) {
     if (PyTuple_Size(args) != 4) {
@@ -106,6 +130,74 @@ static int my_put(Env *env, PyObject *args, PyObject *kwargs) {
     return 0;
 }
 
+static int configure_ranked_map(Drive *env, PyObject *maps, int map_id) {
+    if (!maps || maps == Py_None)
+        return 0;
+    PyObject *row = PyTuple_GetItem(maps, map_id);
+    if (!row)
+        return -1;
+    if (!PyTuple_Check(row) || PyTuple_GET_SIZE(row) != 5) {
+        PyErr_SetString(PyExc_ValueError, "Invalid ranked map entry");
+        return -1;
+    }
+    const char *scenario_id = PyBytes_AsString(PyTuple_GetItem(row, 0));
+    long sdc_id = PyLong_AsLong(PyTuple_GetItem(row, 1));
+    long sdc_start = PyLong_AsLong(PyTuple_GetItem(row, 2));
+    PyArrayObject *tasks = (PyArrayObject *)PyTuple_GetItem(row, 3);
+    PyArrayObject *times = (PyArrayObject *)PyTuple_GetItem(row, 4);
+    if (PyErr_Occurred())
+        return -1;
+    if (PyBytes_Size(PyTuple_GetItem(row, 0)) != 16 ||
+            !PyArray_Check(tasks) || !PyArray_ISCARRAY_RO(tasks) || PyArray_TYPE(tasks) != NPY_INT32 ||
+            PyArray_NDIM(tasks) != 2 || PyArray_DIM(tasks, 1) != 3 ||
+            !PyArray_Check(times) || !PyArray_ISCARRAY_RO(times) || PyArray_TYPE(times) != NPY_FLOAT64 ||
+            PyArray_NDIM(times) != 1 || PyArray_DIM(times, 0) < 2) {
+        PyErr_SetString(PyExc_ValueError, "Invalid ranked track or timing buffer");
+        return -1;
+    }
+    int frames = (int)PyArray_DIM(times, 0);
+    int sdc = env->sdc_track_index;
+    if (!env->entities || sdc < 0 || sdc >= env->num_objects ||
+            memcmp(scenario_id, env->scenario_id, sizeof(env->scenario_id)) != 0 ||
+            env->entities[sdc].id != sdc_id || env->entities[sdc].type != VEHICLE ||
+            sdc_start < 0 || sdc_start >= frames - 1 ||
+            env->entities[sdc].array_size != frames || !env->entities[sdc].traj_valid[sdc_start]) {
+        PyErr_Format(PyExc_ValueError, "Ranked manifest and BIN disagree for map %d (scenario or SDC)", map_id);
+        return -1;
+    }
+    const int *data = PyArray_DATA(tasks);
+    int count = (int)PyArray_DIM(tasks, 0);
+    for (int i = 0; i < count; i++) {
+        const int *task = data + 3*i;
+        int j = 0;
+        while (j < env->num_objects && env->entities[j].id != task[0])
+            j++;
+        if (j == env->num_objects || env->entities[j].type != VEHICLE ||
+                env->entities[j].array_size != frames || task[1] < 0 ||
+                task[1] >= task[2] || task[2] >= frames || !env->entities[j].traj_valid[task[1]]) {
+            PyErr_Format(PyExc_ValueError, "Ranked manifest and BIN disagree for map %d, track %d", map_id, task[0]);
+            return -1;
+        }
+    }
+    env->ranked_frames = frames;
+    env->ranked_sdc_start = (int)sdc_start;
+    env->ranked_frame_times = PyArray_DATA(times);
+    env->ranked_tasks = data;
+    env->ranked_task_count = count;
+    env->max_scene_actors = FULL_SCENE_REPLAY;
+    env->episode_length = frames;
+    return 0;
+}
+
+static void free_ranked_load(Drive *env) {
+    if (env->entities) {
+        for (int i = 0; i < env->num_entities; i++)
+            free_entity(&env->entities[i]);
+        free(env->entities);
+    }
+    free(env->tracks_to_predict_indices);
+}
+
 static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
     // This function samples maps until we have enough agents to fill the batch.
     // It returns a tuple of (agent_offsets, map_ids, env_count).
@@ -122,6 +214,7 @@ static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
     float goal_target_distance = unpack(kwargs, "goal_target_distance");
     int max_controlled_agents = unpack(kwargs, "max_controlled_agents");
     int max_scene_actors = unpack(kwargs, "max_scene_actors");
+    PyObject *ranked_maps = PyDict_GetItemString(kwargs, "ranked_maps");
 
     // Deterministic map sampling
     int seed = unpack(kwargs, "seed");
@@ -160,6 +253,13 @@ static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
         env->max_scene_actors = max_scene_actors == 0 ? FULL_SCENE_REPLAY : max_scene_actors;
         snprintf(map_file, sizeof(map_file), "%s/map_%03d.bin", map_dir, map_id);
         env->entities = load_map_binary(map_file, env);
+        if (configure_ranked_map(env, ranked_maps, map_id) < 0) {
+            free_ranked_load(env);
+            free(env);
+            Py_DECREF(agent_offsets);
+            Py_DECREF(map_ids);
+            return NULL;
+        }
 
         // Count the number of controllable agents in map
         set_active_agents(env);
@@ -243,10 +343,12 @@ static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
     if (ini_parse(env->ini_file, handler, &conf) < 0) {
         printf("Error while loading %s", env->ini_file);
     }
-    if (kwargs && PyDict_GetItemString(kwargs, "episode_length")) {
+    PyObject *ranked_maps = PyDict_GetItemString(kwargs, "ranked_maps");
+    bool ranked = ranked_maps && ranked_maps != Py_None;
+    if (!ranked && kwargs && PyDict_GetItemString(kwargs, "episode_length")) {
         conf.episode_length = (int)unpack(kwargs, "episode_length");
     }
-    if (conf.episode_length <= 0) {
+    if (!ranked && conf.episode_length <= 0) {
         PyErr_SetString(PyExc_ValueError, "episode_length must be > 0 (set in INI or kwargs)");
         return -1;
     }
@@ -332,7 +434,33 @@ static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
     env->init_steps = init_steps;
     env->timestep = init_steps;
     env->async_resets = conf.async_resets;
+    if (ranked) {
+        PyObject *mask = PyDict_GetItemString(kwargs, "ranked_mask");
+        if (!mask || !PyArray_Check(mask) ||
+                !PyArray_ISCARRAY((PyArrayObject *)mask) ||
+                PyArray_TYPE((PyArrayObject *)mask) != NPY_BOOL ||
+                PyArray_SIZE((PyArrayObject *)mask) != max_agents) {
+            PyErr_SetString(PyExc_ValueError, "Ranked Drive requires a contiguous bool mask for every policy slot");
+            return -1;
+        }
+        env->ranked_masks = PyArray_DATA((PyArrayObject *)mask);
+        env->entities = load_map_binary(map_file, env);
+        if (configure_ranked_map(env, ranked_maps, map_id) < 0) {
+            free_ranked_load(env);
+            return -1;
+        }
+        size_t time_bytes = (size_t)env->ranked_frames * sizeof(double);
+        double *owned_times = malloc(time_bytes);
+        if (!owned_times) {
+            free_ranked_load(env);
+            PyErr_NoMemory();
+            return -1;
+        }
+        memcpy(owned_times, env->ranked_frame_times, time_bytes);
+        env->ranked_frame_times = owned_times;
+    }
     init(env);
+    env->ranked_tasks = NULL;
     return 0;
 }
 

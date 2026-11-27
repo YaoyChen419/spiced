@@ -22,10 +22,12 @@ class BCPolicy(nn.Module):
         hidden_size,
         output_sizes,
         action_type="discrete",
+        mask_partner_padding=False,
     ):
         super().__init__()
 
         self.action_type = action_type
+        self.mask_partner_padding = mask_partner_padding
         self.log_std_min = -5.0
         self.log_std_max = 0.4
         self.num_heads = 3 if action_type == "continuous" else len(output_sizes)
@@ -88,7 +90,13 @@ class BCPolicy(nn.Module):
         road_objects = torch.cat([road_continuous, road_onehot], dim=2)
 
         ego_features = self.ego_encoder(ego_obs)
-        partner_features, _ = self.partner_encoder(partner_objects).max(dim=1)
+        partner_embeddings = self.partner_encoder(partner_objects)
+        if getattr(self, "mask_partner_padding", False):
+            valid = partner_objects.ne(0).any(dim=-1, keepdim=True)
+            partner_embeddings = partner_embeddings.masked_fill(~valid, torch.finfo(partner_embeddings.dtype).min)
+            partner_features = partner_embeddings.max(dim=1).values.masked_fill(~valid.any(dim=1), 0)
+        else:
+            partner_features = partner_embeddings.max(dim=1).values
         road_features, _ = self.road_encoder(road_objects).max(dim=1)
 
         concat_features = torch.cat([ego_features, road_features, partner_features], dim=1)
@@ -160,6 +168,7 @@ def save_checkpoint(path: str, policy: BCPolicy, metrics: dict):
         checkpoint["log_std_bounds"] = [policy.log_std_min, policy.log_std_max]
         checkpoint["expert_action_clipped"] = True
         checkpoint["valid_transition_pairs"] = True
+        checkpoint["mask_partner_padding"] = getattr(policy, "mask_partner_padding", False)
     torch.save(checkpoint, path)
 
 
@@ -195,6 +204,7 @@ def load_bc_policy(
 
     if raw.get("action_type", "discrete") != action_type:
         raise ValueError("BC checkpoint action_type differs from requested policy")
+    mask_partner_padding = False
     if action_type == "continuous":
         if raw.get("action_schema") != "delta_local_normalized_3.5_0.1_pi_over_6":
             raise ValueError("BC anchor requires normalized continuous delta_local actions")
@@ -204,6 +214,9 @@ def load_bc_policy(
             raise ValueError("Invalid BC checkpoint log_std_bounds")
         if obs_dim != ego_dim + max_partner_objects * partner_features + max_road_objects * road_features:
             raise ValueError("BC observation layout differs from environment dimensions")
+        mask_partner_padding = raw.get("mask_partner_padding", False)
+        if type(mask_partner_padding) is not bool:
+            raise ValueError("Invalid BC checkpoint mask_partner_padding flag")
 
     policy = BCPolicy(
         obs_dim=obs_dim,
@@ -216,6 +229,7 @@ def load_bc_policy(
         hidden_size=hidden_size,
         output_sizes=output_sizes,
         action_type=action_type,
+        mask_partner_padding=mask_partner_padding,
     ).to(device)
 
     if action_type == "continuous":

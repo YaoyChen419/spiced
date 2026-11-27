@@ -129,6 +129,8 @@ def project_native(overrides, config):
     if conflicts:
         raise ValueError(f"Platform and native inline controls overlap: {sorted(conflicts)}")
     projected.update(assignments)
+    ranked = bool(config.get("env", {}).get("ranked_manifest"))
+    agent_clock = ranked and bool(DEFERRED & values.keys())
     rounding = config.get("fastdsac_platform_rounding")
     if rounding is None:
         rounding = ("exact" if config.get("fastdsac_config") else
@@ -138,7 +140,8 @@ def project_native(overrides, config):
     return projected, {"source": "explicit controls (overlaps rejected); native inline > external JSON or project INI > native defaults",
                        "values": values, "native_assignments": assignments,
                        "rounding": rounding,
-                       "requires_full_masks": ("train.total_timesteps" in values
+                       "ranked_agent_clock": agent_clock,
+                       "requires_full_masks": not ranked and ("train.total_timesteps" in values
                            or any(values.get(key, 0) > 0 for key in ("train.checkpoint_interval", "eval.eval_interval")))}
 
 
@@ -150,12 +153,15 @@ def resolve_vector_units(args, config, num_agents):
     def vectors(slots, key):
         count, remainder = divmod(slots, num_agents)
         if remainder:
-            if spec.get("rounding", "exact") == "exact":
+            if not spec.get("ranked_agent_clock") and spec.get("rounding", "exact") == "exact":
                 raise ValueError(f"{key} must map exactly to complete {num_agents}-agent vector steps")
             count += 1
-        rounded[key] = {"requested_agent_steps": slots,
-                        "scheduled_agent_steps": count * num_agents,
-                        "overshoot_agent_steps": count * num_agents - slots}
+        if spec.get("ranked_agent_clock"):
+            rounded[key] = {"requested_agent_steps": slots, "nominal_full_mask_vector_steps": count}
+        else:
+            rounded[key] = {"requested_agent_steps": slots,
+                            "scheduled_agent_steps": count * num_agents,
+                            "overshoot_agent_steps": count * num_agents - slots}
         return count
     if "train.total_timesteps" in values:
         resolved["total_timesteps"] = vectors(values["train.total_timesteps"], "train.total_timesteps")
@@ -173,7 +179,10 @@ def resolve_vector_units(args, config, num_agents):
     spec["resolved_vector_values"] = resolved
     spec["agent_unit_resolution"] = rounded
     spec["actual_num_agents"] = num_agents
-    spec["period_unit"] = "platform rollout slot budget (train.batch_size), not gradient updates"
+    if spec.get("ranked_agent_clock"):
+        spec["period_unit"] = "valid received agent steps; platform intervals multiply train.batch_size"
+    else:
+        spec["period_unit"] = "platform rollout slot budget (train.batch_size), not gradient updates"
 
 
 FIELDS = {"prioritized_replay", "per_alpha", "per_beta0", "per_beta_enabled",
@@ -182,6 +191,16 @@ SEMANTICS = {"sampling": "global_segments_with_replacement_v1",
              "priority": "sum_valid_twin_mean_abs_td_eps_alpha_amax_new_v1",
              "importance": "raw_is_q_actor_alpha_valid_position_mean_v1",
              "beta_progress": "received_agent_slots_over_total_vector_iterations_times_agents"}
+
+
+def replay_clock(spec, config):
+    if not spec["prioritized_replay"]:
+        return spec
+    projection = config.get("fastdsac_platform_projection", {})
+    ranked_budget = (projection.get("ranked_agent_clock")
+                     and "train.total_timesteps" in projection.get("values", {}))
+    return {**spec, "beta_progress": ("valid_agent_steps_over_agent_budget_v1" if ranked_budget
+                                      else SEMANTICS["beta_progress"])}
 
 
 def replay_spec(settings):
@@ -216,7 +235,8 @@ def checkpoint_replay_spec(checkpoint):
     saved = checkpoint.get("replay_spec")
     if not isinstance(saved, dict):
         raise ValueError("Checkpoint is missing replay semantics")
-    expected = replay_spec({key: value for key, value in saved.items() if key in FIELDS})
+    expected = replay_clock(replay_spec({key: value for key, value in saved.items() if key in FIELDS}),
+                            checkpoint["full_args"])
     if saved != expected or checkpoint["full_args"].get("fastdsac_replay_spec") != expected:
         raise ValueError("Checkpoint replay metadata is inconsistent")
     if expected["prioritized_replay"]:
@@ -246,6 +266,7 @@ def configuration(config, checkpoint):
         if inline.get("prioritized_replay") is False and set(inline) == {"prioritized_replay"}:
             settings = {"prioritized_replay": False}
         spec = replay_spec(settings)
+    spec = replay_clock(spec, config)
     if checkpoint is not None and config.get("fastdsac_load_mode", "weights") == "resume" and spec != saved:
         raise ValueError("PER settings differ from checkpoint; use weights for a new experiment")
     return spec

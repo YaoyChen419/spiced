@@ -14,6 +14,7 @@ class DriveTransitions:
         self.num_agents = vecenv.num_agents
         self.n_obs = vecenv.single_observation_space.shape[0]
         self.n_act = vecenv.single_action_space.shape[0]
+        self.ranked_drive = getattr(vecenv.driver_env, "_ranked_maps", None) is not None
         self.receive_agents = vecenv.agents_per_batch
         self.agents_per_worker = self.num_agents // getattr(vecenv, "num_workers", 1)
         if self.num_agents % self.receive_agents:
@@ -123,6 +124,9 @@ class DriveTransitions:
                 )
         if not covered[ready].all():
             raise pufferlib.APIUsageError("Drive did not provide complete transition metadata")
+        if self.ranked_drive:
+            # A timeout can return a reset into an empty late-entry slot.
+            valid |= self.previous_valid[ids] & ready & truncated & final_valid
         if np.any(valid & truncated & ~terminated & ~final_valid):
             raise pufferlib.APIUsageError("A bootstrap timeout is missing its pre-reset final observation")
         self.dead[ids] |= terminated

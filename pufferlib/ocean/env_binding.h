@@ -808,8 +808,8 @@ static PyObject *vec_get_global_agent_state(PyObject *self, PyObject *args) {
 }
 
 static PyObject *get_ground_truth_trajectories(PyObject *self, PyObject *args) {
-    if (PyTuple_Size(args) != 9) {
-        PyErr_SetString(PyExc_TypeError, "get_ground_truth_trajectories requires 9 arguments");
+    if (PyTuple_Size(args) != 10) {
+        PyErr_SetString(PyExc_TypeError, "get_ground_truth_trajectories requires 10 arguments");
         return NULL;
     }
 
@@ -848,8 +848,13 @@ static PyObject *get_ground_truth_trajectories(PyObject *self, PyObject *args) {
     bool *is_track_to_predict_data = (bool *)PyArray_DATA((PyArrayObject *)is_track_to_predict_arr);
     char *scenario_id_data = (char *)PyArray_DATA((PyArrayObject *)scenario_id_arr);
 
+    if (PyArray_NDIM((PyArrayObject *)x_arr) != 2) {
+        PyErr_SetString(PyExc_ValueError, "Ground truth trajectory output must be two-dimensional");
+        return NULL;
+    }
     c_get_global_ground_truth_trajectories(drive, x_data, y_data, z_data, heading_data, valid_data, id_data,
-                                           is_vehicle_data, is_track_to_predict_data, scenario_id_data);
+                                           is_vehicle_data, is_track_to_predict_data, scenario_id_data,
+                                           (int)PyArray_DIM((PyArrayObject *)x_arr, 1));
 
     Py_RETURN_NONE;
 }
@@ -905,6 +910,10 @@ static PyObject *vec_get_global_ground_truth_trajectories(PyObject *self, PyObje
     char *scenario_id_base = (char *)PyArray_DATA(scenario_id_array);
 
     // Get number of timesteps from array shape
+    if (PyArray_NDIM(x_array) != 2) {
+        PyErr_SetString(PyExc_ValueError, "Ground truth trajectory output must be two-dimensional");
+        return NULL;
+    }
     npy_intp *x_shape = PyArray_DIMS(x_array);
     int num_timesteps = x_shape[1]; // Second dimension for 2D arrays
 
@@ -918,7 +927,7 @@ static PyObject *vec_get_global_ground_truth_trajectories(PyObject *self, PyObje
         c_get_global_ground_truth_trajectories(
             drive, &x_base[traj_offset], &y_base[traj_offset], &z_base[traj_offset], &heading_base[traj_offset],
             &valid_base[traj_offset], &id_base[agent_offset], &is_vehicle_base[agent_offset],
-            &is_track_to_predict_base[agent_offset], &scenario_id_base[agent_offset * 16]);
+            &is_track_to_predict_base[agent_offset], &scenario_id_base[agent_offset * 16], num_timesteps);
 
         // Move offsets forward
         agent_offset += drive->active_agent_count;

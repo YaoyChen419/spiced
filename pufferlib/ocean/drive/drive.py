@@ -40,6 +40,44 @@ CONTROLLER_MAP = {
 }
 
 
+def load_ranked_maps(manifest_path, ranking_path, num_maps):
+    with open(manifest_path, encoding="utf-8") as stream:
+        manifest = json.load(stream)
+    if manifest.get("format") != "SPIDM001" or len(manifest["maps"]) < num_maps:
+        raise ValueError("Ranked manifest must cover every configured BIN")
+    ranking = None
+    if ranking_path:
+        with open(ranking_path, encoding="utf-8") as stream:
+            scenes = json.load(stream)["scenes"]
+        ranking = {row["scenario_id"]: row for row in scenes}
+        if len(ranking) != len(scenes):
+            raise ValueError("Duplicate scenario IDs in task ranking")
+    maps = []
+    for i, row in enumerate(manifest["maps"][:num_maps]):
+        if row["map_id"] != i or row["file"] != f"map_{i:03d}.bin":
+            raise ValueError(f"Manifest BIN numbering disagrees at map {i}")
+        sid = row["scenario_id"]
+        timeline = np.asarray(row["frame_times_s"], dtype=np.float64)
+        if (timeline.shape != (row["frames"],) or len(timeline) < 2
+                or timeline[0] != 0 or not np.isfinite(timeline).all() or np.any(np.diff(timeline) <= 0)):
+            raise ValueError(f"Invalid Waymo timeline in map {i}")
+        chosen = row if ranking is None else ranking.get(sid)
+        if chosen is None or (chosen["sdc_track_id"], chosen["sdc_takeover_frame"]) != (
+                row["sdc_track_id"], row["sdc_takeover_frame"]):
+            raise ValueError(f"Ranking and manifest SDC disagree for {sid}")
+        tasks = chosen["policy_tasks"]
+        if ([task["priority"] for task in tasks] != list(range(1, len(tasks) + 1))
+                or len({task["track_id"] for task in tasks}) != len(tasks)):
+            raise ValueError(f"Invalid or duplicate task ranking for {sid}")
+        tracks = np.array([(t["track_id"], t["takeover_frame"], t["goal_frame"]) for t in tasks],
+                          dtype=np.int32).reshape(-1, 3)
+        key = sid.encode("utf-8")
+        if not 0 < len(key) <= 16 or row["sdc_takeover_frame"] is None:
+            raise ValueError(f"Invalid scenario ID or missing SDC for map {i}")
+        maps.append((key.ljust(16, b"\0"), row["sdc_track_id"], row["sdc_takeover_frame"], tracks, timeline))
+    return tuple(maps)
+
+
 class Drive(pufferlib.PufferEnv):
     def __init__(
         self,
@@ -77,6 +115,8 @@ class Drive(pufferlib.PufferEnv):
         max_scene_actors=32,
         mask_partner_padding=False,
         map_dir="resources/drive/binaries/training",
+        ranked_manifest="",
+        ranked_tasks_path="",
         ini_file_path="pufferlib/config/ocean/drive.ini",
         reg_mode="None",
         anchor_cpt_path=None,
@@ -90,6 +130,21 @@ class Drive(pufferlib.PufferEnv):
         async_resets=True,
         capture_transitions=False,
     ):
+        if ranked_tasks_path and not ranked_manifest:
+            raise ValueError("ranked_tasks_path requires ranked_manifest")
+        self._ranked_maps = None
+        if ranked_manifest:
+            if not hasattr(binding, "ranked_map_version") or binding.ranked_map_version() != 2:
+                raise RuntimeError("Rebuild the Drive binding for ranked Waymo training")
+            if not math.isfinite(dt) or dt <= 0:
+                raise ValueError("Ranked policy dynamics require a finite positive dt")
+            if (init_steps != 0 or init_mode != "create_all_valid"
+                    or control_mode not in ("control_agents", "control_vehicles", "control_mixed_play")
+                    or sdc_controller != "policy" or non_sdc_controller != "policy"
+                    or max_controlled_agents < 1):
+                raise ValueError("Ranked training requires frame-0 scene reset, create_all_valid and policy vehicles")
+            self._ranked_maps = load_ranked_maps(ranked_manifest, ranked_tasks_path, num_maps)
+            max_scene_actors = 0
         self.capture_transitions = capture_transitions
         if capture_transitions:
             if not hasattr(binding, "set_transition_buffers"):
@@ -269,6 +324,7 @@ class Drive(pufferlib.PufferEnv):
             goal_target_distance=self.goal_target_distance,
             max_controlled_agents=self.max_controlled_agents,
             max_scene_actors=self.max_scene_actors,
+            ranked_maps=self._ranked_maps,
         )
 
         self.num_agents = agent_offsets[-1]
@@ -318,6 +374,8 @@ class Drive(pufferlib.PufferEnv):
                 non_sdc_controller=self.non_sdc_controller,
                 non_vehicle_controller=self.non_vehicle_controller,
                 map_dir=map_dir,
+                ranked_maps=self._ranked_maps,
+                ranked_mask=self.masks[cur:nxt] if self._ranked_maps is not None else None,
                 max_controlled_agents=self.max_controlled_agents,
                 max_scene_actors=self.max_scene_actors,
                 render_mode=render_mode,
@@ -383,6 +441,7 @@ class Drive(pufferlib.PufferEnv):
             map_dir=self.map_dir,
             max_controlled_agents=self.max_controlled_agents,
             max_scene_actors=self.max_scene_actors,
+            ranked_maps=self._ranked_maps,
         )
         self.agent_offsets = agent_offsets
         self.map_ids = map_ids
@@ -421,6 +480,8 @@ class Drive(pufferlib.PufferEnv):
                 non_sdc_controller=self.non_sdc_controller,
                 non_vehicle_controller=self.non_vehicle_controller,
                 map_dir=self.map_dir,
+                ranked_maps=self._ranked_maps,
+                ranked_mask=self.masks[cur:nxt] if self._ranked_maps is not None else None,
                 termination_mode=(int(self.termination_mode) if self.termination_mode is not None else 0),
                 max_controlled_agents=self.max_controlled_agents,
                 max_scene_actors=self.max_scene_actors,
@@ -528,13 +589,15 @@ class Drive(pufferlib.PufferEnv):
             dict with keys 'x', 'y', 'z', 'heading', 'valid', 'id', 'scenario_id' containing numpy arrays.
         """
         num_agents = self.num_agents
+        steps = (max(len(row[4]) for row in self._ranked_maps) if self._ranked_maps is not None
+                 else self.episode_length - self.init_steps)
 
         trajectories = {
-            "x": np.zeros((num_agents, self.episode_length - self.init_steps), dtype=np.float32),
-            "y": np.zeros((num_agents, self.episode_length - self.init_steps), dtype=np.float32),
-            "z": np.zeros((num_agents, self.episode_length - self.init_steps), dtype=np.float32),
-            "heading": np.zeros((num_agents, self.episode_length - self.init_steps), dtype=np.float32),
-            "valid": np.zeros((num_agents, self.episode_length - self.init_steps), dtype=np.int32),
+            "x": np.zeros((num_agents, steps), dtype=np.float32),
+            "y": np.zeros((num_agents, steps), dtype=np.float32),
+            "z": np.zeros((num_agents, steps), dtype=np.float32),
+            "heading": np.zeros((num_agents, steps), dtype=np.float32),
+            "valid": np.zeros((num_agents, steps), dtype=np.int32),
             "id": np.zeros(num_agents, dtype=np.int32),
             "is_vehicle": np.zeros(num_agents, dtype=bool),
             "is_track_to_predict": np.zeros(num_agents, dtype=bool),

@@ -2,6 +2,7 @@
 # See LICENSE in this package for retained upstream notices.
 
 """Native FastDSAC computation factory; environment collection is separate."""
+import math
 from types import SimpleNamespace
 
 import torch
@@ -710,8 +711,25 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             soft_update(shared_model.memory, target_model.memory, args.tau)
         return logs_dict
 
-    def step_schedulers():
+    def step_schedulers(agent_steps=None, agent_budget=None):
         """Call once at the end of each native outer vector iteration."""
+        if agent_budget is not None:
+            schedules = [(q_scheduler, agent_budget), (actor_scheduler, agent_budget),
+                         (alpha_scheduler, args.alpha_lr_anneal_steps or agent_budget)]
+            if shared:
+                schedules.append((shared_scheduler, agent_budget))
+            for scheduler, horizon in schedules:
+                fraction = min(1.0, agent_steps / horizon)
+                factor = 0.5 * (1.0 + math.cos(math.pi * fraction))
+                for group, base_lr in zip(scheduler.optimizer.param_groups, scheduler.base_lrs):
+                    value = scheduler.eta_min + (base_lr - scheduler.eta_min) * factor
+                    if torch.is_tensor(group["lr"]):
+                        group["lr"].copy_(value)
+                    else:
+                        group["lr"] = value
+                scheduler.last_epoch = scheduler.T_max * fraction
+                scheduler._last_lr = [group["lr"] for group in scheduler.optimizer.param_groups]
+            return
         actor_scheduler.step()
         q_scheduler.step()
         if not args.alpha_lr_anneal_steps or alpha_scheduler.last_epoch < alpha_horizon:
