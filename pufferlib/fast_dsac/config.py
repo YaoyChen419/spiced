@@ -24,7 +24,6 @@ class BaseArgs:
     learning_starts: int = 10
     num_updates: int = 2
     policy_frequency: int = 2
-    target_q_sample_utd: float = 0.0  # Positive values schedule by valid replay transitions.
     batch_size: int = 32768
     buffer_size: int = 1024 * 50
     num_steps: int = 1

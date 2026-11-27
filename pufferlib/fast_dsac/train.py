@@ -10,7 +10,6 @@ from uuid import uuid4
 from dataclasses import asdict, fields
 from itertools import count
 import json
-import math
 import os
 import random
 import time
@@ -65,9 +64,6 @@ def _configuration(env_name, full_args):
         raise pufferlib.APIUsageError("alpha_lr_anneal_steps must be a nonnegative agent-step count")
     if type(args.learning_starts) is not int or args.learning_starts < 0:
         raise pufferlib.APIUsageError("learning_starts must be a nonnegative native vector-iteration count")
-    if (type(args.target_q_sample_utd) not in (int, float)
-            or not math.isfinite(args.target_q_sample_utd) or args.target_q_sample_utd < 0):
-        raise pufferlib.APIUsageError("target_q_sample_utd must be finite and nonnegative")
     if any(type(getattr(args, key)) is not int or getattr(args, key) < 0
            for key in ("eval_interval", "render_interval", "save_interval")):
         raise pufferlib.APIUsageError("Lifecycle intervals must be nonnegative native vector-iteration counts")
@@ -323,9 +319,6 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
         if type(train_interval) is not int or train_interval < 0:
             raise ValueError("train_interval_agent_steps must be a nonnegative integer")
         collected_since_update = 0
-        target_q_sample_utd = args.target_q_sample_utd
-        q_sample_credit = 0.0
-        nominal_update_samples = args.num_updates * global_learning_positions
         total_agent_slots = args.total_timesteps * args.num_envs
         beta_steps = config.get("fastdsac_per_beta_anneal_steps", 0)
         beta_agent_slots = ((beta_steps + args.num_envs - 1) // args.num_envs * args.num_envs
@@ -342,13 +335,11 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
         start_time = last_log_time = time.time()
         last_log_step = agent_steps
         last_log_received, last_log_valid = received, valid_received
-        last_log_trained, last_log_actor_samples = trained, actor_samples
         if _profiler is not None:
             _profiler.start(device, directory, q_updates)
         iterations = count(start_step) if agent_budget is not None else range(start_step, args.total_timesteps)
         for collection_step, global_step in enumerate(iterations):
             previous_agent_steps = agent_steps
-            previous_valid_received = valid_received
             mark_step()
             profile("eval", global_step)
             # Match native SPiCED recv/send batches. Each returned group is
@@ -398,18 +389,14 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             ready_to_learn = (global_step > args.learning_starts
                               and collection_step > args.learning_starts)
             if ready_to_learn:
-                if target_q_sample_utd:
-                    q_sample_credit += target_q_sample_utd * (valid_received - previous_valid_received)
-                else:
-                    collected_since_update += agent_steps - previous_agent_steps if agent_budget is not None else args.num_envs
-            update_due = (q_sample_credit >= nominal_update_samples if target_q_sample_utd
-                          else train_interval == 0 or collected_since_update >= train_interval)
-            while (ready_to_learn
-                   and update_due
-                   and (not use_per or replay.segments.num_ready > 0)):
-                trained_before_group = trained
-                if not target_q_sample_utd and train_interval:
+                collected_since_update += agent_steps - previous_agent_steps if agent_budget is not None else args.num_envs
+            if (ready_to_learn
+                    and (train_interval == 0 or collected_since_update >= train_interval)
+                    and (not use_per or replay.segments.num_ready > 0)):
+                if train_interval:
                     collected_since_update -= train_interval
+                else:
+                    collected_since_update = 0
                 for update_index in range(args.num_updates):
                     update_actor = (update_index % args.policy_frequency == 1 if args.num_updates > 1
                                     else global_step % args.policy_frequency == 0)
@@ -436,15 +423,10 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                     else:
                         metrics = learner.update(batch, global_step, update_index, metrics)
                     trained += learned_positions
-                    if target_q_sample_utd:
-                        q_sample_credit -= learned_positions
                     q_updates += 1
                     if update_actor:
                         actor_updates += 1
                         actor_samples += learned_positions
-                if not target_q_sample_utd or trained == trained_before_group:
-                    break
-                update_due = q_sample_credit >= nominal_update_samples
             if args.shared_grad_log_interval and metrics is not None:
                 keys = [key for key in metrics.keys() if key.startswith("shared_gradients/")]
                 # Hold the latest sample until the next regular log tick.
@@ -542,10 +524,6 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                              "fastdsac/actor_sample_utd": actor_samples / max(1, valid_received),
                              "replay/proposal_sample_utd": sampled / max(1, received),
                              "replay/empty_batches": empty_batches})
-                window_valid = valid_received - last_log_valid
-                if window_valid > 0:
-                    logs.update({"fastdsac/q_sample_utd_window": (trained - last_log_trained) / window_valid,
-                                 "fastdsac/actor_sample_utd_window": (actor_samples - last_log_actor_samples) / window_valid})
                 if shared:
                     logs.update({"fastdsac/shared_learning_rate": learner.shared_optimizer.param_groups[0]["lr"].item(),
                                  "fastdsac/shared_updates": q_updates if args.td_only_updates_trunk else actor_updates})
@@ -596,7 +574,6 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                 last_log_time = time.time()
                 last_log_step = agent_steps
                 last_log_received, last_log_valid = received, valid_received
-                last_log_trained, last_log_actor_samples = trained, actor_samples
                 profile.clear()
             if done or (_profiler is not None and _profiler.step(q_updates)):
                 break
