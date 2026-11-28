@@ -150,6 +150,9 @@ def _configuration(env_name, full_args):
         if (env["dynamics_model"] != "delta_local" or not env.get("mobil_map_dir")
                 or not Path(env["mobil_map_dir"]).is_dir()):
             raise ValueError("MOBIL requires delta_local and --env.mobil-map-dir")
+        if not any((Path(env["map_dir"]) / f"{sidecar.name.removesuffix('.mobil.npz')}.bin").is_file()
+                   for sidecar in Path(env["mobil_map_dir"]).glob("map_*.mobil.npz")):
+            raise ValueError("No MOBIL sidecars match --env.map-dir")
         env.update(capture_mobil=True, mobil_safe_braking=args.mobil_safe_braking)
     config["vec"]["seed"] = args.seed
     args.env_name = env_name

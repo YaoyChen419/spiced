@@ -284,7 +284,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             prefix = f"shared_gradients/{name}"
             for key, vector in vectors.items():
                 metric = key + "_weighted" if key in ("bc", "idm", "mobil") else key
-                logs_dict[f"{prefix}_{metric}_norm"] = vector.norm()
+                logs_dict[f"{prefix}_{metric}_norm"] = q_norm if key == "td" else vector.norm()
                 logs_dict[f"{prefix}_{key}_joint_share"] = (vector @ joint) / joint_squared
             logs_dict[f"{prefix}_actor_norm"] = a_norm
             logs_dict[f"{prefix}_td_to_actor_norm"] = q_norm / a_norm.clamp_min(1e-12)
@@ -500,10 +500,8 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 else:
                     features, inverse = encoded
                 actor_features = features if actor_updates_trunk else features.detach()
-                parameters = _actor_parameters(actor, actor_features)
-                new_actions, new_log_prob = sample_actor(actor, parameters, inverse)
-                if anchor_target is not None:
-                    parameters = tuple(p[inverse] for p in parameters)
+                parameters = tuple(p[inverse] for p in _actor_parameters(actor, actor_features))
+                new_actions, new_log_prob = sample_actor(actor, parameters)
             elif prepared is not None:
                 if anchor_target is not None:
                     parameters = prepared.current
@@ -552,7 +550,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 actor_loss = actor_loss + weighted_regularizer
                 logs_dict["anchor/total_actor_loss"] = actor_loss.detach()
             if use_idm:
-                mean_dx = parameters[0][inverse, 0].float()
+                mean_dx = parameters[0][:, 0].float()
                 upper = data["idm_dx_limit"].detach()
                 eligible = (upper >= -1.0) & (upper <= 1.0)
                 upper = torch.where(eligible, upper, 1.0)
@@ -571,7 +569,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 logs_dict["idm/raw_loss"] = raw_idm.detach()
                 logs_dict["idm/weighted_loss"] = weighted_regularizer.detach()
             if use_mobil:
-                raw_mobil = mobil_loss(parameters[0][inverse], data["mobil_boundaries"],
+                raw_mobil = mobil_loss(parameters[0], data["mobil_boundaries"],
                                       per_weights, learning_mask, logs_dict)
                 weighted_mobil = args.mobil_lambda * raw_mobil
                 terms["mobil"] = weighted_mobil

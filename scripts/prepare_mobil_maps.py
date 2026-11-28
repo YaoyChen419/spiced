@@ -1,6 +1,7 @@
 """Prepare Waymo MOBIL sidecars for the exact BIN files used by Drive."""
 import argparse
 from collections import Counter
+from functools import cache
 from pathlib import Path
 import struct
 
@@ -24,10 +25,7 @@ def read_scenario(path, raw_dir, scene_id):
     raise ValueError("BIN has no embedded Waymo Scenario; supply --raw-dir")
 
 
-def progress_at(point, simulator_points):
-    start = simulator_points[:-1]
-    delta = simulator_points[1:] - start
-    length = np.linalg.norm(delta[:, :2], axis=-1)
+def progress_at(point, start, delta, length, stations):
     valid = length > 1e-3
     if not valid.any():
         return None
@@ -39,7 +37,7 @@ def progress_at(point, simulator_points):
     nearest = int(np.argmin(dist))
     if dist[nearest] > 0.75:
         return None
-    return float(length[:nearest].sum() + t[nearest] * length[nearest])
+    return float(stations[nearest] + t[nearest] * length[nearest])
 
 
 def rules_for_map(scene, simulator_map):
@@ -49,6 +47,20 @@ def rules_for_map(scene, simulator_map):
     counts = Counter(road["id"] for road in roads)
     road_by_id = {road["id"]: (index, road) for index, road in enumerate(roads) if counts[road["id"]] == 1}
     features = {feature.id: feature for feature in scene.map_features}
+
+    @cache
+    def lane_geometry(feature_id):
+        points = np.asarray(road_by_id[feature_id][1]["points"], dtype=np.float64).T
+        delta = np.diff(points, axis=0)
+        length = np.linalg.norm(delta[:, :2], axis=-1)
+        stations = np.concatenate(([0.0], np.cumsum(length[:-1])))
+        return points[:-1], delta, length, stations
+
+    @cache
+    def lane_progress(feature_id, index):
+        point = features[feature_id].lane.polyline[index]
+        return progress_at((point.x, point.y, point.z), *lane_geometry(feature_id))
+
     rules = set()
     for feature_id, feature in features.items():
         if not feature.HasField("lane") or feature.lane.type not in (1, 2) or feature_id not in road_by_id:
@@ -57,23 +69,22 @@ def rules_for_map(scene, simulator_map):
         lane = feature.lane
         if road["type"] != 4 or road["size"] < 2:
             continue
-        sim_points = np.asarray(road["points"], dtype=np.float64).T
-        raw_points = np.array([(p.x, p.y, p.z) for p in lane.polyline])
-        if len(raw_points) < 2:
+        point_count = len(lane.polyline)
+        if point_count < 2:
             continue
         # IDs alone are insufficient when the converter has reversed or replaced a lane.
-        first = progress_at(raw_points[0], sim_points)
-        last = progress_at(raw_points[-1], sim_points)
+        first = lane_progress(feature_id, 0)
+        last = lane_progress(feature_id, point_count - 1)
         if first is None or last is None or first >= last:
             continue
         for side, boundaries, neighbors in ((1, lane.left_boundaries, lane.left_neighbors),
                                             (-1, lane.right_boundaries, lane.right_neighbors)):
             def add(boundary, start, end, target, target_lo=0.0, target_hi=0.0):
                 line = road_by_id.get(boundary.boundary_feature_id)
-                if line is None or line[1]["type"] not in (5, 6) or not 0 <= start < end < len(raw_points):
+                if line is None or line[1]["type"] not in (5, 6) or not 0 <= start < end < point_count:
                     return
-                lo = progress_at(raw_points[start], sim_points)
-                hi = progress_at(raw_points[end], sim_points)
+                lo = lane_progress(feature_id, start)
+                hi = lane_progress(feature_id, end)
                 if lo is not None and hi is not None and lo < hi:
                     rules.add((source, side, target, line[0], lo, hi, target_lo, target_hi))
 
@@ -92,13 +103,10 @@ def rules_for_map(scene, simulator_map):
                 other_points = target_feature.lane.polyline
                 if not 0 <= neighbor.neighbor_start_index < neighbor.neighbor_end_index < len(other_points):
                     continue
-                target_points = np.asarray(target[1]["points"], dtype=np.float64).T
-                if len(target_points) < 2:
+                if target[1]["size"] < 2:
                     continue
-                left = other_points[neighbor.neighbor_start_index]
-                right = other_points[neighbor.neighbor_end_index]
-                target_lo = progress_at((left.x, left.y, left.z), target_points)
-                target_hi = progress_at((right.x, right.y, right.z), target_points)
+                target_lo = lane_progress(neighbor.feature_id, neighbor.neighbor_start_index)
+                target_hi = lane_progress(neighbor.feature_id, neighbor.neighbor_end_index)
                 if target_lo is None or target_hi is None or target_lo >= target_hi:
                     continue
                 for boundary in neighbor.boundaries:

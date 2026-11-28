@@ -12,14 +12,18 @@ def mobil_loss(mean, boundaries, weights, learning_mask, logs):
         boundaries.detach().reshape(-1, 2, 8).unbind(-1)
     )
     dx, dy, yaw = mean.float().unbind(-1)
+    # Both sides describe the same pre-action longitudinal state.
+    left_valid = status[:, 0] > 0
+    prev_dx = torch.where(left_valid, prev_dx[:, 0], prev_dx[:, 1])
+    max_change = torch.where(left_valid, max_change[:, 0], max_change[:, 1])
     # Match move_dynamics: first bound dx, then use it to bound signed dy.
-    dx = (dx[:, None] * 3.5).clamp(prev_dx - max_change, prev_dx + max_change)
+    dx = (dx * 3.5).clamp(prev_dx - max_change, prev_dx + max_change)
     dy_limit = dx.abs() * math.tan(0.7)
-    dy = (dy[:, None] * 0.1).clamp(-dy_limit, dy_limit)
+    dy = (dy * 0.1).clamp(-dy_limit, dy_limit)
     yaw = yaw[:, None] * (math.pi / 6.0)
     cos_yaw, sin_yaw = yaw.cos(), yaw.sin()
     start = half_length * nx.abs() + half_width * ny.abs() - distance
-    end = (nx * dx + ny * dy + half_length * (nx * cos_yaw + ny * sin_yaw).abs()
+    end = (nx * dx[:, None] + ny * dy[:, None] + half_length * (nx * cos_yaw + ny * sin_yaw).abs()
            + half_width * (-nx * sin_yaw + ny * cos_yaw).abs() - distance)
     # Only penalize new penetration. Returning inward is always allowed.
     excess = (end - start.clamp_min(0.0)).clamp_min(0.0) * (status >= 2)
