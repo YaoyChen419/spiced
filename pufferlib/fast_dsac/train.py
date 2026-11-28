@@ -414,6 +414,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                         if replay.segments.num_ready == 0:
                             break
                         batch = replay.sample(global_learning_positions, beta, include_actor=update_actor and not shared,
+                                              include_idm=update_actor,
                                               fixed_shape=recurrent, dense_history=dense_history)
                         last_per_sample = batch.sample
                     else:

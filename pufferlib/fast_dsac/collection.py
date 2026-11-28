@@ -85,7 +85,8 @@ class DriveTransitions:
         self.vecenv.send(executed)
         observations, rewards, infos, ids, masks = self._receive()
         ready = self.pending[ids].copy()
-        valid = self.previous_valid[ids] & masks & ready
+        pending_action_valid = self.previous_valid[ids] & ready
+        valid = pending_action_valid & masks
         id_to_row = np.full(self.num_agents, -1, dtype=np.int64)
         id_to_row[ids] = np.arange(ids.size)
         terminated = np.zeros(ids.size, dtype=bool)
@@ -120,7 +121,7 @@ class DriveTransitions:
                 if status.shape != (count,) or status.dtype != np.uint8:
                     raise pufferlib.APIUsageError("IDM status differs from the declared agent count or dtype")
                 # Native status comes from dynamics before resets; use the pending action's mask.
-                action_valid = (ready & self.previous_valid[ids])[metadata_rows]
+                action_valid = pending_action_valid[metadata_rows]
                 idm_executed += int(np.count_nonzero(action_valid & (status != 0)))
                 idm_bounded += int(np.count_nonzero(action_valid & (status >= 2)))
                 idm_exceeded += int(np.count_nonzero(action_valid & (status == 3)))

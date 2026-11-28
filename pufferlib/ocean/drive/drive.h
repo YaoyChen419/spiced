@@ -2004,19 +2004,16 @@ void move_dynamics(Drive *env, int action_idx, int agent_idx) {
         // Update speed with acceleration
         float proposed_speed = signed_speed + acceleration * env->dt;
         float next_speed = clipSpeed(proposed_speed);
-        if (env->idm_dx_status) {
-            // Compare the effective acceleration after the simulator's speed clamp.
-            float applied = next_speed == proposed_speed ? acceleration : (next_speed - signed_speed) / env->dt;
-            record_idm_action(env, agent, action_idx, applied / ACCEL_MAX);
-        }
+        const float previous_speed = signed_speed;
         signed_speed = next_speed;
         // Compute yaw rate
-        float beta = tanh(.5 * tanf(steering));
+        float steering_tangent = tanf(steering);
+        float beta = tanh(.5 * steering_tangent);
 
         // New heading
         // Note: uses agent->length directly, must match wheelbase used in infer_human_actions()
         // Currently wheelbase == length (set in set_start_position)
-        float yaw_rate = (signed_speed * cosf(beta) * tanf(steering)) / agent->length;
+        float yaw_rate = (signed_speed * cosf(beta) * steering_tangent) / agent->length;
 
         // New velocity
         float new_vx = signed_speed * cosf(heading + beta);
@@ -2036,6 +2033,11 @@ void move_dynamics(Drive *env, int action_idx, int agent_idx) {
         agent->vx = new_vx;
         agent->vy = new_vy;
 
+        if (env->idm_dx_status) {
+            // Report the effective acceleration after the speed clamp.
+            float applied = next_speed == proposed_speed ? acceleration : (next_speed - previous_speed) / env->dt;
+            record_idm_action(env, agent, action_idx, applied / ACCEL_MAX);
+        }
     } else if (env->dynamics_model == DELTA_LOCAL) {
         float action_dx, action_dy, action_dyaw;
 
@@ -2765,8 +2767,6 @@ static void move_agent_with_controller(Drive *env, int action_idx, int agent_idx
 }
 
 void c_step(Drive *env) {
-    if (env->idm_dx_limits)
-        idm_compute_following_dx_limits(env, env->idm_dx_limits);
     if (env->idm_dx_status)
         memset(env->idm_dx_status, 0, env->active_agent_count * sizeof(unsigned char));
     if (env->transition_terminals)
@@ -2782,9 +2782,13 @@ void c_step(Drive *env) {
         for (int i = 0; i < env->active_agent_count; i++) {
             env->truncations[i] = 1;
             env->terminals[i] = 1;
+            if (env->idm_dx_limits)
+                env->idm_dx_limits[i] = IDM_DX_INACTIVE;
         }
         return;
     }
+    if (env->idm_dx_limits)
+        idm_compute_following_dx_limits(env, env->idm_dx_limits);
 
     // printf("t = %d \n", env->timestep);
 
