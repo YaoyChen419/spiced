@@ -163,12 +163,17 @@ def restore_checkpoint(checkpoint, learner, config, env, mode):
                                "shared_grad_log_interval"}
         current_env = {k: v for k, v in config["env"].items() if k != "capture_idm_dx"}
         saved_env = {k: v for k, v in checkpoint["full_args"]["env"].items() if k != "capture_idm_dx"}
+        for env in (current_env, saved_env):
+            if not current["mobil_lambda"]:
+                for key in ("capture_mobil", "mobil_map_dir", "mobil_safe_braking"):
+                    env.pop(key, None)
         if current_env != saved_env:
             raise ValueError("Learner resume requires the same SPiCED environment configuration")
     keys -= {"anchor_path", "anchor_lambda"}
     # Missing fields preserve the update behavior of older checkpoints.
     saved = {"joint_shared_update": False, "joint_shared_actor_grad": True,
-             "td_only_updates_trunk": True, "alpha_lr_anneal_steps": 0, "idm_lambda": 0.0, **saved}
+             "td_only_updates_trunk": True, "alpha_lr_anneal_steps": 0, "idm_lambda": 0.0,
+             "mobil_lambda": 0.0, "mobil_safe_braking": 3.0, **saved}
     mismatches = [key for key in sorted(keys) if current[key] != saved[key]]
     if mismatches:
         raise ValueError(f"Checkpoint configuration differs: {mismatches}")

@@ -146,6 +146,11 @@ def _configuration(env_name, full_args):
                capture_transitions=True, reg_mode="None")
     if args.idm_lambda > 0:
         env["capture_idm_dx"] = True
+    if args.mobil_lambda > 0 or env.get("capture_mobil"):
+        if (env["dynamics_model"] != "delta_local" or not env.get("mobil_map_dir")
+                or not Path(env["mobil_map_dir"]).is_dir()):
+            raise ValueError("MOBIL requires delta_local and --env.mobil-map-dir")
+        env.update(capture_mobil=True, mobil_safe_braking=args.mobil_safe_braking)
     config["vec"]["seed"] = args.seed
     args.env_name = env_name
     device = torch.device(config["train"]["device"])
@@ -181,7 +186,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
     owns_env = vecenv is None
     vecenv = vecenv or load_env(env_name, config)
     try:
-        transitions = DriveTransitions(vecenv, device, store_idm_dx=args.idm_lambda > 0)
+        transitions = DriveTransitions(vecenv, device, store_idm_dx=args.idm_lambda > 0,
+                                       store_mobil=args.mobil_lambda > 0)
         args.num_envs = transitions.num_agents
         resolve_vector_units(args, config, args.num_envs)
         projection = config["fastdsac_platform_projection"]
@@ -220,6 +226,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             "reward": "SPiCED clip[-1,1] then native normalization",
             "replay_storage_bytes": args.num_envs * args.buffer_size * (
                 4 * (2 * transitions.n_obs + transitions.n_act + 1) + 8 + 8 + 1
+                + 4 * transitions.store_idm_dx + 64 * transitions.store_mobil
             ),
         }
         if recurrent:
@@ -259,6 +266,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                                  **({**per_kwargs, "timeout_bootstrap": memory_config["timeout_bootstrap"]} if use_per else {}))
         if transitions.store_idm_dx:
             replay.enable_idm_dx()
+        if transitions.store_mobil:
+            replay.enable_mobil()
         replay.partition_workers(transitions.agents_per_worker)
         observations = (collector.reset(args.seed) if recurrent else transitions.reset(args.seed))
         start_step, counters = 0, {}
@@ -318,6 +327,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             counters.get(key, 0) for key in ("history_rejected", "current_tokens", "successor_tokens", "empty_batches"))
         environment_stats = defaultdict(list)
         idm_executed = idm_bounded = idm_exceeded = 0
+        mobil_entries = mobil_unsafe = mobil_prohibited = 0
         all_logs = []
         pending_shared_gradients = {}
         train_interval = config["train"].get("train_interval_agent_steps", 0)
@@ -383,6 +393,11 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                     idm_executed += executed
                     idm_bounded += bounded
                     idm_exceeded += exceeded
+                if transitions.capture_mobil:
+                    entries, unsafe, prohibited = transitions.last_mobil_counts
+                    mobil_entries += entries
+                    mobil_unsafe += unsafe
+                    mobil_prohibited += prohibited
                 for info in transitions.last_environment_infos:
                     for key, value in pufferlib.unroll_nested_dict(info):
                         if isinstance(value, (list, tuple, np.ndarray)):
@@ -414,7 +429,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                         if replay.segments.num_ready == 0:
                             break
                         batch = replay.sample(global_learning_positions, beta, include_actor=update_actor and not shared,
-                                              include_idm=update_actor,
+                                              include_actor_labels=update_actor,
                                               fixed_shape=recurrent, dense_history=dense_history)
                         last_per_sample = batch.sample
                     else:
@@ -583,6 +598,10 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                     if idm_bounded:
                         logs["idm/executed_violation_rate"] = idm_exceeded / idm_bounded
                     idm_executed = idm_bounded = idm_exceeded = 0
+                if transitions.capture_mobil:
+                    logs.update({"mobil/boundary_entries": mobil_entries, "mobil/unsafe_entries": mobil_unsafe,
+                                 "mobil/prohibited_entries": mobil_prohibited})
+                    mobil_entries = mobil_unsafe = mobil_prohibited = 0
                 logs.update({key: value for key, value in evaluation_logs.items()
                              if isinstance(value, (int, float))})
                 logs.update({key: value.item() for key, value in pending_shared_gradients.items()})

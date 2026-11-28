@@ -29,6 +29,13 @@ class DriveReplay(SimpleReplayBuffer):
         self.worker_views = None
         self.is_worker_view = False
         self.idm_dx_limit = None
+        self.mobil_boundaries = None
+
+    def enable_mobil(self):
+        if self.ptr or self.worker_views is not None or self.is_worker_view:
+            raise ValueError("Enable MOBIL labels before partitioning an empty replay")
+        self.mobil_boundaries = torch.zeros((self.n_env, self.buffer_size, 16),
+                                            dtype=torch.float32, device=self.device)
 
     def enable_idm_dx(self):
         if self.ptr or self.worker_views is not None or self.is_worker_view:
@@ -54,7 +61,7 @@ class DriveReplay(SimpleReplayBuffer):
                 setattr(self, name, value.expand(workers, -1).clone())
         self.worker_views = []
         raw_fields = ("observations", "actions", "rewards", "dones", "truncations", "next_observations", "valid",
-                      "latest_next_observations", "latest_slots", "idm_dx_limit")
+                      "latest_next_observations", "latest_slots", "idm_dx_limit", "mobil_boundaries")
         for worker in range(workers):
             view = copy.copy(self)
             view.worker_views = None
@@ -132,6 +139,8 @@ class DriveReplay(SimpleReplayBuffer):
         slot = self.ptr % self.buffer_size
         if self.idm_dx_limit is not None:
             self.idm_dx_limit[:, slot].copy_(data["idm_dx_limit"])
+        if self.mobil_boundaries is not None:
+            self.mobil_boundaries[:, slot].copy_(data["mobil_boundaries"])
         super().extend(data)
         if self.next_observations is None:
             self.latest_next_observations.copy_(data["next"]["observations"])
@@ -183,6 +192,9 @@ class DriveReplay(SimpleReplayBuffer):
         }, batch_size=[self.n_env * batch_size], device=self.device)
         if self.idm_dx_limit is not None:
             data["idm_dx_limit"] = torch.gather(self.idm_dx_limit, 1, indices).flatten()
+        if self.mobil_boundaries is not None:
+            agents = torch.arange(self.n_env, device=self.device)[:, None]
+            data["mobil_boundaries"] = self.mobil_boundaries[agents, indices].flatten(0, 1)
         self.last_sampled = data.batch_size[0]
         valid = torch.gather(self.valid, 1, indices).reshape(self.n_env * batch_size)
         # No rejection-resampling, priorities, padding loss, or fixed-size refill.

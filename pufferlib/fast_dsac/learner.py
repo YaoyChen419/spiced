@@ -15,6 +15,7 @@ from tensordict import TensorDict
 from .settings import DRIVE_ACTION_DIMS, model_spec, memory_from_spec
 from .config import BaseArgs
 from .networks import Actor, Critic
+from .mobil import mobil_loss
 from .computation import (per_inputs, prepare_actor, sample_actor, current_q,
                               successor_q, policy_q, replay_mean, target_bounds,
                               critic_means, prepare_history_actor, shared_features, shared_current_q,
@@ -49,6 +50,13 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
     if not math.isfinite(args.idm_lambda) or args.idm_lambda < 0:
         raise ValueError("idm_lambda must be finite and nonnegative")
     use_idm = args.idm_lambda > 0
+    if not math.isfinite(args.mobil_lambda) or args.mobil_lambda < 0:
+        raise ValueError("mobil_lambda must be finite and nonnegative")
+    use_mobil = args.mobil_lambda > 0
+    if use_mobil and (not actor_updates_trunk or not recurrent or n_act != 3 or anchor is not None or
+                      args.anchor_lambda != 0 or
+                      not math.isfinite(args.mobil_safe_braking) or args.mobil_safe_braking <= 0):
+        raise ValueError("MOBIL requires recurrent Mode B, continuous delta_local, positive safe braking and no BC anchor")
     if use_idm and (not actor_updates_trunk or not recurrent or n_act not in DRIVE_ACTION_DIMS.values()
                     or anchor is not None or args.anchor_lambda != 0):
         raise ValueError("IDM requires Mode B shared Drive-LSTM, continuous classic or delta_local and no BC anchor")
@@ -255,33 +263,33 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
         diagnostic_parameters = tuple(p for group in grad_groups.values() for p in group)
     grad_log_countdown = grad_log_interval
 
-    def measure_shared_gradients(td_loss, policy_loss, logs_dict, *, weighted_regularizer=None):
+    def measure_shared_gradients(td_loss, terms, logs_dict):
         # Diagnostic VJPs never accumulate into .grad; retain the graph for the real backward.
-        td = torch.autograd.grad(scaler.scale(td_loss), diagnostic_parameters,
-                                 retain_graph=True, materialize_grads=True)
-        actor = torch.autograd.grad(scaler.scale(policy_loss), diagnostic_parameters,
-                                    retain_graph=True, materialize_grads=True)
-        regularizer = None
-        if weighted_regularizer is not None:
-            regularizer = torch.autograd.grad(scaler.scale(weighted_regularizer), diagnostic_parameters,
-                                              retain_graph=True, materialize_grads=True)
+        gradients = {
+            key: torch.autograd.grad(scaler.scale(loss), diagnostic_parameters,
+                                     retain_graph=True, materialize_grads=True)
+            for key, loss in {"td": td_loss, **terms}.items()
+        }
         scale = scaler.scale(torch.ones_like(td_loss.detach()))
         offset = 0
         for name, group in grad_groups.items():
             end = offset + len(group)
-            q = torch.cat([g.detach().flatten().float() for g in td[offset:end]]) / scale
-            a = torch.cat([g.detach().flatten().float() for g in actor[offset:end]]) / scale
+            vectors = {key: torch.cat([g.detach().flatten().float() for g in grads[offset:end]]) / scale
+                       for key, grads in gradients.items()}
+            q = vectors["td"]
+            a = sum(vectors[key] for key in terms)
+            joint = q + a
+            joint_squared = (joint @ joint).clamp_min(1e-24)
             q_norm, a_norm = q.norm(), a.norm()
             prefix = f"shared_gradients/{name}"
-            logs_dict[f"{prefix}_td_norm"] = q_norm
+            for key, vector in vectors.items():
+                metric = key + "_weighted" if key in ("bc", "idm", "mobil") else key
+                logs_dict[f"{prefix}_{metric}_norm"] = vector.norm()
+                logs_dict[f"{prefix}_{key}_joint_share"] = (vector @ joint) / joint_squared
             logs_dict[f"{prefix}_actor_norm"] = a_norm
             logs_dict[f"{prefix}_td_to_actor_norm"] = q_norm / a_norm.clamp_min(1e-12)
             logs_dict[f"{prefix}_cosine"] = ((q / q_norm.clamp_min(1e-12)) @
                                             (a / a_norm.clamp_min(1e-12))).clamp(-1, 1)
-            if regularizer is not None:
-                reg_norm = torch.cat([g.detach().flatten().float() for g in regularizer[offset:end]]).norm()
-                name = "idm" if use_idm else "bc"
-                logs_dict[f"{prefix}_{name}_weighted_norm"] = reg_norm / scale
             offset = end
 
     def update_main(data, meanstd, logs_dict, history=None, return_td_errors=False, inputs=None, prepared=None,
@@ -426,11 +434,11 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             qf_loss = qf1_loss + qf2_loss
             total_loss = qf_loss
             if joint:
-                actor_loss, alpha_loss, weighted_regularizer = policy_losses(
+                actor_loss, alpha_loss, terms = policy_losses(
                     data, logs_dict, history, inputs, anchor_target=anchor_target, encoded=encoded)
                 total_loss = total_loss + (actor_loss + alpha_loss)
         if measure_gradients:
-            measure_shared_gradients(qf_loss, actor_loss, logs_dict, weighted_regularizer=weighted_regularizer)
+            measure_shared_gradients(qf_loss, terms, logs_dict)
         if shared:
             clear_shared_phase()
         else:
@@ -530,7 +538,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
             actor_loss = replay_mean(-qf_value + log_alpha.exp().detach() * new_log_prob, per_weights, learning_mask)
             logs_dict["actor_loss"] = actor_loss.detach()
             alpha_loss = -log_alpha * replay_mean(new_log_prob.detach() + target_entropy, per_weights, learning_mask)
-            weighted_regularizer = None
+            terms = {"fastdsac_actor": actor_loss}
             if anchor_target is not None:
                 from .anchor import kl_anchor
                 with autocast(device_type=amp_device_type, enabled=False):
@@ -538,6 +546,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 logs_dict["anchor/base_actor_loss"] = actor_loss.detach()
                 logs_dict["anchor/raw_kl"] = raw_kl.detach()
                 weighted_regularizer = args.anchor_lambda * raw_kl
+                terms["bc"] = weighted_regularizer
                 logs_dict["anchor/weighted_kl"] = weighted_regularizer.detach()
                 logs_dict["anchor/lambda"] = raw_kl.new_tensor(args.anchor_lambda)
                 actor_loss = actor_loss + weighted_regularizer
@@ -552,6 +561,7 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                                                        reduction="none", beta=0.01)
                 raw_idm = replay_mean(penalty, per_weights, learning_mask)
                 weighted_regularizer = args.idm_lambda * raw_idm
+                terms["idm"] = weighted_regularizer
                 actor_loss = actor_loss + weighted_regularizer
                 has_bound = eligible if learning_mask is None else learning_mask & eligible
                 violations = eligible & (excess > 0)
@@ -560,10 +570,18 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 logs_dict["idm/mean_violation_rate"] = replay_mean(violations.float(), mask=has_bound)
                 logs_dict["idm/raw_loss"] = raw_idm.detach()
                 logs_dict["idm/weighted_loss"] = weighted_regularizer.detach()
+            if use_mobil:
+                raw_mobil = mobil_loss(parameters[0][inverse], data["mobil_boundaries"],
+                                      per_weights, learning_mask, logs_dict)
+                weighted_mobil = args.mobil_lambda * raw_mobil
+                terms["mobil"] = weighted_mobil
+                actor_loss = actor_loss + weighted_mobil
+                logs_dict["mobil/raw_loss"] = raw_mobil.detach()
+                logs_dict["mobil/weighted_loss"] = weighted_mobil.detach()
             entropy = replay_mean(-new_log_prob, mask=learning_mask)
         logs_dict["entropy"] = entropy.detach()
         logs_dict["alpha_loss"] = alpha_loss.detach()
-        return actor_loss, alpha_loss, weighted_regularizer
+        return actor_loss, alpha_loss, terms
 
     def step_policy(logs_dict):
         scaler.unscale_(actor_optimizer)

@@ -9,7 +9,7 @@ from .settings import DRIVE_ACTION_DIMS
 class DriveTransitions:
     """Own outstanding actions by stable ID across native partial-worker recv."""
 
-    def __init__(self, vecenv, device, *, store_idm_dx=True):
+    def __init__(self, vecenv, device, *, store_idm_dx=True, store_mobil=True):
         self.vecenv = vecenv
         self.device = device
         self.num_agents = vecenv.num_agents
@@ -29,6 +29,8 @@ class DriveTransitions:
             raise pufferlib.APIUsageError("Drive transition side channel must be enabled")
         self.capture_idm_dx = getattr(vecenv.driver_env, "capture_idm_dx", False)
         self.store_idm_dx = self.capture_idm_dx and store_idm_dx
+        self.capture_mobil = getattr(vecenv.driver_env, "capture_mobil", False)
+        self.store_mobil = self.capture_mobil and store_mobil
         self.dead = np.zeros(self.num_agents, dtype=bool)
         self.pending = np.zeros(self.num_agents, dtype=bool)
         self.previous_obs = torch.zeros((self.num_agents, self.n_obs), device=device)
@@ -95,6 +97,8 @@ class DriveTransitions:
         covered = np.zeros(ids.size, dtype=bool)
         next_observations = observations.clone()
         idm_dx_limit = np.empty(ids.size, dtype=np.float32) if self.store_idm_dx else None
+        mobil_boundaries = np.empty((ids.size, 16), dtype=np.float32) if self.store_mobil else None
+        mobil_entries = mobil_unsafe = mobil_prohibited = 0
         idm_executed = idm_bounded = idm_exceeded = 0
         environment_infos = []
         for info in infos:
@@ -116,6 +120,17 @@ class DriveTransitions:
                 if limits.shape != (count,) or limits.dtype != np.float32:
                     raise pufferlib.APIUsageError("IDM limits differ from the declared agent count or dtype")
                 idm_dx_limit[metadata_rows] = limits
+            if self.capture_mobil:
+                bounds = np.asarray(transition.get("mobil_boundaries"))
+                if bounds.shape != (count, 18) or bounds.dtype != np.float32:
+                    raise pufferlib.APIUsageError("MOBIL boundaries differ from the declared agent count or dtype")
+                bounds = bounds.reshape(count, 2, 9)
+                if mobil_boundaries is not None:
+                    mobil_boundaries[metadata_rows] = bounds[..., :8].reshape(count, 16)
+                entries = bounds[pending_action_valid[metadata_rows], :, 8]
+                mobil_entries += int(np.count_nonzero(entries))
+                mobil_unsafe += int(np.count_nonzero(entries == 2))
+                mobil_prohibited += int(np.count_nonzero(entries == 3))
             if self.capture_idm_dx:
                 status = np.asarray(transition.get("idm_dx_status"))
                 if status.shape != (count,) or status.dtype != np.uint8:
@@ -175,10 +190,13 @@ class DriveTransitions:
         }, batch_size=[order.size], device=self.device)
         if idm_dx_limit is not None:
             data["idm_dx_limit"] = torch.as_tensor(idm_dx_limit[order], device=self.device)
+        if mobil_boundaries is not None:
+            data["mobil_boundaries"] = torch.as_tensor(mobil_boundaries[order], device=self.device)
         self.pending[ids] = False
         self.last_environment_infos = environment_infos
         self.last_raw_rewards = rewards
         self.last_idm_dx_counts = idm_executed, idm_bounded, idm_exceeded
+        self.last_mobil_counts = mobil_entries, mobil_unsafe, mobil_prohibited
         self.last_valid_count = int(np.count_nonzero(valid[order]))
         self.last_cpu_events = (torch.from_numpy(valid[order]),
                                 torch.from_numpy((terminated | truncated)[order]))

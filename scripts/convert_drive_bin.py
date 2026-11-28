@@ -251,7 +251,7 @@ def parse_new(path):
     }
 
 
-def parse_current(path):
+def parse_current(path, *, road_points=False):
     r = Reader(path)
     scenario_id = clean_cstr(r.read_bytes(16))
     sdc_track_index = r.read("i")
@@ -268,7 +268,7 @@ def parse_current(path):
         size = r.read("i")
         xs = r.read_array("f", size)
         ys = r.read_array("f", size)
-        r.read_array("f", size)
+        zs = r.read_array("f", size)
         entity = {
             "idx": idx,
             "scenario_int": scenario_int,
@@ -289,6 +289,8 @@ def parse_current(path):
             entity["first_heading"] = next((h for h, v in zip(headings, valid) if v), None)
             objects.append(entity)
         else:
+            if road_points:
+                entity["points"] = (xs, ys, zs)
             roads.append(entity)
         entity["width"] = r.read("f")
         entity["length"] = r.read("f")
@@ -310,6 +312,7 @@ def parse_current(path):
         "road_type_counts": counts(e["type"] for e in roads),
         "sample_objects": objects[:3],
         "sample_roads": roads[:5],
+        **({"roads": roads} if road_points else {}),
     }
 
 

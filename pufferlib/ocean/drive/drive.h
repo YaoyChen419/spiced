@@ -541,6 +541,10 @@ struct Drive {
     float *transition_observations;
     float *idm_dx_limits;
     unsigned char *idm_dx_status;
+    float *mobil_boundaries;
+    float *mobil_rules;
+    int mobil_rule_count;
+    float mobil_safe_braking;
     unsigned char *transition_terminals;
     unsigned char *transition_final_valid;
     Log log;
@@ -1827,6 +1831,9 @@ void init(Drive *env) {
     env->transition_observations = NULL;
     env->idm_dx_limits = NULL;
     env->idm_dx_status = NULL;
+    env->mobil_boundaries = NULL;
+    env->mobil_rules = NULL;
+    env->mobil_rule_count = 0;
     env->transition_terminals = NULL;
     env->transition_final_valid = NULL;
     env->human_agent_idx = 0;
@@ -1895,6 +1902,7 @@ void c_close(Drive *env) {
     free(env->expert_static_agent_indices);
     free(env->ini_file);
     free(env->tracks_to_predict_indices);
+    free(env->mobil_rules);
     idm_free(env);
     env->tracks_to_predict_indices = NULL;
 }
@@ -1945,6 +1953,8 @@ float normalize_heading(float heading) {
         heading += 2 * M_PI;
     return heading;
 }
+
+static void mobil_record_entry(Drive *env, int action_idx, float dx, float dy, float yaw);
 
 static void record_idm_action(Drive *env, const Entity *agent, int action_idx, float normalized_action) {
     if (env->idm_dx_status && agent->controller == CONTROLLER_POLICY) {
@@ -2124,6 +2134,8 @@ void move_dynamics(Drive *env, int action_idx, int agent_idx) {
         agent->heading_y = sinf(agent->heading);
         agent->vx = global_dx / env->dt;
         agent->vy = global_dy / env->dt;
+        if (env->mobil_boundaries && agent->controller == CONTROLLER_POLICY)
+            mobil_record_entry(env, action_idx, action_dx, action_dy, action_dyaw);
     } else {
         // JERK dynamics model
         // Extract action components
@@ -2782,12 +2794,15 @@ void c_step(Drive *env) {
         for (int i = 0; i < env->active_agent_count; i++) {
             env->truncations[i] = 1;
             env->terminals[i] = 1;
-            if (env->idm_dx_limits)
-                env->idm_dx_limits[i] = IDM_DX_INACTIVE;
         }
+        if (env->idm_dx_limits)
+            for (int i = 0; i < env->active_agent_count; i++)
+                env->idm_dx_limits[i] = IDM_DX_INACTIVE;
+        if (env->mobil_boundaries)
+            memset(env->mobil_boundaries, 0, env->active_agent_count * MOBIL_LABEL_WIDTH * sizeof(float));
         return;
     }
-    if (env->idm_dx_limits)
+    if (env->idm_dx_limits || env->mobil_boundaries)
         idm_compute_following_dx_limits(env, env->idm_dx_limits);
 
     // printf("t = %d \n", env->timestep);

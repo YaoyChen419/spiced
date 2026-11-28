@@ -46,6 +46,8 @@ class BaseArgs:
     anchor_path: str = ""
     anchor_lambda: float = 0.0
     idm_lambda: float = 0.0
+    mobil_lambda: float = 0.0
+    mobil_safe_braking: float = 3.0
 
     # Actor
     std_min: float = 0.001

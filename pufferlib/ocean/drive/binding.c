@@ -5,12 +5,14 @@
 #define MY_PUT
 static PyObject *set_transition_buffers(PyObject *self, PyObject *args);
 static PyObject *set_idm_dx_buffer(PyObject *self, PyObject *args);
+static PyObject *set_mobil_buffer(PyObject *self, PyObject *args);
 static PyObject *ranked_scene_info(PyObject *self, PyObject *args);
 static PyObject *collect_ranked_sdc_il(PyObject *self, PyObject *args);
 static PyObject *ranked_map_version(PyObject *self, PyObject *unused) {
     return PyLong_FromLong(2);
 }
 #define MY_METHODS {"set_transition_buffers", set_transition_buffers, METH_VARARGS, "Attach optional transition outputs"}, \
+                   {"set_mobil_buffer", set_mobil_buffer, METH_VARARGS, "Attach MOBIL boundary labels and map rules"}, \
                    {"set_idm_dx_buffer", set_idm_dx_buffer, METH_VARARGS, "Attach longitudinal IDM labels"}, \
                    {"ranked_map_version", ranked_map_version, METH_NOARGS, "Ranked map interface version"}, \
                    {"ranked_scene_info", ranked_scene_info, METH_VARARGS, "Read ranked arena counts and timing"}, \
@@ -106,6 +108,69 @@ static PyObject *set_idm_dx_buffer(PyObject *self, PyObject *args) {
     }
     env->idm_dx_limits = PyArray_DATA(array);
     env->idm_dx_status = status ? PyArray_DATA(status) : NULL;
+    Py_RETURN_NONE;
+}
+
+static PyObject *set_mobil_buffer(PyObject *self, PyObject *args) {
+    PyObject *handle;
+    PyArrayObject *labels, *rules;
+    double safe_braking;
+    const char *scene_id;
+    if (!PyArg_ParseTuple(args, "OO!O!ds", &handle,
+                          &PyArray_Type, &labels, &PyArray_Type, &rules, &safe_braking, &scene_id))
+        return NULL;
+    Env *env = unpack_env(args);
+    if (!env)
+        return NULL;
+    if (!env->transition_observations || env->dynamics_model != DELTA_LOCAL || env->action_type != 1 ||
+        !isfinite(safe_braking) || safe_braking <= 0.0 ||
+        PyArray_TYPE(labels) != NPY_FLOAT32 || PyArray_NDIM(labels) != 2 || !PyArray_ISCARRAY(labels) ||
+        PyArray_DIM(labels, 0) != env->active_agent_count || PyArray_DIM(labels, 1) != MOBIL_LABEL_WIDTH ||
+        PyArray_TYPE(rules) != NPY_FLOAT32 || PyArray_NDIM(rules) != 2 || !PyArray_ISCARRAY(rules) ||
+        PyArray_DIM(rules, 1) != MOBIL_RULE_WIDTH || PyArray_DIM(rules, 0) > INT32_MAX) {
+        PyErr_SetString(PyExc_ValueError, "Invalid MOBIL labels, map rules or braking threshold");
+        return NULL;
+    }
+    int count = (int)PyArray_DIM(rules, 0);
+    if (scene_id[0] && (strlen(scene_id) != strnlen(env->scenario_id, 16) ||
+                        strncmp(scene_id, env->scenario_id, 16) != 0)) {
+        PyErr_SetString(PyExc_ValueError, "MOBIL sidecar scenario differs from the simulator map");
+        return NULL;
+    }
+    const float *data = PyArray_DATA(rules);
+    for (int row = 0; row < count; row++) {
+        const float *rule = data + (size_t)row * MOBIL_RULE_WIDTH;
+        for (int j = 0; j < MOBIL_RULE_WIDTH; j++) {
+            if (!isfinite(rule[j])) {
+                PyErr_SetString(PyExc_ValueError, "Nonfinite MOBIL map rule");
+                return NULL;
+            }
+        }
+        if (rule[0] < 0 || rule[0] >= env->num_roads || (rule[1] != 1 && rule[1] != -1) ||
+            rule[2] < -1 || rule[2] >= env->num_roads || rule[3] < 0 || rule[3] >= env->num_roads ||
+            truncf(rule[0]) != rule[0] || truncf(rule[2]) != rule[2] || truncf(rule[3]) != rule[3] ||
+            (row && rule[0] < rule[-MOBIL_RULE_WIDTH]) ||
+            rule[4] < 0 || rule[5] <= rule[4] ||
+            (rule[2] >= 0 && (rule[6] < 0 || rule[7] <= rule[6])) ||
+            env->entities[env->num_objects + (int)rule[0]].type != ROAD_LANE ||
+            (rule[2] >= 0 && env->entities[env->num_objects + (int)rule[2]].type != ROAD_LANE) ||
+            (env->entities[env->num_objects + (int)rule[3]].type != ROAD_LINE &&
+             env->entities[env->num_objects + (int)rule[3]].type != ROAD_EDGE)) {
+            PyErr_SetString(PyExc_ValueError, "MOBIL rules do not match the map geometry");
+            return NULL;
+        }
+    }
+    size_t bytes = (size_t)PyArray_NBYTES(rules);
+    float *copy = bytes ? malloc(bytes) : NULL;
+    if (bytes && !copy)
+        return PyErr_NoMemory();
+    if (bytes)
+        memcpy(copy, data, bytes);
+    free(env->mobil_rules);
+    env->mobil_rules = copy;
+    env->mobil_rule_count = count;
+    env->mobil_safe_braking = (float)safe_braking;
+    env->mobil_boundaries = PyArray_DATA(labels);
     Py_RETURN_NONE;
 }
 

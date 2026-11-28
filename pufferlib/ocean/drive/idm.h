@@ -881,12 +881,19 @@ static float idm_following_dx_limit(Drive *env, int ego_idx, const IDMFollowingM
     return clip(reference, lower, upper) / DELTA_MAX_DX;
 }
 
-// Called before stepping the simulator; one label per active action slot.
+#include "mobil.h"
+
+// Build the analytic labels from the same pre-action state and lane matches.
 static inline void idm_compute_following_dx_limits(Drive *env, float *limits) {
+    if (env->mobil_boundaries)
+        memset(env->mobil_boundaries, 0, env->active_agent_count * MOBIL_LABEL_WIDTH * sizeof(float));
+    if (!limits && !env->mobil_rule_count)
+        return;
     if ((env->dynamics_model != CLASSIC && env->dynamics_model != DELTA_LOCAL) ||
         env->action_type != 1 || !isfinite(env->dt) || env->dt <= 0.0f) {
-        for (int i = 0; i < env->active_agent_count; i++)
-            limits[i] = IDM_DX_INACTIVE;
+        if (limits)
+            for (int i = 0; i < env->active_agent_count; i++)
+                limits[i] = IDM_DX_INACTIVE;
         return;
     }
     IDMFollowingMatch matches[env->num_objects > 0 ? env->num_objects : 1];
@@ -899,16 +906,22 @@ static inline void idm_compute_following_dx_limits(Drive *env, float *limits) {
             has_candidate = 1;
     }
     if (!has_candidate) {
-        for (int i = 0; i < env->active_agent_count; i++)
-            limits[i] = IDM_DX_INACTIVE;
+        if (limits)
+            for (int i = 0; i < env->active_agent_count; i++)
+                limits[i] = IDM_DX_INACTIVE;
         return;
     }
     for (int i = 0; i < env->static_agent_count; i++) {
         int idx = env->static_agent_indices[i];
         matches[idx] = idm_match_following_lane(env, idx);
     }
-    for (int i = 0; i < env->active_agent_count; i++)
-        limits[i] = idm_following_dx_limit(env, env->active_agent_indices[i], matches);
+    for (int i = 0; i < env->active_agent_count; i++) {
+        int idx = env->active_agent_indices[i];
+        if (limits)
+            limits[i] = idm_following_dx_limit(env, idx, matches);
+        if (env->mobil_boundaries)
+            mobil_following_boundaries(env, idx, matches, env->mobil_boundaries + i * MOBIL_LABEL_WIDTH);
+    }
 }
 
 static void move_idm(Drive *env, int agent_idx) {

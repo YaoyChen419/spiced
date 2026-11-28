@@ -130,6 +130,9 @@ class Drive(pufferlib.PufferEnv):
         async_resets=True,
         capture_transitions=False,
         capture_idm_dx=False,
+        mobil_map_dir="",
+        capture_mobil=False,
+        mobil_safe_braking=3.0,
     ):
         if ranked_tasks_path and not ranked_manifest:
             raise ValueError("ranked_tasks_path requires ranked_manifest")
@@ -147,6 +150,11 @@ class Drive(pufferlib.PufferEnv):
             self._ranked_maps = load_ranked_maps(ranked_manifest, ranked_tasks_path, num_maps)
             max_scene_actors = 0
         self.capture_transitions = capture_transitions
+        self.capture_mobil = bool(capture_transitions and capture_mobil)
+        self.mobil_map_dir = mobil_map_dir
+        self.mobil_safe_braking = mobil_safe_braking
+        if self.capture_mobil and (not os.path.isdir(mobil_map_dir) or not hasattr(binding, "set_mobil_buffer")):
+            raise pufferlib.APIUsageError("MOBIL requires prepared map sidecars and a rebuilt Drive binding")
         self.capture_idm_dx = bool(capture_transitions and capture_idm_dx)
         if self.capture_idm_dx and not hasattr(binding, "set_idm_dx_buffer"):
             raise pufferlib.APIUsageError("IDM label capture requires a rebuilt Drive binding")
@@ -343,6 +351,7 @@ class Drive(pufferlib.PufferEnv):
         self.transition_final_valid = np.zeros(self.num_agents, dtype=np.uint8) if capture_transitions else None
         self.idm_dx_limits = np.empty(self.num_agents, dtype=np.float32) if self.capture_idm_dx else None
         self.idm_dx_status = np.empty(self.num_agents, dtype=np.uint8) if self.capture_idm_dx else None
+        self.mobil_boundaries = np.empty((self.num_agents, 18), dtype=np.float32) if self.capture_mobil else None
         self.env_ids = []
         for i in range(num_envs):
             cur = agent_offsets[i]
@@ -398,6 +407,8 @@ class Drive(pufferlib.PufferEnv):
                 )
                 if self.capture_idm_dx:
                     binding.set_idm_dx_buffer(env_id, self.idm_dx_limits[cur:nxt], self.idm_dx_status[cur:nxt])
+                if self.capture_mobil:
+                    self._attach_mobil(env_id, map_ids[i], cur, nxt)
             self.env_ids.append(env_id)
 
         # Approximation to check if we should ever resample or not
@@ -427,6 +438,14 @@ class Drive(pufferlib.PufferEnv):
             self.transition_terminals.fill(0)
             self.transition_final_valid.fill(0)
         return self.observations, []
+
+    def _attach_mobil(self, env_id, map_id, start, end):
+        path = os.path.join(self.mobil_map_dir, f"map_{map_id:03d}.mobil.npz")
+        rules, scene_id = np.empty((0, 8), dtype=np.float32), ""
+        if os.path.isfile(path):
+            with np.load(path, allow_pickle=False) as sidecar:
+                rules, scene_id = sidecar["rules"], sidecar["scene_id"].item()
+        binding.set_mobil_buffer(env_id, self.mobil_boundaries[start:end], rules, self.mobil_safe_braking, scene_id)
 
     def resample_maps(self):
         """Resample environment maps."""
@@ -509,6 +528,8 @@ class Drive(pufferlib.PufferEnv):
                 )
                 if self.capture_idm_dx:
                     binding.set_idm_dx_buffer(env_id, self.idm_dx_limits[cur:nxt], self.idm_dx_status[cur:nxt])
+                if self.capture_mobil:
+                    self._attach_mobil(env_id, map_ids[i], cur, nxt)
             self.env_ids.append(env_id)
         self.c_envs = binding.vectorize(*self.env_ids)
         self._resample_count += 1
@@ -529,6 +550,8 @@ class Drive(pufferlib.PufferEnv):
             if self.capture_idm_dx:
                 idm_dx_limit = self.idm_dx_limits.copy()
                 idm_dx_status = self.idm_dx_status.copy()
+            if self.capture_mobil:
+                mobil_boundaries = self.mobil_boundaries.copy()
 
         self.tick += 1
         info = []
@@ -564,6 +587,8 @@ class Drive(pufferlib.PufferEnv):
             if self.capture_idm_dx:
                 transition["idm_dx_limit"] = idm_dx_limit
                 transition["idm_dx_status"] = idm_dx_status
+            if self.capture_mobil:
+                transition["mobil_boundaries"] = mobil_boundaries
             info.append({"_spiced_transition": transition})
         return (self.observations, self.rewards, self.terminals, self.truncations, info)
 
