@@ -28,7 +28,7 @@ from .collection import DriveTransitions
 from .learner import build_fastdsac
 from .replay_adapter import DriveReplay
 from .settings import configuration as replay_configuration, learning_budget, beta_value
-from .settings import project_native, resolve_vector_units, native_inline
+from .settings import DRIVE_ACTION_DIMS, project_native, resolve_vector_units, native_inline
 from .utils import mark_step
 
 
@@ -133,8 +133,8 @@ def _configuration(env_name, full_args):
     config["fastdsac_parameter_source"] = "external_json" if path else "project_ini"
     config["fastdsac_inline_overrides"] = inline_overrides
     env = config["env"]
-    if env["dynamics_model"] != "delta_local":
-        raise pufferlib.APIUsageError("This integration contract uses delta_local")
+    if env["dynamics_model"] not in DRIVE_ACTION_DIMS:
+        raise pufferlib.APIUsageError("FastDSAC requires classic or delta_local dynamics")
     if env.get("lambda_value", 0) != 0 or not env.get("fix_lambdas", True):
         raise pufferlib.APIUsageError("The native FastDSAC baseline does not add an anchor loss")
     if config["vec"].get("backend", "Multiprocessing") not in ("Multiprocessing", "Serial"):
@@ -181,7 +181,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
     owns_env = vecenv is None
     vecenv = vecenv or load_env(env_name, config)
     try:
-        transitions = DriveTransitions(vecenv, device)
+        transitions = DriveTransitions(vecenv, device, store_idm_dx=args.idm_lambda > 0)
         args.num_envs = transitions.num_agents
         resolve_vector_units(args, config, args.num_envs)
         projection = config["fastdsac_platform_projection"]
@@ -257,7 +257,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             replay = replay_type(args.num_envs, args.buffer_size, transitions.n_obs,
                                  transitions.n_act, args.gamma, device,
                                  **({**per_kwargs, "timeout_bootstrap": memory_config["timeout_bootstrap"]} if use_per else {}))
-        if transitions.capture_idm_dx:
+        if transitions.store_idm_dx:
             replay.enable_idm_dx()
         replay.partition_workers(transitions.agents_per_worker)
         observations = (collector.reset(args.seed) if recurrent else transitions.reset(args.seed))
@@ -317,6 +317,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
         history_rejected, current_tokens, successor_tokens, empty_batches = (
             counters.get(key, 0) for key in ("history_rejected", "current_tokens", "successor_tokens", "empty_batches"))
         environment_stats = defaultdict(list)
+        idm_executed = idm_bounded = idm_exceeded = 0
         all_logs = []
         pending_shared_gradients = {}
         train_interval = config["train"].get("train_interval_agent_steps", 0)
@@ -377,6 +378,11 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                 agent_steps += int(transitions.masks.sum())
                 received += transitions.receive_agents
                 valid_received += transitions.last_valid_count
+                if transitions.capture_idm_dx:
+                    executed, bounded, exceeded = transitions.last_idm_dx_counts
+                    idm_executed += executed
+                    idm_bounded += bounded
+                    idm_exceeded += exceeded
                 for info in transitions.last_environment_infos:
                     for key, value in pufferlib.unroll_nested_dict(info):
                         if isinstance(value, (list, tuple, np.ndarray)):
@@ -567,6 +573,15 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                 logs.update({"environment/" + key: float(np.mean(values))
                              for key, values in environment_stats.items()})
                 environment_stats.clear()
+                if transitions.capture_idm_dx:
+                    logs.update({"idm/executed_actions": idm_executed,
+                                 "idm/bounded_actions": idm_bounded,
+                                 "idm/exceeded_actions": idm_exceeded})
+                    if idm_executed:
+                        logs["idm/coverage"] = idm_bounded / idm_executed
+                    if idm_bounded:
+                        logs["idm/executed_violation_rate"] = idm_exceeded / idm_bounded
+                    idm_executed = idm_bounded = idm_exceeded = 0
                 logs.update({key: value for key, value in evaluation_logs.items()
                              if isinstance(value, (int, float))})
                 logs.update({key: value.item() for key, value in pending_shared_gradients.items()})

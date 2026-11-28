@@ -342,6 +342,7 @@ class Drive(pufferlib.PufferEnv):
         self.transition_terminals = np.zeros(self.num_agents, dtype=np.uint8) if capture_transitions else None
         self.transition_final_valid = np.zeros(self.num_agents, dtype=np.uint8) if capture_transitions else None
         self.idm_dx_limits = np.empty(self.num_agents, dtype=np.float32) if self.capture_idm_dx else None
+        self.idm_dx_status = np.empty(self.num_agents, dtype=np.uint8) if self.capture_idm_dx else None
         self.env_ids = []
         for i in range(num_envs):
             cur = agent_offsets[i]
@@ -396,7 +397,7 @@ class Drive(pufferlib.PufferEnv):
                     self.transition_terminals[cur:nxt], self.transition_final_valid[cur:nxt],
                 )
                 if self.capture_idm_dx:
-                    binding.set_idm_dx_buffer(env_id, self.idm_dx_limits[cur:nxt])
+                    binding.set_idm_dx_buffer(env_id, self.idm_dx_limits[cur:nxt], self.idm_dx_status[cur:nxt])
             self.env_ids.append(env_id)
 
         # Approximation to check if we should ever resample or not
@@ -507,7 +508,7 @@ class Drive(pufferlib.PufferEnv):
                     self.transition_terminals[cur:nxt], self.transition_final_valid[cur:nxt],
                 )
                 if self.capture_idm_dx:
-                    binding.set_idm_dx_buffer(env_id, self.idm_dx_limits[cur:nxt])
+                    binding.set_idm_dx_buffer(env_id, self.idm_dx_limits[cur:nxt], self.idm_dx_status[cur:nxt])
             self.env_ids.append(env_id)
         self.c_envs = binding.vectorize(*self.env_ids)
         self._resample_count += 1
@@ -527,6 +528,7 @@ class Drive(pufferlib.PufferEnv):
             final_observations = self.transition_observations[final_indices].copy()
             if self.capture_idm_dx:
                 idm_dx_limit = self.idm_dx_limits.copy()
+                idm_dx_status = self.idm_dx_status.copy()
 
         self.tick += 1
         info = []
@@ -561,6 +563,7 @@ class Drive(pufferlib.PufferEnv):
             }
             if self.capture_idm_dx:
                 transition["idm_dx_limit"] = idm_dx_limit
+                transition["idm_dx_status"] = idm_dx_status
             info.append({"_spiced_transition": transition})
         return (self.observations, self.rewards, self.terminals, self.truncations, info)
 

@@ -70,8 +70,9 @@ static PyObject *set_transition_buffers(PyObject *self, PyObject *args) {
 }
 
 static PyObject *set_idm_dx_buffer(PyObject *self, PyObject *args) {
-    if (PyTuple_Size(args) != 2) {
-        PyErr_SetString(PyExc_TypeError, "set_idm_dx_buffer expects handle and output array");
+    Py_ssize_t count = PyTuple_Size(args);
+    if (count != 2 && count != 3) {
+        PyErr_SetString(PyExc_TypeError, "set_idm_dx_buffer expects handle, limits and optional status");
         return NULL;
     }
     Env *env = unpack_env(args);
@@ -79,8 +80,8 @@ static PyObject *set_idm_dx_buffer(PyObject *self, PyObject *args) {
         return NULL;
     PyObject *obj = PyTuple_GetItem(args, 1);
     if (!PyArray_Check(obj) || !env->transition_observations ||
-        env->dynamics_model != DELTA_LOCAL || env->action_type != 1) {
-        PyErr_SetString(PyExc_ValueError, "IDM labels require transition capture and continuous delta_local");
+        (env->dynamics_model != CLASSIC && env->dynamics_model != DELTA_LOCAL) || env->action_type != 1) {
+        PyErr_SetString(PyExc_ValueError, "IDM labels require transition capture and continuous classic or delta_local");
         return NULL;
     }
     PyArrayObject *array = (PyArrayObject *)obj;
@@ -89,7 +90,22 @@ static PyObject *set_idm_dx_buffer(PyObject *self, PyObject *args) {
         PyErr_SetString(PyExc_ValueError, "Invalid IDM label buffer");
         return NULL;
     }
+    PyArrayObject *status = NULL;
+    if (count == 3) {
+        PyObject *obj = PyTuple_GetItem(args, 2);
+        if (!PyArray_Check(obj)) {
+            PyErr_SetString(PyExc_TypeError, "IDM status must be a NumPy array");
+            return NULL;
+        }
+        status = (PyArrayObject *)obj;
+        if (PyArray_TYPE(status) != NPY_UINT8 || PyArray_NDIM(status) != 1 ||
+            !PyArray_ISCARRAY(status) || PyArray_DIM(status, 0) != env->active_agent_count) {
+            PyErr_SetString(PyExc_ValueError, "Invalid IDM status buffer");
+            return NULL;
+        }
+    }
     env->idm_dx_limits = PyArray_DATA(array);
+    env->idm_dx_status = status ? PyArray_DATA(status) : NULL;
     Py_RETURN_NONE;
 }
 

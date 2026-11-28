@@ -11,7 +11,8 @@ import sys
 import numpy as np
 import torch
 
-from .settings import ARCHITECTURES, RECURRENT_ARCHITECTURES, checkpoint_model_spec, checkpoint_collection_spec, validate_selection, validate_timeout_selection
+from .settings import (ARCHITECTURES, DRIVE_ACTION_DIMS, RECURRENT_ARCHITECTURES,
+                       checkpoint_model_spec, checkpoint_collection_spec, validate_selection, validate_timeout_selection)
 from .checkpoint import read_checkpoint, resolve_path
 from .policy import load_policy
 from pufferlib.utils import wosac_log_metrics
@@ -86,8 +87,11 @@ def _evaluate(request, output_dir):
     config["train"]["use_rnn"] = spec["architecture"] in RECURRENT_ARCHITECTURES
     config["env"].update(action_type="continuous", uses_memory=False, memory_size=0,
                           capture_transitions=False, reg_mode="None")
-    if config["env"]["dynamics_model"] != "delta_local" or config["env"].get("lambda_value", 0) != 0:
-        raise ValueError("Native FastDSAC evaluation requires delta_local and lambda_value=0")
+    # Evaluation uses its own maps; ranked manifests select and initialize training scenes.
+    config["env"].pop("ranked_manifest", None)
+    config["env"].pop("ranked_tasks_path", None)
+    if config["env"]["dynamics_model"] not in DRIVE_ACTION_DIMS or config["env"].get("lambda_value", 0) != 0:
+        raise ValueError("Native FastDSAC evaluation requires classic or delta_local and lambda_value=0")
     if config["eval"]["backend"] != "PufferEnv":
         raise ValueError("SPiCED per-scene evaluation currently requires the PufferEnv backend")
     # vector.make(PufferEnv) forwards env_kwargs, but does not forward its seed argument.

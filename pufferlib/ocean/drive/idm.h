@@ -745,7 +745,9 @@ typedef struct {
 static IDMFollowingMatch idm_match_following_lane(Drive *env, int agent_idx) {
     IDMFollowingMatch match = {.lane_idx = -1};
     const Entity *agent = &env->entities[agent_idx];
-    if (agent->type != VEHICLE || agent->removed || !agent->valid || agent->x == INVALID_POSITION ||
+    // Ranked replay and policy entry update live positions, not the initial-frame valid flag.
+    if (agent->type != VEHICLE || agent->removed || (!env->ranked_frames && !agent->valid) ||
+        agent->x == INVALID_POSITION ||
         !isfinite(agent->x) || !isfinite(agent->y) || !isfinite(agent->z) ||
         !isfinite(agent->vx) || !isfinite(agent->vy))
         return match;
@@ -819,7 +821,7 @@ static void idm_consider_following_leaders(Drive *env, int ego_idx, const IDMFol
 static float idm_following_dx_limit(Drive *env, int ego_idx, const IDMFollowingMatch *matches) {
     const Entity *ego = &env->entities[ego_idx];
     const IDMFollowingMatch *match = &matches[ego_idx];
-    if (ego->controller != CONTROLLER_POLICY || match->lane_idx < 0 || !isfinite(ego->prev_action_dx))
+    if (ego->controller != CONTROLLER_POLICY || match->lane_idx < 0)
         return IDM_DX_INACTIVE;
 
     IDMLeader leader = idm_no_leader();
@@ -831,6 +833,16 @@ static float idm_following_dx_limit(Drive *env, int ego_idx, const IDMFollowingM
     // The fallback speed supplies the free-road term without imposing a lower speed limit.
     float desired_speed = fmaxf(match->speed, IDM_DEFAULT_DESIRED_SPEED);
     float acceleration = idm_acceleration_from_speeds(match->speed, desired_speed, leader);
+    if (env->dynamics_model == CLASSIC) {
+        float speed = idm_signed_speed(&env->entities[ego_idx]);
+        if (speed < 0.0f || ego->stopped)
+            return IDM_DX_INACTIVE;
+        // Limit reference braking to the action range and to zero speed at the next step.
+        float lower = fmaxf(ACCEL_MIN, -speed / env->dt);
+        return clip(acceleration, lower, ACCEL_MAX) / ACCEL_MAX;
+    }
+    if (!isfinite(ego->prev_action_dx))
+        return IDM_DX_INACTIVE;
     float remaining = fmaxf(0.0f, match->speed + acceleration * env->dt) * env->dt;
     const Entity *road = &env->entities[match->lane_idx];
     float local_dx = 0.0f;
@@ -858,7 +870,8 @@ static float idm_following_dx_limit(Drive *env, int ego_idx, const IDMFollowingM
 
 // Called before stepping the simulator; one label per active action slot.
 static inline void idm_compute_following_dx_limits(Drive *env, float *limits) {
-    if (env->dynamics_model != DELTA_LOCAL || env->action_type != 1 || !isfinite(env->dt) || env->dt <= 0.0f) {
+    if ((env->dynamics_model != CLASSIC && env->dynamics_model != DELTA_LOCAL) ||
+        env->action_type != 1 || !isfinite(env->dt) || env->dt <= 0.0f) {
         for (int i = 0; i < env->active_agent_count; i++)
             limits[i] = IDM_DX_INACTIVE;
         return;

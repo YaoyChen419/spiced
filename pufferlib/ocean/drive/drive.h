@@ -540,6 +540,7 @@ struct Drive {
     // Optional Python-owned transition outputs; normal simulator buffers are untouched.
     float *transition_observations;
     float *idm_dx_limits;
+    unsigned char *idm_dx_status;
     unsigned char *transition_terminals;
     unsigned char *transition_final_valid;
     Log log;
@@ -1825,6 +1826,7 @@ void remove_bad_trajectories(Drive *env) {
 void init(Drive *env) {
     env->transition_observations = NULL;
     env->idm_dx_limits = NULL;
+    env->idm_dx_status = NULL;
     env->transition_terminals = NULL;
     env->transition_final_valid = NULL;
     env->human_agent_idx = 0;
@@ -1944,6 +1946,15 @@ float normalize_heading(float heading) {
     return heading;
 }
 
+static void record_idm_action(Drive *env, const Entity *agent, int action_idx, float normalized_action) {
+    if (env->idm_dx_status && agent->controller == CONTROLLER_POLICY) {
+        // 0: no executed action, 1: no bound, 2: within bound, 3: above bound.
+        float limit = env->idm_dx_limits[action_idx];
+        env->idm_dx_status[action_idx] = limit > 1.0f ? 1 :
+            (normalized_action > limit + 1e-6f ? 3 : 2);
+    }
+}
+
 void move_dynamics(Drive *env, int action_idx, int agent_idx) {
     Entity *agent = &env->entities[agent_idx];
     if (agent->removed)
@@ -1991,8 +2002,14 @@ void move_dynamics(Drive *env, int action_idx, int agent_idx) {
         float signed_speed = copysignf(speed_magnitude, v_dot_heading);
 
         // Update speed with acceleration
-        signed_speed = signed_speed + acceleration * env->dt;
-        signed_speed = clipSpeed(signed_speed);
+        float proposed_speed = signed_speed + acceleration * env->dt;
+        float next_speed = clipSpeed(proposed_speed);
+        if (env->idm_dx_status) {
+            // Compare the effective acceleration after the simulator's speed clamp.
+            float applied = next_speed == proposed_speed ? acceleration : (next_speed - signed_speed) / env->dt;
+            record_idm_action(env, agent, action_idx, applied / ACCEL_MAX);
+        }
+        signed_speed = next_speed;
         // Compute yaw rate
         float beta = tanh(.5 * tanf(steering));
 
@@ -2082,6 +2099,7 @@ void move_dynamics(Drive *env, int action_idx, int agent_idx) {
         agent->jerk_yaw = jerk_dyaw;
 
         agent->prev_action_dx = action_dx;
+        record_idm_action(env, agent, action_idx, action_dx / DELTA_MAX_DX);
         agent->prev_action_dy = action_dy;
         agent->prev_action_dyaw = action_dyaw;
 
@@ -2749,6 +2767,8 @@ static void move_agent_with_controller(Drive *env, int action_idx, int agent_idx
 void c_step(Drive *env) {
     if (env->idm_dx_limits)
         idm_compute_following_dx_limits(env, env->idm_dx_limits);
+    if (env->idm_dx_status)
+        memset(env->idm_dx_status, 0, env->active_agent_count * sizeof(unsigned char));
     if (env->transition_terminals)
         memset(env->transition_terminals, 0, env->active_agent_count * sizeof(unsigned char));
     if (env->transition_final_valid)

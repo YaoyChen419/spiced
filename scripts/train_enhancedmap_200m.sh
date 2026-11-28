@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 agent="${1:?Usage: GPU=0 bash scripts/train_enhancedmap_200m.sh fastdsac|ppo [scene_actor_cap]}"
 cap="${2:-64}"
+dynamics="${DYNAMICS_MODEL:-delta_local}"
 base="${SPICED_BASE:-/home2T/cyy/spiced}"
 py="${PYTHON:-$base/.venv/bin/python}"
 maps="$base/resources/drive/binaries/training_idm_2000"
@@ -60,13 +61,16 @@ case "$agent" in
 esac
 
 run="${agent}-enhanced2000-cap${cap}-200M-seed42-$(date +%Y%m%d-%H%M%S)"
+if [[ "$dynamics" == classic ]]; then
+  run="${run}-classic"
+fi
 if [[ "$agent" == fastdsac && -n "${IDM_LAMBDA:-}" ]]; then
   run="${run}-idm${IDM_LAMBDA}"
 fi
 common=(
   --agent "$agent"
   --env.map-dir "$maps" --env.num-maps 2000
-  --env.action-type continuous --env.dynamics-model delta_local
+  --env.action-type continuous --env.dynamics-model "$dynamics"
   --env.init-steps 0 --env.init-mode create_all_valid --env.control-mode control_mixed_play
   --env.sdc-controller policy --env.non-sdc-controller policy
   --env.max-controlled-agents 32 --env.max-scene-actors "$cap"

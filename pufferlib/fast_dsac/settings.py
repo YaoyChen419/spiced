@@ -4,6 +4,9 @@ import json
 from .config import BaseArgs
 
 
+DRIVE_ACTION_DIMS = {"classic": 2, "delta_local": 3}
+
+
 ALIASES = {
     "train.seed": ("seed",),
     "train.torch_deterministic": ("torch_deterministic",),

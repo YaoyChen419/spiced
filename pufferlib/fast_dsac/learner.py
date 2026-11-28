@@ -12,7 +12,7 @@ from torch.amp import autocast, GradScaler
 from torch.distributions import Normal
 from tensordict import TensorDict
 
-from .settings import model_spec, memory_from_spec
+from .settings import DRIVE_ACTION_DIMS, model_spec, memory_from_spec
 from .config import BaseArgs
 from .networks import Actor, Critic
 from .computation import (per_inputs, prepare_actor, sample_actor, current_q,
@@ -49,9 +49,9 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
     if not math.isfinite(args.idm_lambda) or args.idm_lambda < 0:
         raise ValueError("idm_lambda must be finite and nonnegative")
     use_idm = args.idm_lambda > 0
-    if use_idm and (not actor_updates_trunk or not recurrent or n_act != 3
+    if use_idm and (not actor_updates_trunk or not recurrent or n_act not in DRIVE_ACTION_DIMS.values()
                     or anchor is not None or args.anchor_lambda != 0):
-        raise ValueError("IDM requires Mode B shared Drive-LSTM, continuous delta_local and no BC anchor")
+        raise ValueError("IDM requires Mode B shared Drive-LSTM, continuous classic or delta_local and no BC anchor")
     grad_log_interval = args.shared_grad_log_interval
     if type(grad_log_interval) is not int or grad_log_interval < 0:
         raise ValueError("shared_grad_log_interval must be a nonnegative integer")
@@ -553,8 +553,11 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                 raw_idm = replay_mean(penalty, per_weights, learning_mask)
                 weighted_regularizer = args.idm_lambda * raw_idm
                 actor_loss = actor_loss + weighted_regularizer
+                has_bound = eligible if learning_mask is None else learning_mask & eligible
+                violations = eligible & (excess > 0)
                 logs_dict["idm/eligible_fraction"] = replay_mean(eligible.float(), mask=learning_mask)
-                logs_dict["idm/violation_fraction"] = replay_mean((excess > 0).float(), mask=learning_mask)
+                logs_dict["idm/violation_fraction"] = replay_mean(violations.float(), mask=learning_mask)
+                logs_dict["idm/mean_violation_rate"] = replay_mean(violations.float(), mask=has_bound)
                 logs_dict["idm/raw_loss"] = raw_idm.detach()
                 logs_dict["idm/weighted_loss"] = weighted_regularizer.detach()
             entropy = replay_mean(-new_log_prob, mask=learning_mask)

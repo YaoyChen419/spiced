@@ -161,7 +161,9 @@ def restore_checkpoint(checkpoint, learner, config, env, mode):
         keys = set(current) - {"cuda", "device_rank", "checkpoint_path", "use_wandb",
                                "project", "exp_name", "eval_interval", "render_interval", "save_interval",
                                "shared_grad_log_interval"}
-        if config["env"] != checkpoint["full_args"]["env"]:
+        current_env = {k: v for k, v in config["env"].items() if k != "capture_idm_dx"}
+        saved_env = {k: v for k, v in checkpoint["full_args"]["env"].items() if k != "capture_idm_dx"}
+        if current_env != saved_env:
             raise ValueError("Learner resume requires the same SPiCED environment configuration")
     keys -= {"anchor_path", "anchor_lambda"}
     # Missing fields preserve the update behavior of older checkpoints.

@@ -3,28 +3,32 @@ import numpy as np
 import torch
 from tensordict import TensorDict
 import pufferlib
+from .settings import DRIVE_ACTION_DIMS
 
 
 class DriveTransitions:
     """Own outstanding actions by stable ID across native partial-worker recv."""
 
-    def __init__(self, vecenv, device):
+    def __init__(self, vecenv, device, *, store_idm_dx=True):
         self.vecenv = vecenv
         self.device = device
         self.num_agents = vecenv.num_agents
         self.n_obs = vecenv.single_observation_space.shape[0]
-        self.n_act = vecenv.single_action_space.shape[0]
+        action_space = vecenv.single_action_space
+        dynamics = vecenv.driver_env.dynamics_model
+        self.n_act = DRIVE_ACTION_DIMS.get(dynamics)
+        if self.n_act is None or action_space.shape != (self.n_act,) or action_space.dtype != np.float32:
+            raise pufferlib.APIUsageError(f"Invalid FastDSAC continuous action space for {dynamics}")
         self.ranked_drive = getattr(vecenv.driver_env, "_ranked_maps", None) is not None
         self.receive_agents = vecenv.agents_per_batch
         self.agents_per_worker = self.num_agents // getattr(vecenv, "num_workers", 1)
         if self.num_agents % self.receive_agents:
             raise pufferlib.APIUsageError("Collection requires equal receive batches dividing the total agent count")
         self.receives_per_step = self.num_agents // self.receive_agents
-        if vecenv.single_action_space.dtype != np.float32 or self.n_act != 3:
-            raise pufferlib.APIUsageError("FastDSAC delta_local requires a float32 continuous action space of size 3")
         if not vecenv.driver_env.capture_transitions:
             raise pufferlib.APIUsageError("Drive transition side channel must be enabled")
         self.capture_idm_dx = getattr(vecenv.driver_env, "capture_idm_dx", False)
+        self.store_idm_dx = self.capture_idm_dx and store_idm_dx
         self.dead = np.zeros(self.num_agents, dtype=bool)
         self.pending = np.zeros(self.num_agents, dtype=bool)
         self.previous_obs = torch.zeros((self.num_agents, self.n_obs), device=device)
@@ -89,7 +93,8 @@ class DriveTransitions:
         final_valid = np.zeros(ids.size, dtype=bool)
         covered = np.zeros(ids.size, dtype=bool)
         next_observations = observations.clone()
-        idm_dx_limit = np.empty(ids.size, dtype=np.float32) if self.capture_idm_dx else None
+        idm_dx_limit = np.empty(ids.size, dtype=np.float32) if self.store_idm_dx else None
+        idm_executed = idm_bounded = idm_exceeded = 0
         environment_infos = []
         for info in infos:
             transition = info.get("_spiced_transition") if isinstance(info, dict) else None
@@ -110,6 +115,15 @@ class DriveTransitions:
                 if limits.shape != (count,) or limits.dtype != np.float32:
                     raise pufferlib.APIUsageError("IDM limits differ from the declared agent count or dtype")
                 idm_dx_limit[metadata_rows] = limits
+            if self.capture_idm_dx:
+                status = np.asarray(transition.get("idm_dx_status"))
+                if status.shape != (count,) or status.dtype != np.uint8:
+                    raise pufferlib.APIUsageError("IDM status differs from the declared agent count or dtype")
+                # Native status comes from dynamics before resets; use the pending action's mask.
+                action_valid = (ready & self.previous_valid[ids])[metadata_rows]
+                idm_executed += int(np.count_nonzero(action_valid & (status != 0)))
+                idm_bounded += int(np.count_nonzero(action_valid & (status >= 2)))
+                idm_exceeded += int(np.count_nonzero(action_valid & (status == 3)))
             terminal_flags = np.asarray(transition["terminals"], dtype=bool)
             truncation_flags = np.asarray(transition["truncations"], dtype=bool)
             if terminal_flags.shape != (count,) or truncation_flags.shape != (count,):
@@ -163,6 +177,7 @@ class DriveTransitions:
         self.pending[ids] = False
         self.last_environment_infos = environment_infos
         self.last_raw_rewards = rewards
+        self.last_idm_dx_counts = idm_executed, idm_bounded, idm_exceeded
         self.last_valid_count = int(np.count_nonzero(valid[order]))
         self.last_cpu_events = (torch.from_numpy(valid[order]),
                                 torch.from_numpy((terminated | truncated)[order]))

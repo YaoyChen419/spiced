@@ -4,7 +4,7 @@ from functools import partial
 from pathlib import Path
 import shutil
 import pufferlib
-from .settings import ALIASES, DEFERRED, INACTIVE_NATIVE, explicit_keys, FIELDS
+from .settings import ALIASES, DEFERRED, DRIVE_ACTION_DIMS, INACTIVE_NATIVE, explicit_keys, FIELDS
 import torch
 from dataclasses import fields
 import math
@@ -227,7 +227,7 @@ def prepare_trial(config, paths, kind):
         if ((key == "env.lambda_value" and value != 0)
                 or (key == "env.fix_lambdas" and value is not True)
                 or (key in ("env.obs_partner_noise_pos", "env.obs_partner_noise_speed") and value != 0)
-                or (key == "env.dynamics_model" and value != "delta_local")
+                or (key == "env.dynamics_model" and value not in DRIVE_ACTION_DIMS)
                 or (key == "env.action_type" and value != "continuous")
                 or (key == "env.async_resets" and value is not True)
                 or (key == "env.reg_mode" and value not in (None, "None"))
