@@ -27,6 +27,10 @@ struct IDMRoadElement {
     int num_exits;
     int *exit_lanes;
     float speed_limit;
+    float length;
+    float *cumulative_lengths;
+    float *widths;
+    int speed_zone_idx;
 };
 
 typedef struct {
@@ -35,6 +39,10 @@ typedef struct {
     float heading;
     int state_count;
     int *states;
+    int num_controlled_lanes;
+    int *controlled_lanes;
+    int junction_id;
+    int phase_idx;
 } IDMControl;
 
 struct IDMMap {
@@ -47,6 +55,13 @@ struct IDMMap {
     IDMRoadElement *roads;
     int num_controls;
     IDMControl *controls;
+    int graph_lane_count;
+    int *graph_lane_ids;
+    int *lane_to_graph_idx;
+    float *graph_distances;
+    int has_lane_widths;
+    int has_traffic_phases;
+    int has_speed_zones;
 };
 
 struct IDMAgentState {
@@ -106,10 +121,17 @@ static void idm_free_map(IDMMap *map) {
             free(map->roads[i].headings);
             free(map->roads[i].entry_lanes);
             free(map->roads[i].exit_lanes);
+            free(map->roads[i].cumulative_lengths);
+            free(map->roads[i].widths);
         }
     }
-    for (int i = 0; i < map->num_controls; i++)
+    for (int i = 0; i < map->num_controls; i++) {
         free(map->controls[i].states);
+        free(map->controls[i].controlled_lanes);
+    }
+    free(map->graph_lane_ids);
+    free(map->lane_to_graph_idx);
+    free(map->graph_distances);
     free(map->controls);
     free(map->roads);
     free(map);
@@ -159,6 +181,7 @@ static void idm_load_extension(FILE *file, Drive *env) {
     uint64_t payload_size = 0;
     idm_read_or_die(file, &payload_size, sizeof(uint64_t), 1, "payload_size");
 
+    long payload_start = ftell(file);
     int num_agents = 0;
     int num_roads = 0;
     int num_traffic = 0;
@@ -220,6 +243,7 @@ static void idm_load_extension(FILE *file, Drive *env) {
     for (int i = 0; i < num_roads; i++) {
         int road_id = -1;
         IDMRoadElement *road = &map->roads[i];
+        road->speed_zone_idx = -1;
         idm_read_or_die(file, &road_id, sizeof(int), 1, "road_id");
         if (road_id != i) {
             idm_die("IDM extension roads must be reindexed");
@@ -261,8 +285,13 @@ static void idm_load_extension(FILE *file, Drive *env) {
                 idm_read_or_die(file, road->exit_lanes, sizeof(int), road->num_exits, "road_exits");
             }
             idm_read_or_die(file, &road->speed_limit, sizeof(float), 1, "road_speed_limit");
-            if (modern_layout)
-                idm_skip_or_die(file, (long)(npts + 1) * sizeof(float), "lane_length_and_cumulative_lengths");
+            if (modern_layout) {
+                road->cumulative_lengths = malloc((size_t)npts * sizeof(float));
+                if (npts && !road->cumulative_lengths)
+                    idm_die("failed to allocate lane cumulative lengths");
+                idm_read_or_die(file, &road->length, sizeof(float), 1, "lane_length");
+                idm_read_or_die(file, road->cumulative_lengths, sizeof(float), npts, "lane_cumulative_lengths");
+            }
         }
     }
 
@@ -273,7 +302,8 @@ static void idm_load_extension(FILE *file, Drive *env) {
         int traffic_id = 0;
         int traffic_type = 0;
         int state_length = 0;
-        int controlled_lanes = 0;
+        control->junction_id = -1;
+        control->phase_idx = -1;
         idm_read_or_die(file, &traffic_id, sizeof(int), 1, "traffic_id");
         idm_read_or_die(file, &traffic_type, sizeof(int), 1, "traffic_type");
         control->type = traffic_type;
@@ -285,8 +315,19 @@ static void idm_load_extension(FILE *file, Drive *env) {
         control->state_count = state_length;
         control->states = malloc((size_t)state_length * sizeof(int));
         idm_read_or_die(file, control->states, sizeof(int), state_length, "traffic_states");
-        idm_read_or_die(file, &controlled_lanes, sizeof(int), 1, "traffic_num_controlled_lanes");
-        idm_skip_or_die(file, (long)(controlled_lanes * sizeof(int)), "traffic_controlled_lanes");
+        idm_read_or_die(file, &control->num_controlled_lanes, sizeof(int), 1, "traffic_num_controlled_lanes");
+        if (control->num_controlled_lanes < 0)
+            idm_die("negative controlled lane count");
+        control->controlled_lanes = malloc((size_t)control->num_controlled_lanes * sizeof(int));
+        if (control->num_controlled_lanes && !control->controlled_lanes)
+            idm_die("failed to allocate controlled lanes");
+        idm_read_or_die(file, control->controlled_lanes, sizeof(int), control->num_controlled_lanes,
+                        "traffic_controlled_lanes");
+        for (int j = 0; j < control->num_controlled_lanes; j++) {
+            int lane_idx = control->controlled_lanes[j];
+            if (lane_idx < 0 || lane_idx >= num_roads || !idm_is_lane_type(map->roads[lane_idx].type))
+                idm_die("traffic control references invalid lane");
+        }
     }
 
     for (int i = 0; i < num_objects; i++) {
@@ -299,14 +340,78 @@ static void idm_load_extension(FILE *file, Drive *env) {
         idm_skip_or_die(file, (long)(9 * tlen * sizeof(float) + tlen * sizeof(int)), "object_arrays");
     }
 
-    int graph_lanes = 0;
-    idm_read_or_die(file, &graph_lanes, sizeof(int), 1, "lane_graph_count");
-    idm_skip_or_die(
-        file,
-        (long)(graph_lanes * sizeof(int) + (modern_layout ? 0 : graph_lanes * sizeof(float)) + graph_lanes * graph_lanes * sizeof(float)),
-        "lane_graph");
+    idm_read_or_die(file, &map->graph_lane_count, sizeof(int), 1, "lane_graph_count");
+    int graph_lanes = map->graph_lane_count;
+    if (graph_lanes < 0 || graph_lanes > num_roads)
+        idm_die("invalid lane graph count");
+    map->graph_lane_ids = malloc((size_t)graph_lanes * sizeof(int));
+    map->lane_to_graph_idx = malloc((size_t)num_roads * sizeof(int));
+    map->graph_distances = malloc((size_t)graph_lanes * (size_t)graph_lanes * sizeof(float));
+    if (!map->lane_to_graph_idx || (graph_lanes && (!map->graph_lane_ids || !map->graph_distances)))
+        idm_die("failed to allocate lane graph");
+    for (int i = 0; i < num_roads; i++)
+        map->lane_to_graph_idx[i] = -1;
+    idm_read_or_die(file, map->graph_lane_ids, sizeof(int), graph_lanes, "lane_graph_ids");
+    for (int i = 0; i < graph_lanes; i++) {
+        int lane_idx = map->graph_lane_ids[i];
+        if (lane_idx < 0 || lane_idx >= num_roads || !idm_is_lane_type(map->roads[lane_idx].type)
+            || map->lane_to_graph_idx[lane_idx] != -1)
+            idm_die("invalid lane graph lane reference");
+        map->lane_to_graph_idx[lane_idx] = i;
+    }
+    if (!modern_layout)
+        idm_skip_or_die(file, (long)graph_lanes * sizeof(float), "legacy_graph_lengths");
+    idm_read_or_die(file, map->graph_distances, sizeof(float), (size_t)graph_lanes * graph_lanes,
+                    "lane_graph_distances");
+    if (!modern_layout)
+        return;
 
-    (void)payload_size;
+    idm_skip_or_die(file, 128 + 32 + sizeof(int) + sizeof(float), "scenario_metadata");
+    for (int list = 0; list < 2; list++) {
+        int count = 0;
+        idm_read_or_die(file, &count, sizeof(int), 1, "scenario_track_count");
+        if (count < 0)
+            idm_die("negative scenario track count");
+        idm_skip_or_die(file, (long)count * sizeof(int), "scenario_track_indices");
+    }
+    long payload_end = payload_start + (long)payload_size;
+    // Optional sections use the 3.0 writer's fixed order, ending at WOMD identity.
+    for (int section = 0; section < 4 && ftell(file) < payload_end; section++) {
+        char tag[8];
+        idm_read_or_die(file, tag, 1, sizeof(tag), "optional_section_tag");
+        if (!memcmp(tag, "TLPHASE1", 8)) {
+            map->has_traffic_phases = 1;
+            for (int i = 0; i < num_traffic; i++) {
+                idm_read_or_die(file, &map->controls[i].junction_id, sizeof(int), 1, "junction_id");
+                idm_read_or_die(file, &map->controls[i].phase_idx, sizeof(int), 1, "phase_idx");
+            }
+        } else if (!memcmp(tag, "LANEWID1", 8)) {
+            map->has_lane_widths = 1;
+            for (int i = 0; i < num_roads; i++) {
+                IDMRoadElement *road = &map->roads[i];
+                if (!idm_is_lane_type(road->type))
+                    continue;
+                road->widths = malloc((size_t)road->segment_length * sizeof(float));
+                if (road->segment_length && !road->widths)
+                    idm_die("failed to allocate lane widths");
+                idm_read_or_die(file, road->widths, sizeof(float), road->segment_length, "lane_widths");
+            }
+        } else if (!memcmp(tag, "SPDZONE1", 8)) {
+            map->has_speed_zones = 1;
+            for (int i = 0; i < num_roads; i++) {
+                if (idm_is_lane_type(map->roads[i].type))
+                    idm_read_or_die(file, &map->roads[i].speed_zone_idx, sizeof(int), 1, "speed_zone_idx");
+            }
+        } else if (!memcmp(tag, "WOMDID01", 8)) {
+            // The Python BIN boundary reader validates identity; it is retained in the source payload.
+            if (fseek(file, payload_end, SEEK_SET))
+                idm_die("failed to seek past WOMD identity");
+        } else {
+            idm_die("unexpected optional map section");
+        }
+    }
+    if (ftell(file) != payload_end)
+        idm_die("map extension payload length mismatch");
 }
 
 static void idm_shift_map(Drive *env, float mean_x, float mean_y) {
