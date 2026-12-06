@@ -1885,6 +1885,10 @@ def load_config(env_name, config_dir=None):
         formatter_class=RichHelpFormatter,
         add_help=False,
     )
+    parser.add_argument("--config", type=str, default=None, help="加载一份集中训练 INI 配置")
+    parser.add_argument("--list-params", nargs="?", const="", default=None,
+                        help="列出所选算法的参数；可追加关键词筛选，例如 grad")
+    parser.add_argument("--show-config", action="store_true", help="打印传入训练器的配置，不启动训练")
     parser.add_argument("--agent", choices=["ppo", "fastdsac"], default="ppo")
     parser.add_argument("--fastdsac-dense-history", action="store_true",
                         help="Experimental fixed dense histories for shared recurrent PER with ppo_proxy")
@@ -1939,27 +1943,46 @@ def load_config(env_name, config_dir=None):
     parser.add_argument("--tag", type=str, default=None, help="Tag for experiment")
     parser.add_argument("--sanity-maps", nargs="*", default=None, help="Optional list of sanity map base names to run")
     args = parser.parse_known_args()[0]
-
-    if config_dir is None:
-        puffer_dir = os.path.dirname(os.path.realpath(__file__))
+    central = None
+    config_notes = {}
+    if args.config:
+        from pufferlib.training_config import read_file, apply_cli_defaults, select_profile, value
+        try:
+            central, config_notes = read_file(args.config)
+            apply_cli_defaults(parser, central, config_notes)
+            args = parser.parse_known_args()[0]
+            central = select_profile(central, config_notes, args.agent)
+            apply_cli_defaults(parser, central, config_notes)
+            args = parser.parse_known_args()[0]
+            configured_env = value(central.get("base", "env_name", fallback=""))
+            if env_name not in configured_env.split():
+                parser.error(f"配置文件环境 {configured_env!r} 与入口 {env_name!r} 不一致")
+        except (ValueError, configparser.Error) as exc:
+            parser.error(str(exc))
+        parser.allow_abbrev = False
+        p = central
     else:
-        print("Using custom config dir:", config_dir)
-        puffer_dir = config_dir
-
-    # Load defaults and config
-    puffer_config_dir = os.path.join(puffer_dir, "config/**/*.ini")
-    puffer_default_config = os.path.join(puffer_dir, "config/default.ini")
-    if env_name == "default":
-        p = configparser.ConfigParser()
-        p.read(puffer_default_config)
-    else:
-        for path in glob.glob(puffer_config_dir, recursive=True):
-            p = configparser.ConfigParser()
-            p.read([puffer_default_config, path])
-            if env_name in p["base"]["env_name"].split():
-                break
+        if config_dir is None:
+            puffer_dir = os.path.dirname(os.path.realpath(__file__))
         else:
-            raise pufferlib.APIUsageError("No config for env_name {}".format(env_name))
+            print("Using custom config dir:", config_dir)
+            puffer_dir = config_dir
+
+        # Load defaults and config
+        puffer_config_dir = os.path.join(puffer_dir, "config/**/*.ini")
+        puffer_default_config = os.path.join(puffer_dir, "config/default.ini")
+        if env_name == "default":
+            p = configparser.ConfigParser()
+            p.read(puffer_default_config)
+        else:
+            for path in glob.glob(puffer_config_dir, recursive=True):
+                p = configparser.ConfigParser()
+                p.read([puffer_default_config, path])
+                if env_name in p["base"]["env_name"].split():
+                    break
+            else:
+                raise pufferlib.APIUsageError("No config for env_name {}".format(env_name))
+
 
     # Dynamic help menu from config
     def puffer_type(value):
@@ -1969,12 +1992,25 @@ def load_config(env_name, config_dir=None):
             return value
 
     algorithm_defaults = {}
-    algorithm_sections = {"fastdsac", "fastdsac_per", "fastdsac_adapter"}
+    algorithm_sections = {"ppo", "fastdsac", "fastdsac_per", "fastdsac_adapter"}
     for section in p.sections():
+        if section == "cli":
+            continue
         if section in algorithm_sections:
-            if args.agent != "fastdsac":
+            owner = "ppo" if section == "ppo" else "fastdsac"
+            if args.agent != owner:
                 continue
             algorithm_defaults[section] = {key: puffer_type(value) for key, value in p[section].items()}
+            if central is not None and section == "fastdsac":
+                from dataclasses import fields
+                from pufferlib.fast_dsac.config import BaseArgs
+                for field in fields(BaseArgs):
+                    if field.type is float and field.name in algorithm_defaults[section]:
+                        algorithm_defaults[section][field.name] = float(algorithm_defaults[section][field.name])
+            if central is not None and section == "ppo":
+                from pufferlib.training_config import PPO_FLOAT_FIELDS
+                for key in PPO_FLOAT_FIELDS & algorithm_defaults[section].keys():
+                    algorithm_defaults[section][key] = float(algorithm_defaults[section][key])
             if section == "fastdsac_adapter":
                 continue
         for key in p[section]:
@@ -1986,7 +2022,14 @@ def load_config(env_name, config_dir=None):
             # Algorithm CLI values contain explicit overrides only. Keep INI
             # defaults separate so an optional legacy JSON file still wins.
             default = argparse.SUPPRESS if section in algorithm_sections else puffer_type(p[section][key])
-            parser.add_argument(fmt.replace("_", "-"), default=default, type=puffer_type)
+            if central is not None:
+                from pufferlib.training_config import parameter_type
+                parsed_default = algorithm_defaults[section][key] if section in algorithm_defaults else puffer_type(p[section][key])
+                parser.add_argument(fmt.replace("_", "-"), default=default,
+                                    type=parameter_type(parsed_default),
+                                    help=config_notes.get((section, key), ""))
+            else:
+                parser.add_argument(fmt.replace("_", "-"), default=default, type=puffer_type)
 
     parser.add_argument(
         "-h", "--help", default=argparse.SUPPRESS, action="help", help="Show this help message and exit"
@@ -2003,10 +2046,15 @@ def load_config(env_name, config_dir=None):
 
         prev[subkey] = value
 
+    if parsed.get("agent") == "ppo" and "ppo" in algorithm_defaults:
+        args["ppo"] = algorithm_defaults["ppo"] | args.get("ppo", {})
+        args["train"].update(args["ppo"])
     if parsed.get("agent") == "fastdsac":
         args["_fastdsac_defaults"] = algorithm_defaults.get("fastdsac", {})
         args["_fastdsac_per_defaults"] = algorithm_defaults.get("fastdsac_per", {})
         args["_fastdsac_adapter_defaults"] = algorithm_defaults.get("fastdsac_adapter", {})
+    if central is not None and args["env"].get("ini_file_path") is None:
+        args["env"]["ini_file_path"] = str(Path(args["config"]).expanduser().resolve())
     args["train"]["use_rnn"] = args["rnn_name"] is not None
     if args.get("agent", "ppo") == "fastdsac":
         flags = {value.split("=", 1)[0] for value in sys.argv[1:] if value.startswith("--")}
@@ -2020,11 +2068,23 @@ def load_config(env_name, config_dir=None):
                 if len(matches) == 1:
                     explicit.add(matches[0])
         args["_explicit_config_keys"] = sorted(explicit)
+    if parsed.get("list_params") is not None:
+        from pufferlib.training_config import list_parameters
+        catalog_values = dict(parsed)
+        for section, settings in algorithm_defaults.items():
+            for key, setting in settings.items():
+                catalog_values.setdefault(section + "." + key, setting)
+        list_parameters(parser, catalog_values, args["agent"], parsed["list_params"])
+        raise SystemExit(0)
+    if parsed.get("show_config"):
+        from pufferlib.training_config import print_configuration
+        print_configuration(args)
+        raise SystemExit(0)
     return args
 
 
 def main():
-    err = "Usage: puffer [train, eval, sweep, controlled_exp, autotune, profile, export, sanity] [env_name] [optional args]. --help for more info"
+    err = "Usage: puffer [train, eval, config, sweep, controlled_exp, autotune, profile, export, sanity] [env_name] [optional args]. --help for more info"
     if len(sys.argv) < 3:
         raise pufferlib.APIUsageError(err)
 
@@ -2032,6 +2092,9 @@ def main():
     env_name = sys.argv.pop(1)
     if mode == "train":
         train(env_name=env_name)
+    elif mode == "config":
+        from pufferlib.training_config import print_configuration
+        print_configuration(load_config(env_name))
     elif mode == "eval":
         eval(env_name=env_name)
     elif mode == "verify":

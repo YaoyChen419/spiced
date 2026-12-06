@@ -97,90 +97,124 @@ swanlab login
 
 已经登录时可跳过。训练记录写入项目 `spiced_self_play`，每次启动使用新的实验名。
 
-### 5．完整启动命令
+### 5．统一配置与 CLI
 
-使用项目标准入口，所有路径直接在命令行传入。修改 `--env.map-dir`、`--env.num-maps` 即可指定训练数据。
+PPO 和 FastDSAC 的训练参数、环境开关、网络、并行采样、评估和日志默认值统一放在 [configs/training.ini](configs/training.ini)。使用 `--config` 后只加载这份文件。优先级为：命令行覆盖 ＞ 所选算法专属分组 ＞ 共用分组。
+
+安装后可使用 `puffer`；下面使用等价的 `python -m pufferlib.pufferl`，确保调用当前 Python 环境。
+
+列出所选算法的全部 CLI 参数及当前值：
+
+```bash
+python -m pufferlib.pufferl config puffer_drive \
+  --config configs/training.ini --agent ppo --list-params
+
+python -m pufferlib.pufferl config puffer_drive \
+  --config configs/training.ini --agent fastdsac --list-params
+```
+
+按关键词查询；也可使用 `--help` 查看完整帮助：
+
+```bash
+python -m pufferlib.pufferl config puffer_drive \
+  --config configs/training.ini --agent fastdsac --list-params grad
+
+python -m pufferlib.pufferl config puffer_drive \
+  --config configs/training.ini --agent ppo --list-params learning
+```
+
+| 配置分组 | CLI 示例 | 作用 |
+| --- | --- | --- |
+| `[base]`、`[cli]` | `--rnn-name Recurrent`、`--swanlab false` | 策略类型、运行和日志开关 |
+| `[vec]` | `--vec.num-envs 8` | 采样进程、worker、接收批次 |
+| `[env]` | `--env.map-dir /path/to/train` | 地图、任务、动作和环境观测开关 |
+| `[policy]`、`[rnn]` | `--policy.hidden-size 256` | Drive 编码器和 LSTM 维度 |
+| `[train]` | `--train.total-timesteps 2200000000` | 公共预算、采样窗口、种子和保存周期 |
+| `[ppo]` | `--ppo.learning-rate 0.001` | PPO 专属参数，传入原 PPO 训练器 |
+| `[fastdsac]` | `--fastdsac.actor-learning-rate 0.0002` | FastDSAC 原生算法参数 |
+| `[fastdsac_per]` | `--fastdsac-per.per-alpha 0.35` | replay 与 PER 参数 |
+| `[eval]` | `--eval.map-dir /path/to/eval` | 评估地图和周期 |
+
+文件中的下划线对应 CLI 的连字符。例如 `max_grad_norm` 对应 `--fastdsac.max-grad-norm`。布尔参数支持 `true`／`false`；可空参数使用 `None`，例如 `--rnn-name None`。算法专属分组如 `[fastdsac.train]` 会在选择 FastDSAC 时覆盖 `[train]`，CLI 仍使用 `--train.*`。
+
+预览最终配置，不创建环境或启动训练。将下面命令的覆盖项复制到启动命令即可：
+
+```bash
+python -m pufferlib.pufferl config puffer_drive \
+  --config configs/training.ini --agent fastdsac \
+  --env.map-dir /root/autodl-tmp/waymo_maps/waymo_shard00000/train \
+  --fastdsac.max-grad-norm 0.5
+```
+
+也可以在完整启动命令末尾添加 `--show-config`。FastDSAC 预览会调用训练入口已有的配置解析器；环境创建后才能确定的步数换算记录在训练日志中。
+
+### 6．PPO 完整启动命令
+
+两种算法共用 8 个环境进程、8 个 worker、每次接收 4 个环境；每个进程 1024 个 agent 槽位。路径直接通过 CLI 指定。
 
 ```bash
 cd /root/autodl-tmp/spiced-waymo3
 source .venv/bin/activate
+RUN="PPO-ogfobs-waymo3-$(date +%Y%m%d-%H%M%S)"
 
+CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 \
+SWANLAB_LOGDIR="$PWD/experiments/$RUN/swanlog" \
+python -m pufferlib.pufferl train puffer_drive \
+  --config configs/training.ini --agent ppo \
+  --env.map-dir /root/autodl-tmp/waymo_maps/waymo_shard00000/train \
+  --env.num-maps 351 \
+  --eval.map-dir /root/autodl-tmp/waymo_maps/waymo_shard00000/train \
+  --train.data-dir "$PWD/experiments/$RUN" \
+  --swanlab-group ppo --swanlab-run-name "$RUN"
+```
+
+PPO 保留当前项目 PPO 参数：采样窗口 524288、rollout 32、学习 minibatch 32768、单次前后向上限 32768、总预算 20B。需要调整时，直接追加 `--ppo.minibatch-size`、`--ppo.learning-rate`、`--train.total-timesteps` 等参数。
+
+### 7．FastDSAC 完整启动命令
+
+```bash
+cd /root/autodl-tmp/spiced-waymo3
+source .venv/bin/activate
 RUN="FastDSAC-ogfobs-waymo3-$(date +%Y%m%d-%H%M%S)"
 
 CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 \
 SWANLAB_LOGDIR="$PWD/experiments/$RUN/swanlog" \
 python -m pufferlib.pufferl train puffer_drive \
-  --agent fastdsac \
-  --fastdsac-config configs/fastdsac/waymo3_reward_native.json \
-  --fastdsac-per-config configs/fastdsac/waymo3_reward_per.json \
-  --fastdsac-network drive_lstm_shared \
-  --fastdsac-dense-history \
-  --fastdsac-timeout-bootstrap ppo_proxy \
-  --fastdsac-platform-rounding ceil \
-  --fastdsac-platform-keys train.seed train.total_timesteps train.checkpoint_interval eval.eval_interval \
-  --fastdsac-per-beta-anneal-steps 2200000000 \
-  --fastdsac.anchor-lambda 0 \
-  --env.map-format opengigaflow \
-  --env.reward-mode opengigaflow \
-  --env.map-dir "/root/autodl-tmp/PufferDrive3.0_bm/opengigaflow/resources/waymo_shard00000/train" \
+  --config configs/training.ini --agent fastdsac \
+  --env.map-dir /root/autodl-tmp/waymo_maps/waymo_shard00000/train \
   --env.num-maps 351 \
-  --env.num-agents 1024 \
-  --env.action-type continuous --env.dynamics-model delta_local \
-  --env.dt 0.1 --env.init-steps 0 --env.init-mode create_all_valid \
-  --env.control-mode control_agents \
-  --env.sdc-controller policy --env.non-sdc-controller policy --env.non-vehicle-controller auto \
-  --env.max-scene-actors 32 --env.max-controlled-agents 32 \
-  --env.mask-partner-padding True \
-  --env.fix-rewards True --env.fix-lambdas True --env.lambda-value 0 \
-  --env.reward-goal 1 \
-  --env.reg-mode None \
-  --env.obs-partner-noise-pos 0 --env.obs-partner-noise-speed 0 \
-  --env.goal-radius 2.5 --env.goal-speed 100 --env.goal-behavior 0 --env.goal-target-distance 30 \
-  --env.collision-behavior 0 --env.offroad-behavior 0 \
-  --env.episode-length 110 --env.termination-mode 1 \
-  --env.resample-frequency 910 --env.async-resets True --env.render-mode 1 \
-  --vec.backend Multiprocessing \
-  --vec.num-envs 8 --vec.num-workers 8 --vec.batch-size 4 --vec.seed 42 \
-  --rnn-name Recurrent \
-  --policy.input-size 64 --policy.hidden-size 256 \
-  --rnn.input-size 256 --rnn.hidden-size 256 \
-  --train.device cuda --train.seed 42 \
-  --train.total-timesteps 2200000000 \
-  --train.batch-size 524288 --train.rollout-horizon 32 \
-  --train.train-interval-agent-steps 16384 \
-  --train.checkpoint-interval 200 \
+  --eval.map-dir /root/autodl-tmp/waymo_maps/waymo_shard00000/train \
   --train.data-dir "$PWD/experiments/$RUN" \
-  --eval.map-dir "/root/autodl-tmp/PufferDrive3.0_bm/opengigaflow/resources/waymo_shard00000/train" \
-  --eval.eval-interval 200 --eval.num-eval-maps 200 --eval.num-eval-agents 512 \
-  --eval.max-scene-actors 32 \
-  --eval.self-play-eval True --eval.human-replay-eval True \
-  --eval.render-self-play-eval False --eval.render-human-replay-eval False \
-  --eval.wosac-realism-eval False --eval.wosac-sanity-check False \
-  --swanlab --swanlab-project spiced_self_play --swanlab-group fastdsac \
-  --swanlab-run-name "$RUN"
+  --swanlab-group fastdsac --swanlab-run-name "$RUN"
 ```
 
-`--eval.map-dir` 独立指定评估地图目录，也需要使用 3.0 BIN，并至少包含 `--eval.num-eval-maps` 指定数量的地图。上面的命令使用同一地图池训练和评估；有独立评估集时，直接替换该参数。
+FastDSAC 保留指定实验的训练设置，BC anchor 系数为 0，优化器 `weight_decay=0.1`。学习 batch 32768、每 agent 的 buffer 深度 256、每块 2 次更新、PER alpha 0.35／beta0 0.4、sequence length 32；使用共享 Drive-LSTM、梯度裁剪阈值 1.0，总预算 2.2B。
 
-### 6．参数入口和当前规则
+修改示例：在启动命令末尾加 `--fastdsac.actor-learning-rate 0.0001 --fastdsac.use-grad-norm-clipping true --fastdsac.max-grad-norm 0.5`。公共预算使用 `--train.total-timesteps`；原生和平台映射重复控制同一字段时，沿用已有冲突提示。
 
-命令行参数由 `pufferlib/pufferl.py` 中的 `load_config()` 解析，再由 `pufferlib/fast_dsac/train.py` 接入 FastDSAC。环境入口为 `pufferlib/ocean/drive/drive.py`。
+`--eval.map-dir` 独立指定评估地图目录，至少包含 `--eval.num-eval-maps` 指定数量的地图，默认 200 张。模板使用同一地图池训练和评估；有独立评估集时替换该路径。
 
-| 内容 | 当前设置／修改位置 |
+两个 FastDSAC 辅助脚本也使用同一集中配置，允许直接追加相同 CLI 参数。旧入口未传 `--config` 时仍沿用项目原有配置加载方式。
+
+### 8．参数单位与代码入口
+
+| 参数 | 单位／含义 |
 | --- | --- |
-| 训练地图 | `--env.map-dir`、`--env.num-maps` |
-| BC 文件 | `--fastdsac.anchor-path`，系数 `--fastdsac.anchor-lambda 0` |
-| 并行采样 | 8 个 worker、8 个环境进程、vector batch 4；每进程 1024 个 agent 槽位，总计 8192 个槽位 |
-| 每场景选取 | SPiCED 普通选取流程，最多 32 个参与者、最多 32 个策略对象 |
-| 观测和网络 | 1661 维，六组输入，Drive 编码器与 LSTM 共享，编码器宽度和 LSTM 隐藏维度均为 256 |
-| 算法参数 | `configs/fastdsac/waymo3_reward_native.json`，学习 batch 32768、buffer 256、每轮 2 次更新 |
-| PER 参数 | `configs/fastdsac/waymo3_reward_per.json`，alpha 0.35、beta0 0.4、sequence length 32 |
-| 梯度裁剪 | native JSON 中 `use_grad_norm_clipping=true`、`max_grad_norm=1.0` |
-| 任务规则 | 单终点，到达移除；碰撞、出界不移除；半径 2.5m、到达速度上限 100m/s，沿用指定实验 |
-| 换图和时长 | `resample_frequency=910`、`episode_length=110`，沿用 SPiCED 现有计数方式 |
-| 训练预算 | 2.2B agent 步 |
+| `--vec.batch-size` | 每次接收的环境进程数量 |
+| `--train.batch-size` | 平台采样／记忆窗口的 agent 槽位步数 |
+| `--train.rollout-horizon` | 采样／记忆窗口的环境步长度 |
+| `--ppo.minibatch-size` | PPO 学习 minibatch 样本量 |
+| `--ppo.max-minibatch-size` | PPO 单次前后向上限，超过后累积梯度 |
+| `--fastdsac.batch-size` | FastDSAC 学习样本预算 |
+| `--fastdsac.buffer-size` | 每个 agent 槽位的 replay 深度 |
+| `--train.train-interval-agent-steps` | FastDSAC 更新块间隔，按 agent 槽位步计 |
+| `--train.checkpoint-interval`、`--eval.eval-interval` | 按平台 rollout 窗口计的保存／评估周期 |
 
-可直接在标准命令中追加原生参数，例如 `--fastdsac.batch-size 32768`、`--fastdsac.buffer-size 256`、`--fastdsac.max-grad-norm 1.0`。显式的 `--fastdsac.*` 参数覆盖 native JSON 中的同名值；PER 使用 `--fastdsac-per.*` 参数。环境参数使用 `--env.*`。
+CLI 注册与参数传入在 [pufferlib/pufferl.py](pufferlib/pufferl.py) 的 `load_config()`；集中配置读取和展示在 [pufferlib/training_config.py](pufferlib/training_config.py)。FastDSAC 继续通过 `pufferlib/fast_dsac/train.py` 接入，环境入口仍为 `pufferlib/ocean/drive/drive.py`。
+
+固定在 C 中的观测字段、维度及迁移奖励系数仍在原有源码中定义。集中配置收纳当前接口能够调节的参数；这些编译期常量需要改源码并重新编译。
+
+任务规则继续沿用本分支设置：每场景最多 32 个参与者、最多 32 个策略对象；单终点、到达移除、碰撞与出界不移除；到达半径 2.5m、速度上限 100m/s；换图 910、episode 110，沿用 SPiCED 现有计数方式。
 
 启用 `--env.reward-mode opengigaflow` 后使用1661维分组观测。自车、周车、车道、边界、交通控制和区域分别编码，详细字段及当前地图限制见 [分组观测说明](docs/grouped_observations.md)。实际碰撞惩罚为 `-(1.5 + 0.1 × speed)`，出界为 `-1.5`；奖励系数与观测共用同一份定义。
 
