@@ -99,7 +99,7 @@ swanlab login
 
 ### 5．统一配置与 CLI
 
-PPO 和 FastDSAC 的训练参数、环境开关、网络、并行采样、评估和日志默认值统一放在 [configs/training.ini](configs/training.ini)。使用 `--config` 后只加载这份文件。优先级为：命令行覆盖 ＞ 所选算法专属分组 ＞ 共用分组。
+PPO 和 FastDSAC 的训练参数、环境开关、网络、并行采样、评估和日志默认值统一放在 [configs/training.ini](configs/training.ini)。 当前 OpenGigaFlow 模式不使用的旧参数已注释，并注明原因；这些参数不会出现在该配置的 CLI 查询中。每个参数行上方均有用途说明。使用 `--config` 后只加载这份文件。优先级为：命令行覆盖 ＞ 所选算法专属分组 ＞ 共用分组。
 
 安装后可使用 `puffer`；下面使用等价的 `python -m pufferlib.pufferl`，确保调用当前 Python 环境。
 
