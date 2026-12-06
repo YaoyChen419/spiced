@@ -4,17 +4,9 @@
 
 ## 启动
 
-在 Linux 环境中按项目原流程构建 Drive 扩展后运行：
+完整的拉取代码、依赖安装、编译和启动命令统一维护在 [README](../README.md#waymo-30-binfastdsac-使用步骤)。使用标准入口 `python -m pufferlib.pufferl train puffer_drive`，通过 `--env.map-dir`、`--env.num-maps`、`--fastdsac.anchor-path` 传入路径及地图数量。
 
-```bash
-export MAP_DIR=/root/autodl-tmp/PufferDrive3.0_bm/opengigaflow/resources/waymo_shard00000/train
-export ANCHOR_PATH=/实际路径/best_nll.pt
-bash scripts/train_fastdsac_waymo3_reward.sh
-```
-
-`ANCHOR_PATH` 由用户设置，保留 `anchor_lambda=0.001`。首次加载会复用 `scripts/convert_drive_bin.py`，在原地图目录的 `.spiced_adapter` 中生成 SPiCED 布局缓存。原始 BIN 保持原样，缓存附带完整 3.0 数据供奖励读取。后续启动复用缓存。
-
-评估路径由 `EVAL_MAP_DIR` 指定，须同为 3.0 BIN；未指定时使用训练地图目录，因此默认评估来自同一地图池。评估协议和步数沿用原实验。
+正式配置保留 `anchor_lambda=0.001`。首次加载在原地图目录的 `.spiced_adapter` 中生成布局缓存，后续启动复用。评估地图通过 `--eval.map-dir` 独立传入，也需要使用 3.0 BIN。
 
 ## 保留的设置
 
