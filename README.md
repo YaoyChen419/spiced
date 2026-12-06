@@ -217,3 +217,7 @@ BC anchor 继续使用用户提供的原始 `best_nll.pt`。推理前会去掉�
 ## Git 约定
 
 后续 Git 提交信息、分支名、PR 标题和 PR 描述统一使用英文。
+
+## Waymo 原始地图转换
+
+本仓库已带入 `PufferDrive3.0_bm` 的 `debug/waymo@d4e4d9e` 转换器，完整命令、依赖和当前交通元素覆盖范围见 [地图转换器说明](tools/waymo_converter/README.md)。已有 3.0 BIN 可直接用于前文训练，重新转换使用单独的转换环境。

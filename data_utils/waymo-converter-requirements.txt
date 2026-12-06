@@ -1,0 +1,9 @@
+numpy==1.26.4
+protobuf>=6.31,<8
+google-crc32c
+shapely>=2,<3
+scipy
+trimesh
+python-fcl
+pyquaternion
+typing_extensions
