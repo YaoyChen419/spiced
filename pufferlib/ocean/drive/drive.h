@@ -55,6 +55,7 @@
 #define VEHICLE 1
 #define PEDESTRIAN 2
 #define CYCLIST 3
+#define OPENGIGAFLOW_REWARD_COUNT 12
 #define ROAD_LANE 4
 #define ROAD_LINE 5
 #define ROAD_EDGE 6
@@ -223,6 +224,7 @@ typedef struct IDMAgentState IDMAgentState;
 
 struct Log {
     float episode_return;
+    float opengigaflow_rewards[OPENGIGAFLOW_REWARD_COUNT];
     float episode_length;
     float score;
     float goals_reached_this_episode;
@@ -334,6 +336,14 @@ struct Entity {
     float prev_action_dy;
     float prev_action_dyaw;
     float jerk_yaw;
+    float reward_previous[7];
+    int reward_light_latch;
+    int reward_stop_target;
+    int reward_stop_completed;
+    int reward_stop_last_failed;
+    int reward_stop_standstill;
+    int reward_lane_idx;
+    float reward_lane_heading;
 };
 
 void free_entity(Entity *entity) {
@@ -577,6 +587,7 @@ struct Drive {
     float world_mean_y;
     float dt;
     int fix_rewards;
+    int opengigaflow_reward_mode;
     float reward_goal;
     float reward_vehicle_collision;
     float reward_offroad_collision;
@@ -613,6 +624,7 @@ struct Drive {
 };
 
 static void idm_load_extension(FILE *file, Drive *env);
+static void opengigaflow_reset_reward(Drive *env, Entity *agent);
 static void idm_shift_map(Drive *env, float mean_x, float mean_y);
 static void idm_free(Drive *env);
 static void idm_reset_agent_states(Drive *env);
@@ -681,6 +693,8 @@ void add_log(Drive *env) {
         env->log.speed_at_goal += env->logs[i].speed_at_goal;
         env->log.episode_length += env->logs[i].episode_length;
         env->log.episode_return += env->logs[i].episode_return;
+        for (int component = 0; component < OPENGIGAFLOW_REWARD_COUNT; component++)
+            env->log.opengigaflow_rewards[component] += env->logs[i].opengigaflow_rewards[component];
 
         env->log.active_agent_count += env->active_agent_count;
         env->log.expert_static_agent_count += env->expert_static_agent_count;
@@ -2640,6 +2654,9 @@ void c_reset(Drive *env) {
         }
         if (present)
             compute_agent_metrics(env, agent_idx);
+        if (env->opengigaflow_reward_mode) {
+            opengigaflow_reset_reward(env, &env->entities[agent_idx]);
+        }
     }
     compute_observations(env);
 }
@@ -2716,6 +2733,7 @@ static void override_action_with_expert(Drive *env, int action_idx, int agent_id
 }
 
 #include "idm.h"
+#include "opengigaflow_reward.h"
 
 static void move_agent_with_controller(Drive *env, int action_idx, int agent_idx) {
     Entity *agent = &env->entities[agent_idx];
@@ -2838,6 +2856,11 @@ void c_step(Drive *env) {
 
         if (collision_state == 1 && !agent_is_done) {
             float r_collision = env->entities[agent_idx].reward_collision_cond;
+            if (env->opengigaflow_reward_mode) {
+                float speed = hypotf(env->entities[agent_idx].vx, env->entities[agent_idx].vy);
+                r_collision = offroad_state ? 0.0f : -(OG_COLLISION_COEF + 0.1f * speed);
+                env->logs[i].opengigaflow_rewards[0] += r_collision;
+            }
             env->rewards[i] += r_collision;
             env->logs[i].episode_return += r_collision;
             env->logs[i].collision_rate = 1.0f;
@@ -2856,6 +2879,10 @@ void c_step(Drive *env) {
 
         if (offroad_state == 1 && !agent_is_done) {
             float r_off = env->entities[agent_idx].reward_offroad_cond;
+            if (env->opengigaflow_reward_mode) {
+                r_off = -OG_OFFROAD_COEF;
+                env->logs[i].opengigaflow_rewards[1] += r_off;
+            }
             env->rewards[i] += r_off;
             env->logs[i].episode_return += r_off;
             env->logs[i].offroad_rate = 1.0f;
@@ -2880,6 +2907,8 @@ void c_step(Drive *env) {
 
         if (within_distance && within_speed && !env->entities[agent_idx].current_goal_reached) {
             float r_goal = env->entities[agent_idx].reward_goal_cond;
+            if (env->opengigaflow_reward_mode)
+                env->logs[i].opengigaflow_rewards[4] += r_goal;
             env->rewards[i] += r_goal;
             env->logs[i].episode_return += r_goal;
             env->entities[agent_idx].goals_reached_this_episode += 1.0f;
@@ -2891,6 +2920,9 @@ void c_step(Drive *env) {
                 env->entities[agent_idx].current_goal_reached = 0;
             }
         }
+
+        if (env->opengigaflow_reward_mode)
+            opengigaflow_dense_reward(env, i);
 
         // Per-step metrics accumulation (only while agent is alive)
         if (!agent_is_done && !env->entities[agent_idx].removed) {

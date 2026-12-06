@@ -29,6 +29,14 @@ struct IDMRoadElement {
     float speed_limit;
 };
 
+typedef struct {
+    int type;
+    float line[6];
+    float heading;
+    int state_count;
+    int *states;
+} IDMControl;
+
 struct IDMMap {
     int loaded;
     int num_agents;
@@ -37,6 +45,8 @@ struct IDMMap {
     int *route_gt_lens;
     int num_roads;
     IDMRoadElement *roads;
+    int num_controls;
+    IDMControl *controls;
 };
 
 struct IDMAgentState {
@@ -98,6 +108,9 @@ static void idm_free_map(IDMMap *map) {
             free(map->roads[i].exit_lanes);
         }
     }
+    for (int i = 0; i < map->num_controls; i++)
+        free(map->controls[i].states);
+    free(map->controls);
     free(map->roads);
     free(map);
 }
@@ -138,7 +151,8 @@ static void idm_load_extension(FILE *file, Drive *env) {
     if (n == 0) {
         return;
     }
-    if (n != IDM_EXTENSION_MAGIC_BYTES || memcmp(magic, IDM_EXTENSION_MAGIC, strlen(IDM_EXTENSION_MAGIC) + 1) != 0) {
+    int modern_layout = n == IDM_EXTENSION_MAGIC_BYTES && memcmp(magic, "PDRV_OGF_EXT_V1", 15) == 0;
+    if (n != IDM_EXTENSION_MAGIC_BYTES || (!modern_layout && memcmp(magic, IDM_EXTENSION_MAGIC, strlen(IDM_EXTENSION_MAGIC) + 1) != 0)) {
         return;
     }
 
@@ -247,19 +261,30 @@ static void idm_load_extension(FILE *file, Drive *env) {
                 idm_read_or_die(file, road->exit_lanes, sizeof(int), road->num_exits, "road_exits");
             }
             idm_read_or_die(file, &road->speed_limit, sizeof(float), 1, "road_speed_limit");
+            if (modern_layout)
+                idm_skip_or_die(file, (long)(npts + 1) * sizeof(float), "lane_length_and_cumulative_lengths");
         }
     }
 
+    map->num_controls = num_traffic;
+    map->controls = calloc(num_traffic, sizeof(IDMControl));
     for (int i = 0; i < num_traffic; i++) {
+        IDMControl *control = &map->controls[i];
         int traffic_id = 0;
         int traffic_type = 0;
         int state_length = 0;
         int controlled_lanes = 0;
         idm_read_or_die(file, &traffic_id, sizeof(int), 1, "traffic_id");
         idm_read_or_die(file, &traffic_type, sizeof(int), 1, "traffic_type");
-        idm_skip_or_die(file, (long)(6 * sizeof(float) + sizeof(float)), "traffic_stop_line_heading");
+        control->type = traffic_type;
+        idm_read_or_die(file, control->line, sizeof(float), 6, "traffic_stop_line");
+        idm_read_or_die(file, &control->heading, sizeof(float), 1, "traffic_heading");
         idm_read_or_die(file, &state_length, sizeof(int), 1, "traffic_state_length");
-        idm_skip_or_die(file, (long)(state_length * sizeof(int)), "traffic_states");
+        if (state_length < 0)
+            idm_die("negative traffic state count");
+        control->state_count = state_length;
+        control->states = malloc((size_t)state_length * sizeof(int));
+        idm_read_or_die(file, control->states, sizeof(int), state_length, "traffic_states");
         idm_read_or_die(file, &controlled_lanes, sizeof(int), 1, "traffic_num_controlled_lanes");
         idm_skip_or_die(file, (long)(controlled_lanes * sizeof(int)), "traffic_controlled_lanes");
     }
@@ -278,7 +303,7 @@ static void idm_load_extension(FILE *file, Drive *env) {
     idm_read_or_die(file, &graph_lanes, sizeof(int), 1, "lane_graph_count");
     idm_skip_or_die(
         file,
-        (long)(graph_lanes * sizeof(int) + graph_lanes * sizeof(float) + graph_lanes * graph_lanes * sizeof(float)),
+        (long)(graph_lanes * sizeof(int) + (modern_layout ? 0 : graph_lanes * sizeof(float)) + graph_lanes * graph_lanes * sizeof(float)),
         "lane_graph");
 
     (void)payload_size;
@@ -287,6 +312,13 @@ static void idm_load_extension(FILE *file, Drive *env) {
 static void idm_shift_map(Drive *env, float mean_x, float mean_y) {
     if (env->idm_map == NULL || !env->idm_map->loaded) {
         return;
+    }
+    for (int i = 0; i < env->idm_map->num_controls; i++) {
+        IDMControl *control = &env->idm_map->controls[i];
+        control->line[0] -= mean_x;
+        control->line[3] -= mean_x;
+        control->line[1] -= mean_y;
+        control->line[4] -= mean_y;
     }
     for (int i = 0; i < env->idm_map->num_roads; i++) {
         IDMRoadElement *road = &env->idm_map->roads[i];

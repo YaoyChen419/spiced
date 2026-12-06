@@ -402,6 +402,7 @@ static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
     env->obs_partner_noise_speed = conf.obs_partner_noise_speed;
     env->obs_partner_noise_pos = conf.obs_partner_noise_pos;
     env->reward_goal = conf.reward_goal;
+    env->opengigaflow_reward_mode = kwargs && PyDict_GetItemString(kwargs, "opengigaflow_reward_mode") ? (int)unpack(kwargs, "opengigaflow_reward_mode") : 0;
     env->fix_rewards = conf.fix_rewards;
     env->fix_lambdas = conf.fix_lambdas;
     env->lambda_value = conf.lambda_value;
@@ -472,6 +473,15 @@ static int my_log(PyObject *dict, Log *log) {
     assign_to_dict(dict, "at_fault_collision_rate", log->at_fault_collision_rate);
     assign_to_dict(dict, "episode_length", log->episode_length);
     assign_to_dict(dict, "episode_return", log->episode_return);
+    {
+        const char *names[OPENGIGAFLOW_REWARD_COUNT] = {
+            "reward_collision", "reward_offroad", "reward_red_light", "reward_stop_sign", "reward_goal",
+            "reward_lane_align", "reward_lane_center", "reward_comfort", "reward_velocity",
+            "reward_timestep", "reward_reverse", "reward_overspeed"
+        };
+        for (int component = 0; component < OPENGIGAFLOW_REWARD_COUNT; component++)
+            assign_to_dict(dict, names[component], log->opengigaflow_rewards[component]);
+    }
     assign_to_dict(dict, "completion_rate", log->completion_rate);
     assign_to_dict(dict, "offroad_per_agent", log->offroad_per_agent);
     assign_to_dict(dict, "collisions_per_agent", log->collisions_per_agent);

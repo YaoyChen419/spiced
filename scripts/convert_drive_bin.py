@@ -18,7 +18,7 @@ CURRENT_ROAD_EDGE = 6
 CURRENT_CROSSWALK = 8
 CURRENT_SPEED_BUMP = 9
 CURRENT_DRIVEWAY = 10
-IDM_EXTENSION_MAGIC = b"PDRV_IDM_EXT_V1\0"
+IDM_EXTENSION_MAGIC = b"PDRV_OGF_EXT_V1\0"
 
 
 class Reader:
@@ -149,6 +149,8 @@ def parse_new_for_conversion(path):
             road["entries"] = r.read_array("i", r.read("i"))
             road["exits"] = r.read_array("i", r.read("i"))
             road["speed_limit"] = r.read("f")
+            road["length"] = r.read("f")
+            road["cum_lengths"] = r.read_array("f", slen)
         roads.append(road)
 
     for _ in range(num_traffic):
@@ -167,7 +169,6 @@ def parse_new_for_conversion(path):
 
     n_lanes_graph = r.read("i")
     r.read_array("i", n_lanes_graph)
-    r.read_array("f", n_lanes_graph)
     r.read_array("f", n_lanes_graph * n_lanes_graph)
 
     scenario_id = clean_cstr(r.read_bytes(128))
@@ -176,8 +177,48 @@ def parse_new_for_conversion(path):
     log_dt = r.read("f")
     objects_of_interest = r.read_array("i", r.read("i"))
     tracks_to_predict = r.read_array("i", r.read("i"))
+    sdc_agent_index = 0
+    source_to_agent = None
+    while r.remaining():
+        tag = r.read_bytes(8)
+        if tag == b"TLPHASE1":
+            r.skip(8 * num_traffic)
+        elif tag == b"LANEWID1":
+            for road in roads:
+                if is_new_lane(road["type"]):
+                    widths = r.read_array("f", road["slen"])
+                    if any(not math.isfinite(w) or w <= 0 for w in widths):
+                        raise ValueError(f"{path}: invalid lane widths")
+        elif tag == b"SPDZONE1":
+            r.skip(4 * sum(is_new_lane(road["type"]) for road in roads))
+        elif tag == b"WOMDID01":
+            version, length = r.read("II")
+            if version != 1 or length != 12 + 8 * num_agents:
+                raise ValueError(f"{path}: unsupported WOMD identity layout")
+            count, sdc_agent_index, source_sdc_index = r.read("III")
+            pairs = [r.read("Ii") for _ in range(count)]
+            r.read("I")
+            source_to_agent = {source: index for index, (source, _) in enumerate(pairs)}
+            if count != num_agents or len(source_to_agent) != count or not 0 <= sdc_agent_index < count:
+                raise ValueError(f"{path}: invalid WOMD identity mapping")
+            if pairs[sdc_agent_index][0] != source_sdc_index:
+                raise ValueError(f"{path}: inconsistent SDC identity")
+        else:
+            raise ValueError(f"{path}: unknown BIN tail section {tag!r}")
+    if source_to_agent is not None:
+        tracks_to_predict = [source_to_agent[index] for index in tracks_to_predict]
+    for index, agent in enumerate(agents):
+        if agent["id"] != index or agent["type"] not in CURRENT_AGENT_TYPES or agent["tlen"] <= 0:
+            raise ValueError(f"{path}: invalid agent record {index}")
+        for frame, valid in enumerate(agent["valid"]):
+            if valid not in (0, 1):
+                raise ValueError(f"{path}: invalid trajectory validity")
+            if valid and (any(not math.isfinite(agent[key][frame]) for key in ("x", "y", "z", "heading", "vx", "vy", "length", "width", "height"))
+                          or agent["length"][frame] <= 0 or agent["width"][frame] <= 0):
+                raise ValueError(f"{path}: invalid valid-frame state for agent {index}")
 
     return {
+        "sdc_agent_index": sdc_agent_index,
         "agents": agents,
         "roads": roads,
         "scenario_id": scenario_id,
@@ -391,7 +432,7 @@ def convert(
     data = parse_new_for_conversion(input_path)
     original_bytes = Path(input_path).read_bytes()
     if sdc_track_index is None:
-        sdc_track_index = 0
+        sdc_track_index = data["sdc_agent_index"]
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)

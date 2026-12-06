@@ -89,6 +89,8 @@ class Drive(pufferlib.PufferEnv):
         reward_vehicle_collision=-0.5,
         reward_offroad_collision=-0.5,
         reward_goal=1.0,
+        reward_mode="spiced",
+        map_format="spiced",
         goal_behavior=0,
         goal_target_distance=10.0,
         goal_radius=2.0,
@@ -145,6 +147,16 @@ class Drive(pufferlib.PufferEnv):
                 raise ValueError("Ranked training requires frame-0 scene reset, create_all_valid and policy vehicles")
             self._ranked_maps = load_ranked_maps(ranked_manifest, ranked_tasks_path, num_maps)
             max_scene_actors = 0
+        if reward_mode not in ("spiced", "opengigaflow"):
+            raise ValueError("reward_mode must be spiced or opengigaflow")
+        if map_format not in ("spiced", "opengigaflow"):
+            raise ValueError("map_format must be spiced or opengigaflow")
+        if map_format == "opengigaflow":
+            if ranked_manifest or ranked_tasks_path:
+                raise ValueError("OpenGigaFlow BIN loading uses the original SPiCED scene selection, without ranked metadata")
+            from .map_adapter import prepare_maps
+            map_dir = prepare_maps(map_dir, num_maps)
+        self.reward_mode = int(reward_mode == "opengigaflow")
         self.capture_transitions = capture_transitions
         if capture_transitions:
             if not hasattr(binding, "set_transition_buffers"):
@@ -353,6 +365,7 @@ class Drive(pufferlib.PufferEnv):
                 reward_vehicle_collision=reward_vehicle_collision,
                 reward_offroad_collision=reward_offroad_collision,
                 reward_goal=reward_goal,
+                opengigaflow_reward_mode=self.reward_mode,
                 obs_partner_noise_pos=self.obs_partner_noise_pos,
                 obs_partner_noise_speed=self.obs_partner_noise_speed,
                 goal_radius=goal_radius,
@@ -462,6 +475,7 @@ class Drive(pufferlib.PufferEnv):
                 reward_vehicle_collision=self.reward_vehicle_collision,
                 reward_offroad_collision=self.reward_offroad_collision,
                 reward_goal=self.reward_goal,
+                opengigaflow_reward_mode=self.reward_mode,
                 goal_radius=self.goal_radius,
                 goal_behavior=self.goal_behavior,
                 goal_target_distance=self.goal_target_distance,
