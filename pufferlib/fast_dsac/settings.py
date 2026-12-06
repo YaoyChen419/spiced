@@ -313,13 +313,18 @@ def model_spec(args, n_obs, encoder_config=None, *, recurrent=False, memory_conf
     if args.obs_normalization is not False:
         raise ValueError("Drive requires explicit obs_normalization=False; categories must remain raw")
     critic = dict(encoder_config)
-    dimensions = {key: value for key, value in critic.items() if key != "mask_partner_padding"}
+    dimensions = {key: value for key, value in critic.items()
+                  if key not in ("mask_partner_padding", "grouped_observations")}
     if (set(dimensions) != ENCODER_FIELDS
             or any(type(value) is not int or value <= 0 for value in dimensions.values())
-            or type(critic.get("mask_partner_padding", False)) is not bool):
+            or type(critic.get("mask_partner_padding", False)) is not bool
+            or type(critic.get("grouped_observations", False)) is not bool):
         raise ValueError("Drive encoder metadata must contain the original positive integer layout and widths")
     layout_size = (critic["ego_features"] + critic["max_partner_objects"] * critic["partner_features"]
                    + critic["max_road_objects"] * critic["road_features"])
+    if critic.get("grouped_observations", False):
+        from pufferlib.drive_encoder import grouped_observation_size
+        layout_size = grouped_observation_size(critic["ego_features"], critic["max_partner_objects"])
     if critic["observation_size"] != n_obs or layout_size != n_obs:
         raise ValueError("Drive encoder layout differs from the environment observation size")
     if type(args.actor_hidden_dim) is not int or args.actor_hidden_dim < 4:

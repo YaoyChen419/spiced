@@ -21,15 +21,32 @@ def drive_encoder_config(env, input_size=128, hidden_size=128):
         input_size=input_size,
         hidden_size=hidden_size,
     )
+    if getattr(env, "grouped_observations", False):
+        config["grouped_observations"] = True
     if getattr(env, "mask_partner_padding", False):
         config["mask_partner_padding"] = True
     return config
 
 
+# Raw slot widths follow grouped_observation_config.h; category expansion happens only in the encoder.
+GROUPED_SLOT_SPECS = (
+    ("partner", 31, 11, (4,)),
+    ("lane", 80, 10, ()),
+    ("boundary", 48, 7, (2,)),
+    ("traffic_control", 4, 9, (4, 5)),
+    ("area", 16, 7, (3,)),
+)
+
+
+def grouped_observation_size(ego_features, max_partner_objects):
+    return ego_features + sum((max_partner_objects if name == "partner" else slots) * width
+                              for name, slots, width, _ in GROUPED_SLOT_SPECS) + 5
+
+
 class DriveEncoder(nn.Module):
     def __init__(self, observation_size, ego_features, max_partner_objects,
                  partner_features, max_road_objects, road_features,
-                 input_size=128, hidden_size=128, mask_partner_padding=False):
+                 input_size=128, hidden_size=128, mask_partner_padding=False, grouped_observations=False):
         super().__init__()
         self.hidden_size = hidden_size
         self.observation_size = observation_size
@@ -40,6 +57,16 @@ class DriveEncoder(nn.Module):
         self.road_features = road_features
         self.road_features_after_onehot = road_features + 6  # 6 is the number of one-hot encoded categories
         self.ego_dim = ego_features
+        self.grouped_observations = grouped_observations
+        if grouped_observations:
+            self.ego_encoder = self._grouped_encoder(ego_features + 3, input_size)
+            self.slot_encoders = nn.ModuleDict({
+                name: self._grouped_encoder(width-len(categories)+sum(categories), input_size)
+                for name, _, width, categories in GROUPED_SLOT_SPECS
+            })
+            self.shared_embedding = nn.Sequential(
+                nn.GELU(), pufferlib.pytorch.layer_init(nn.Linear(6*input_size, hidden_size)))
+            return
 
         self.ego_encoder = nn.Sequential(
             pufferlib.pytorch.layer_init(nn.Linear(self.ego_dim, input_size)),
@@ -66,7 +93,38 @@ class DriveEncoder(nn.Module):
             nn.GELU(),
             pufferlib.pytorch.layer_init(nn.Linear(3 * input_size, hidden_size)),
         )
+    @staticmethod
+    def _grouped_encoder(width, hidden):
+        return nn.Sequential(pufferlib.pytorch.layer_init(nn.Linear(width, hidden)),
+                             nn.LayerNorm(hidden), nn.ReLU(),
+                             pufferlib.pytorch.layer_init(nn.Linear(hidden, hidden)))
+
+    def _encode_grouped(self, observations):
+        # OpenGigaFlow uses explicit valid counts: an all-zero real row stays valid.
+        counts = observations[:, -5:].long()
+        ego = observations[:, :self.ego_dim]
+        ego_type = F.one_hot(ego[:, 10].long(), num_classes=4).to(ego.dtype)
+        parts = [self.ego_encoder(torch.cat([ego[:, :10], ego_type, ego[:, 11:]], dim=1))]
+        offset = self.ego_dim
+        for group, (name, capacity, width, categories) in enumerate(GROUPED_SLOT_SPECS):
+            if name == "partner":
+                capacity = self.max_partner_objects
+            objects = observations[:, offset:offset+capacity*width].reshape(-1, capacity, width)
+            offset += capacity*width
+            if categories:
+                continuous = width-len(categories)
+                objects = torch.cat([objects[:, :, :continuous]] + [
+                    F.one_hot(objects[:, :, continuous+i].long(), num_classes=n).to(objects.dtype)
+                    for i, n in enumerate(categories)], dim=2)
+            encoded = self.slot_encoders[name](objects)
+            mask = torch.arange(capacity, device=observations.device)[None, :] < counts[:, group, None]
+            pooled = encoded.masked_fill(~mask[:, :, None], torch.finfo(encoded.dtype).min).max(dim=1).values
+            parts.append(torch.where(counts[:, group, None] > 0, pooled, torch.zeros_like(pooled)))
+        return F.relu(self.shared_embedding(torch.cat(parts, dim=1)))
+
     def encode_observations(self, observations, state=None):
+        if self.grouped_observations:
+            return self._encode_grouped(observations)
         ego_dim = self.ego_dim
         partner_dim = self.max_partner_objects * self.partner_features
         road_dim = self.max_road_objects * self.road_features

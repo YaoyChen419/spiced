@@ -442,6 +442,12 @@ def convert(
             f.write(IDM_EXTENSION_MAGIC)
             f.write(struct.pack("<Q", len(original_bytes)))
             f.write(original_bytes)
+            from data_utils.mirror_map_bin import read_bin
+            from tools.waymo_converter.goal_association import associate_goals
+            associations = associate_goals(read_bin(Path(input_path)))
+            f.write(b"GOALIDX1")
+            f.write(struct.pack("<i", len(associations)))
+            f.write(struct.pack("<" + "i" * len(associations), *(row["lane_index"] for row in associations)))
 
     return {
         "scenario_id": data["scenario_id"],

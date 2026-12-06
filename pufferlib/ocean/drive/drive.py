@@ -206,8 +206,10 @@ class Drive(pufferlib.PufferEnv):
 
         # Observation space calculation
         self.ego_features = binding.EGO_FEATURES_JERK if dynamics_model == "jerk" else binding.EGO_FEATURES
-        self.reward_observation_extra = binding.OG_REWARD_OBS_EXTRA if self.reward_mode else 0
-        self.ego_features += self.reward_observation_extra
+        self.grouped_observations = bool(self.reward_mode)
+        self.reward_observation_extra = 0
+        if self.grouped_observations:
+            self.ego_features = binding.GROUPED_EGO_FEATURES
 
         # Extract observation shapes from constants
         # These need to be defined in C, since they determine the shape of the arrays
@@ -215,12 +217,18 @@ class Drive(pufferlib.PufferEnv):
         self.max_partner_objects = binding.MAX_AGENTS - 1
         self.partner_features = binding.PARTNER_FEATURES
         self.road_features = binding.ROAD_FEATURES
+        if self.grouped_observations:
+            self.partner_features = binding.GROUPED_PARTNER_FEATURES
+            self.max_road_objects = binding.GROUPED_LANE_SLOTS
+            self.road_features = binding.GROUPED_LANE_FEATURES
 
         self.num_obs = (
             self.ego_features
             + self.max_partner_objects * self.partner_features
             + self.max_road_objects * self.road_features
         )
+        if self.grouped_observations:
+            self.num_obs = binding.GROUPED_OBS_SIZE
         self.single_observation_space = gymnasium.spaces.Box(
             low=-np.inf if self.reward_mode else -1,
             high=np.inf if self.reward_mode else 1,

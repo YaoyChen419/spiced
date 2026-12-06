@@ -20,7 +20,7 @@ from tools.waymo_converter.validator import validate_bin
 SPLITS = ("train", "validation", "test")
 CONVERSION_SPLITS = ("train", "validation")
 MANIFEST_SCHEMA = "opengigaflow.waymo.native.v1"
-CONVERTER_VERSION = "structured-bin-v6/batch-v6"
+CONVERTER_VERSION = "structured-bin-v7/batch-v7"
 NATIVE_DT_TOLERANCE = .0001
 
 
@@ -213,7 +213,7 @@ def publish(args):
     fixed_dt = inventory["settings"]["fixed_dt"]
     converter = inventory["settings"].get("converter")
     if converter not in (
-        CONVERTER_VERSION, "structured-bin-v5/batch-v5", "structured-bin-v4/batch-v4", "structured-bin-v3/batch-v3", "structured-bin-v2/batch-v2",
+        CONVERTER_VERSION, "structured-bin-v6/batch-v6", "structured-bin-v5/batch-v5", "structured-bin-v4/batch-v4", "structured-bin-v3/batch-v3", "structured-bin-v2/batch-v2",
     ):
         raise ValueError(f"Unsupported conversion inventory version: {converter}")
     exclusions = [dict(scenario=row["scenario"], reason="fixed_dt", dt_s=row["source_dt_s"])
@@ -286,6 +286,10 @@ def publish(args):
                 "vehicle_compatibility.json",
                 "conversion_report.json",
             )
+            if (metadata_source / "goal_lane_associations.json").is_file():
+                metadata_files += ("goal_lane_associations.json",)
+            elif converter == CONVERTER_VERSION:
+                raise FileNotFoundError(f"Missing goal associations in {metadata_source}")
             if (metadata_source / "source_scenario.pb").is_file():
                 metadata_files += ("source_scenario.pb",)
             elif converter == CONVERTER_VERSION:

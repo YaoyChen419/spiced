@@ -13,6 +13,10 @@ static void opengigaflow_reset_reward(Drive *env, Entity *agent) {
     agent->reward_previous[6] = agent->y;
     agent->reward_lane_idx = -1;
     agent->reward_lane_heading = 0.0f;
+    agent->reward_lane_distance = 0.0f;
+    agent->reward_lane_s = 0.0f;
+    agent->reward_lane_curvature = 0.0f;
+    agent->observation_stopped_seconds = 0.0f;
     agent->reward_light_latch = -1;
     agent->reward_stop_target = -1;
     agent->reward_stop_completed = 0;
@@ -69,6 +73,22 @@ static IDMLaneProjection opengigaflow_reward_lane(Drive *env, Entity *agent) {
         }
     }
     agent->reward_lane_idx=best.lane_idx;
+    agent->reward_lane_distance=0.0f;
+    agent->reward_lane_s=0.0f;
+    agent->reward_lane_curvature=0.0f;
+    if (best.valid) {
+        IDMRoadElement *road=&env->idm_map->roads[best.lane_idx];
+        int j=best.segment_idx;
+        float dx=road->x[j+1]-road->x[j],dy=road->y[j+1]-road->y[j];
+        float cross=dx*(agent->y-road->y[j])-dy*(agent->x-road->x[j]);
+        agent->reward_lane_distance=copysignf(sqrtf(best.dist_sq),-cross);
+        if (road->cumulative_lengths)
+            agent->reward_lane_s=road->cumulative_lengths[j]+best.t*(road->cumulative_lengths[j+1]-road->cumulative_lengths[j]);
+        if (j+2<road->segment_length) {
+            float span=hypotf(dx,dy);
+            if (span>1e-6f) agent->reward_lane_curvature=normalize_heading(road->headings[j+1]-road->headings[j])/span;
+        }
+    }
     return best;
 }
 

@@ -62,6 +62,7 @@ struct IDMMap {
     int has_lane_widths;
     int has_traffic_phases;
     int has_speed_zones;
+    int *goal_lane_indices;
 };
 
 struct IDMAgentState {
@@ -132,6 +133,7 @@ static void idm_free_map(IDMMap *map) {
     free(map->graph_lane_ids);
     free(map->lane_to_graph_idx);
     free(map->graph_distances);
+    free(map->goal_lane_indices);
     free(map->controls);
     free(map->roads);
     free(map);
@@ -202,6 +204,9 @@ static void idm_load_extension(FILE *file, Drive *env) {
     env->idm_map = map;
     map->loaded = 1;
     map->num_agents = num_agents;
+    map->goal_lane_indices = malloc((size_t)num_agents*sizeof(int));
+    if (!map->goal_lane_indices) idm_die("failed to allocate goal lanes");
+    for (int i=0;i<num_agents;i++) map->goal_lane_indices[i]=-1;
     map->route_lengths = (int *)calloc(num_agents, sizeof(int));
     map->routes = (int **)calloc(num_agents, sizeof(int *));
     map->route_gt_lens = (int *)calloc(num_agents, sizeof(int));
@@ -412,6 +417,21 @@ static void idm_load_extension(FILE *file, Drive *env) {
     }
     if (ftell(file) != payload_end)
         idm_die("map extension payload length mismatch");
+    char goal_tag[8];
+    size_t goal_tag_size=fread(goal_tag,1,8,file);
+    if (goal_tag_size) {
+        if (goal_tag_size!=8 || memcmp(goal_tag,"GOALIDX1",8))
+            idm_die("unexpected goal association section");
+        int count=0;
+        idm_read_or_die(file,&count,sizeof(int),1,"goal_lane_count");
+        if (count!=num_agents) idm_die("goal association count mismatch");
+        idm_read_or_die(file,map->goal_lane_indices,sizeof(int),count,"goal_lane_indices");
+        for (int i=0;i<count;i++) {
+            int lane=map->goal_lane_indices[i];
+            if (lane!=-1 && (lane<0 || lane>=num_roads || !idm_is_lane_type(map->roads[lane].type)))
+                idm_die("invalid goal lane index");
+        }
+    }
 }
 
 static void idm_shift_map(Drive *env, float mean_x, float mean_y) {

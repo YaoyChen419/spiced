@@ -357,3 +357,46 @@ def apply_signals(canonical, scenario, projection, mapping, boundaries, estimate
         item.setdefault("junction_id", -1)
         item.setdefault("phase_idx", -1)
     return signals, issues
+
+
+def apply_stop_signs(canonical, projection, mapping, boundaries, estimates_by_lane):
+    """Derive stop lines from source-controlled lanes and their measured boundaries."""
+    lanes = {lane.lane_id: lane for lane in canonical.lanes}
+    roads = {entry.source_feature_id: entry.road_idx for entry in mapping.roads}
+    exported = {key: lane for key, lane in lanes.items() if key in roads}
+    centers = [LineString(lane.centerline) for lane in exported.values()]
+    scope = (tuple(exported), centers, STRtree(centers))
+    records, omissions = [], []
+    for control in canonical.traffic_controls:
+        for source_lane in control.controlled_lanes:
+            row = dict(feature_id=f"{control.traffic_control_id}:lane:{source_lane}",
+                       source_feature_id=control.source_feature_id, lane_id=source_lane)
+            lane = exported.get(source_lane)
+            if lane is None or control.source_position is None:
+                omissions.append(row | dict(reason="missing_controlled_lane_or_sign_position"))
+                continue
+            center = LineString(lane.centerline)
+            sign = Point(control.source_position)
+            snapped = center.interpolate(center.project(sign))
+            # The sign is beside the lane: its longitudinal projection determines the line station.
+            if sign.distance(snapped) > 12.0 or abs(sign.z-snapped.z) > MAX_HEIGHT_GAP_M:
+                omissions.append(row | dict(reason="sign_position_too_far_from_controlled_lane"))
+                continue
+            native = projection["roads"][roads[source_lane]]
+            predecessors = [lanes[parent] for parent in lane.predecessor_lanes if parent in exported
+                            and roads[parent] in native["entry_lanes"]]
+            geometry, failure, quality = _stop_line(
+                lane, [(snapped.x, snapped.y, snapped.z)], boundaries, predecessors,
+                estimates_by_lane.get(source_lane, (None, None)), exported, scope)
+            if failure:
+                omissions.append(row | dict(reason=failure, quality=quality))
+                continue
+            data = dict(id=len(projection["traffic"]), type=2, stop_line=geometry["stop_line"],
+                        heading=geometry["heading"], states=[], controlled_lanes=[roads[source_lane]],
+                        junction_id=-1, phase_idx=-1)
+            projection["traffic"].append(data)
+            records.append(row | dict(traffic_idx=data["id"], controlled_bin_lanes=data["controlled_lanes"],
+                                      method="source_sign_lane_projection/"+geometry["method"],
+                                      source_position=control.source_position, stop_line=data["stop_line"],
+                                      source_boundaries=geometry["evidence"], quality=quality))
+    return records, omissions

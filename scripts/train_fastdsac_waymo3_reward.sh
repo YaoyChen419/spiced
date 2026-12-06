@@ -2,9 +2,8 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 : "${MAP_DIR:?Set MAP_DIR to the 3.0 BIN directory}"
-: "${ANCHOR_PATH:?Set ANCHOR_PATH to the original best_nll.pt}"
 NUM_MAPS=$(find "$MAP_DIR" -maxdepth 1 -type f -name "*.bin" | wc -l)
-RUN=${RUN:-FastDSAC-ogfreward-waymo3-$(date +%Y%m%d-%H%M%S)}
+RUN=${RUN:-FastDSAC-ogfobs-waymo3-$(date +%Y%m%d-%H%M%S)}
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
 export SWANLAB_LOGDIR=${SWANLAB_LOGDIR:-"$PWD/experiments/$RUN/swanlog"}
 args=(
@@ -14,7 +13,6 @@ args=(
   --fastdsac-timeout-bootstrap ppo_proxy
   --fastdsac-platform-rounding ceil
   --fastdsac-platform-keys train.seed train.total_timesteps train.checkpoint_interval eval.eval_interval
-  --fastdsac.anchor-path "$ANCHOR_PATH"
   --env.map-format opengigaflow --env.reward-mode opengigaflow
   --env.map-dir "$MAP_DIR" --env.num-maps "$NUM_MAPS"
   --eval.map-dir "${EVAL_MAP_DIR:-$MAP_DIR}"

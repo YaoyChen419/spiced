@@ -37,28 +37,28 @@
 ## 仍需完成的适配
 
 - 可行驶区域：保留真实边界及车道宽度依据，后续为 STRIVE 生成同坐标系的可行驶掩码或距离场，并记录像素分辨率、范围、原点、方向和高度层。WOMD 未提供完整的 nuScenes 同款道路面，基于车道推导的区域必须标明来源，避免在路口、路肩或多层道路上错误连通。
-- 停止标志：补齐有依据的停止线和受控车道，恢复训练 BIN 中的控制对象。
-- 区域对象：让多边形进入训练可读取的地图表示与对应观测。
+- 停止标志：现已从源受控车道和可靠边界推导停止线；剩余缺失原因记录在转换报告。
+- 区域对象：已进入BIN和分组观测；完整区域仍由原始多边形定义。
 - 信号：保留源细分类，另为训练提供简化映射。当前训练 BIN 的闪烁状态会变为 unknown，需后续明确其训练规则。
-- 观测：相对速度、车道／边界分组、灯态和停止线输入尚未在本次字段读取改动中实现。旧 BC 按用户要求暂不适配。
+- 观测：相对速度、车道／边界分组、灯态、停止线和区域已实现，见分组观测说明。旧BC按用户要求暂不适配。
 - 生成结果：在同一地图、时间轴和对象身份下写回，并检查车辆间碰撞、越界、动力学合理性及目标可达性。能保存地图数据不代表已经完成 STRIVE 网络训练或长尾任务生成。
 
 ## 转换版本和使用
 
-新版批量转换版本为 `structured-bin-v6/batch-v6`，使用新的工作目录，避免复用缺少源归档的旧缓存。
+新版批量转换版本为 `structured-bin-v7/batch-v7`，使用新的工作目录，避免复用缺少源归档的旧缓存。
 
 ```bash
 .venv-convert/bin/python -m data_utils.waymo_batch convert \
-  /data/womd/training --split train --output /data/waymo-work-v6
+  /data/womd/training --split train --output /data/waymo-work-v7
 python -m data_utils.waymo_batch publish \
-  --output /data/waymo-work-v6 --destination /data/waymo3-published-v6
-python -m data_utils.waymo_batch check /data/waymo3-published-v6/manifest.json
+  --output /data/waymo-work-v7 --destination /data/waymo3-published-v7
+python -m data_utils.waymo_batch check /data/waymo3-published-v7/manifest.json
 ```
 
-训练仍传入 `/data/waymo3-published-v6/train`。迁移数据时请整体保留发布目录，包括 `metadata`、`source_scenarios` 和 `manifest.json`。现有 351 张旧 BIN 不会自动获得源归档；需从保留的 TFRecord／Scenario 重新转换。
+训练仍传入 `/data/waymo3-published-v7/train`。迁移数据时请整体保留发布目录，包括 `metadata`、`source_scenarios` 和 `manifest.json`。现有 351 张旧 BIN 不会自动获得源归档；需从保留的 TFRecord／Scenario 重新转换。
 
 ## SPiCED 运行时读取
 
-C 端现保留实际宽度、车道长度及累计弧长、交通控制受控车道、junction／phase、速度分区、车道图索引及完整距离矩阵。缺少可选段时保留缺失状态，不生成虚构宽度或相位。这些字段已经进入运行时结构，观测端需要再显式接入。
+C 端现保留实际宽度、车道长度及累计弧长、交通控制受控车道、junction／phase、速度分区、车道图索引及完整距离矩阵。缺少可选段时保留缺失状态，不生成虚构宽度或相位。这些字段已用于当前分组观测。
 
 读取结果已与独立 Python BIN 读取器逐值比较，覆盖有无可选段；真实地图连续运行 130 步，观测和奖励均为有限值。本地检查脚本不纳入提交。

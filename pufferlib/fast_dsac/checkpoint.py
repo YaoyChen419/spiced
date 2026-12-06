@@ -102,6 +102,8 @@ def save_checkpoint(path, learner, config, env, next_step, counters, *, collecti
                 "cuda": torch.cuda.get_rng_state(learner.device) if learner.args.cuda else None},
         "restart_contract": "learner state only; new simulator, empty replay and zero collection memory require fresh warmup; collection_progress is descriptive only",
     }
+    if getattr(env, "grouped_observations", False):
+        state["spaces"]["observation_layout"]["grouped_observations"] = True
     if learner.model_spec["architecture"] == SHARED_ARCHITECTURE:
         state["shared_trunk_gradient_owner"] = learner.shared_trunk_gradient_owner
     temporary = path.with_suffix(path.suffix + ".tmp")

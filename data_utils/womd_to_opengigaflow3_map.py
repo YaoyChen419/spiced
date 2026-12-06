@@ -140,7 +140,8 @@ def _preserve_objects(args, canonical, projection):
 
 
 def convert(input_path, record, directory, args, *, proto=None):
-    from tools.waymo_converter.structured_geometry import apply_signals, apply_widths
+    from tools.waymo_converter.structured_geometry import apply_signals, apply_widths, apply_stop_signs
+    from tools.waymo_converter.goal_association import associate_goals
 
     if directory.exists():
         raise FileExistsError(directory)
@@ -159,13 +160,16 @@ def convert(input_path, record, directory, args, *, proto=None):
         ids, actors, drift = _pack_agents(proto, canonical.metadata.frame.source_origin, projection)
         _preserve_objects(args, canonical, projection)
         boundaries, widths, estimates = apply_widths(canonical, projection["roads"], index)
+        stops, stop_omissions = apply_stop_signs(canonical, projection, index, boundaries, estimates)
         signals, skipped = apply_signals(canonical, scenario, projection, index, boundaries, estimates)
         projection.update(has_phase_section=True, has_width_section=True)
         index = replace(index, agents_by_index=ids,
-                        traffic_by_index=index.traffic_by_index + tuple(row["feature_id"] for row in signals))
+                        traffic_by_index=index.traffic_by_index + tuple(row["feature_id"] for row in stops + signals))
         binary = stage / "map.bin"
         write_bin(projection, binary)
         actual = read_bin(binary)
+        goals = associate_goals(actual)
+        _json(stage / "goal_lane_associations.json", goals)
         validate_bin(actual)
         _verify_round_trip(actual, projection)
         for name, model in (("canonical_map", canonical), ("scenario", scenario), ("bin_index_mapping", index)):
@@ -186,7 +190,9 @@ def convert(input_path, record, directory, args, *, proto=None):
                       source_file=input_path.name, record_index=record, source_split=args.split,
                       endpoint_gap_threshold_m=args.max_connection_gap_m,
                       geometry_simplify_tolerance_m=args.geometry_tolerance_m,
-                      signal_records=signals, signal_omissions=skipped, optional_bin_sections=["TLPHASE1", "LANEWID1", "WOMDID01"],
+                      signal_records=signals, signal_omissions=skipped,
+                      stop_sign_records=stops, stop_sign_omissions=stop_omissions,
+                      goal_lane_associations=dict(Counter(row["status"] for row in goals)), optional_bin_sections=["TLPHASE1", "LANEWID1", "WOMDID01"],
                       width_side_samples=dict(Counter(side["kind"] for points in widths.values()
                                                       for point in points for side in point)))
         _json(stage / "conversion_report.json", report)

@@ -18,7 +18,7 @@ def prepare_maps(directory, num_maps):
         target = destination / f'map_{index:03d}.bin'
         record_path = target.with_suffix('.json')
         source_stat = path.stat()
-        record = dict(source=str(path), size=source_stat.st_size, mtime_ns=source_stat.st_mtime_ns)
+        record = dict(adapter_version=3, source=str(path), size=source_stat.st_size, mtime_ns=source_stat.st_mtime_ns)
         previous = json.loads(record_path.read_text()) if record_path.exists() else None
         if target.exists() and previous == record:
             continue

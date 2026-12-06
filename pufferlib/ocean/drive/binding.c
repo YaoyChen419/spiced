@@ -43,7 +43,7 @@ static PyObject *set_transition_buffers(PyObject *self, PyObject *args) {
         return NULL;
     }
     int ego_dim = drive_ego_features(env);
-    int n_obs = ego_dim + PARTNER_FEATURES * (MAX_AGENTS - 1) + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS;
+    int n_obs = drive_observation_size(env);
     PyArrayObject *arrays[3];
     for (int i = 0; i < 3; i++) {
         PyObject *obj = PyTuple_GetItem(args, i + 1);

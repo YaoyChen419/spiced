@@ -148,7 +148,7 @@ static bool og_check_red_light_footprint(Drive *env, Entity *agent, bool include
     }
     for (int i = 0; i < env->idm_map->num_controls; i++) {
         IDMControl *tc = &env->idm_map->controls[i];
-        if (tc->type != OG_TRAFFIC_CONTROL_TYPE_TRAFFIC_LIGHT) {
+        if (tc->type != OG_TRAFFIC_CONTROL_TYPE_TRAFFIC_LIGHT || !og_control_affects(env, agent, i)) {
             continue;
         }
         if (env->timestep >= tc->state_count) {
@@ -195,7 +195,7 @@ static int og_find_stop_sign_target(Drive *env, Entity *agent) {
     float target_dist_sq = OG_STOP_SIGN_PROXIMITY_DIST_SQ;
     for (int i = 0; i < env->idm_map->num_controls; i++) {
         IDMControl *tc = &env->idm_map->controls[i];
-        if (tc->type != OG_TRAFFIC_CONTROL_TYPE_STOP_SIGN || i == agent->reward_stop_last_failed) {
+        if (tc->type != OG_TRAFFIC_CONTROL_TYPE_STOP_SIGN || !og_control_affects(env, agent, i) || i == agent->reward_stop_last_failed) {
             continue;
         }
         float mid_z = (tc->line[2] + tc->line[5]) * 0.5f;
@@ -261,7 +261,7 @@ static int og_find_stop_sign_standstill(Drive *env, Entity *agent) {
     }
     for (int i = 0; i < env->idm_map->num_controls; i++) {
         IDMControl *tc = &env->idm_map->controls[i];
-        if (tc->type != OG_TRAFFIC_CONTROL_TYPE_STOP_SIGN || og_stop_sign_beyond_proximity(env, agent, i)) {
+        if (tc->type != OG_TRAFFIC_CONTROL_TYPE_STOP_SIGN || !og_control_affects(env, agent, i) || og_stop_sign_beyond_proximity(env, agent, i)) {
             continue;
         }
         float mid_z = (tc->line[2] + tc->line[5]) * 0.5f;
@@ -280,6 +280,10 @@ static int og_find_stop_sign_standstill(Drive *env, Entity *agent) {
 static bool og_update_stop_sign_state(Drive *env, int agent_idx) {
     Entity *agent = &env->entities[agent_idx];
     og_StopLineFrame frame = {0};
+    if (agent->reward_stop_target >= 0 && !og_control_affects(env, agent, agent->reward_stop_target)) {
+        agent->reward_stop_target = -1;
+        agent->reward_stop_completed = 0;
+    }
     if (agent->reward_stop_last_failed >= 0
         && og_stop_sign_beyond_proximity(env, agent, agent->reward_stop_last_failed)) {
         agent->reward_stop_last_failed = -1;

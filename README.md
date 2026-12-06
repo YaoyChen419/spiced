@@ -8,7 +8,7 @@ This repo contains the code for spiced self-play.
 
 本分支为 `codex/spiced-waymo-reward`。代码起点为 `enhancedmap@30ea888a96b071f9208468e236764626d4be5a4c`，配置取自 SwanLab 实验 `FastDSAC-bcanchor30h-pa0.35-pb0.4-bu256-20261128-014402`。
 
-本次接入 OpenGigaFlow 奖励，并让 SPiCED 读取当前 3.0 BIN。观测增加迁移奖励的系数，自车输入由 12 维增至 23 维，总观测为 1136 维。共享 Drive-LSTM 的其余结构及 FastDSAC 算法沿用指定实验；场景中的参与者和策略对象由 SPiCED 普通选取流程决定。
+本次接入 OpenGigaFlow 奖励，并让 SPiCED 读取当前 3.0 BIN。观测迁移 OpenGigaFlow 分组结构，并适配 Waymo 交通控制与区域；总观测为 1661 维。共享 Drive-LSTM 的其余结构及 FastDSAC 算法沿用指定实验；场景中的参与者和策略对象由 SPiCED 普通选取流程决定。
 
 以下命令在 AutoDL／WSL 的 Linux Bash 中执行，使用一张 GPU。
 
@@ -76,20 +76,18 @@ python -c 'from pufferlib.ocean.drive import binding; print(binding.__file__)'
 
 输出应指向 `/root/autodl-tmp/spiced-waymo3/pufferlib/ocean/drive/binding.cpython-*.so`。
 
-### 3．准备地图和 BC 文件
+### 3．准备地图
 
-本次使用 AutoDL 上已有的 351 张 3.0 BIN：
+已有的351张3.0 BIN可直接加载。完整的区域与停止标志信息需要使用v7转换器重新生成，转换指令见 [分组观测说明](docs/grouped_observations.md)。
 
 ```bash
 find /root/autodl-tmp/PufferDrive3.0_bm/opengigaflow/resources/waymo_shard00000/train \
   -maxdepth 1 -type f -name '*.bin' | wc -l
 ```
 
-预期输出 `351`。如果实际数量不同，启动命令中的 `--env.num-maps` 也要使用实际数量。
+启动命令中的 `--env.num-maps` 使用实际数量，`--env.map-dir` 指向对应目录。地图目录需可写，首次启动在 `.spiced_adapter` 生成缓存。旧缓存会按适配器版本自动更新。
 
-BC 文件由用户设置，使用指定实验对应的 `best_nll.pt`。正式配置保留 `anchor_lambda=0.001`。启动前将下面命令中的 `/替换为你的BC目录/best_nll.pt` 改为实际路径。
-
-首次读取地图时，程序复用项目内的 BIN 转换器，在地图目录的 `.spiced_adapter` 中写入布局缓存。该目录需要可写；后续启动会复用缓存。
+旧BC本轮暂不处理，启动时关闭BC正则，不需要提供BC路径。
 
 ### 4．登录 SwanLab
 
@@ -101,13 +99,13 @@ swanlab login
 
 ### 5．完整启动命令
 
-使用项目标准入口，所有路径直接在命令行传入。修改 `--env.map-dir`、`--env.num-maps`、`--fastdsac.anchor-path` 即可指定训练数据和 BC 文件。
+使用项目标准入口，所有路径直接在命令行传入。修改 `--env.map-dir`、`--env.num-maps` 即可指定训练数据。
 
 ```bash
 cd /root/autodl-tmp/spiced-waymo3
 source .venv/bin/activate
 
-RUN="FastDSAC-ogfreward-waymo3-$(date +%Y%m%d-%H%M%S)"
+RUN="FastDSAC-ogfobs-waymo3-$(date +%Y%m%d-%H%M%S)"
 
 CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 \
 SWANLAB_LOGDIR="$PWD/experiments/$RUN/swanlog" \
@@ -121,8 +119,7 @@ python -m pufferlib.pufferl train puffer_drive \
   --fastdsac-platform-rounding ceil \
   --fastdsac-platform-keys train.seed train.total_timesteps train.checkpoint_interval eval.eval_interval \
   --fastdsac-per-beta-anneal-steps 2200000000 \
-  --fastdsac.anchor-path "/替换为你的BC目录/best_nll.pt" \
-  --fastdsac.anchor-lambda 0.001 \
+  --fastdsac.anchor-lambda 0 \
   --env.map-format opengigaflow \
   --env.reward-mode opengigaflow \
   --env.map-dir "/root/autodl-tmp/PufferDrive3.0_bm/opengigaflow/resources/waymo_shard00000/train" \
@@ -172,10 +169,10 @@ python -m pufferlib.pufferl train puffer_drive \
 | 内容 | 当前设置／修改位置 |
 | --- | --- |
 | 训练地图 | `--env.map-dir`、`--env.num-maps` |
-| BC 文件 | `--fastdsac.anchor-path`，系数 `--fastdsac.anchor-lambda 0.001` |
+| BC 文件 | `--fastdsac.anchor-path`，系数 `--fastdsac.anchor-lambda 0` |
 | 并行采样 | 8 个 worker、8 个环境进程、vector batch 4；每进程 1024 个 agent 槽位，总计 8192 个槽位 |
 | 每场景选取 | SPiCED 普通选取流程，最多 32 个参与者、最多 32 个策略对象 |
-| 观测和网络 | 1136 维，自车输入 23 维，Drive 编码器与 LSTM 共享，编码器宽度和 LSTM 隐藏维度均为 256 |
+| 观测和网络 | 1661 维，六组输入，Drive 编码器与 LSTM 共享，编码器宽度和 LSTM 隐藏维度均为 256 |
 | 算法参数 | `configs/fastdsac/waymo3_reward_native.json`，学习 batch 32768、buffer 256、每轮 2 次更新 |
 | PER 参数 | `configs/fastdsac/waymo3_reward_per.json`，alpha 0.35、beta0 0.4、sequence length 32 |
 | 梯度裁剪 | native JSON 中 `use_grad_norm_clipping=true`、`max_grad_norm=1.0` |
@@ -185,32 +182,9 @@ python -m pufferlib.pufferl train puffer_drive \
 
 可直接在标准命令中追加原生参数，例如 `--fastdsac.batch-size 32768`、`--fastdsac.buffer-size 256`、`--fastdsac.max-grad-norm 1.0`。显式的 `--fastdsac.*` 参数覆盖 native JSON 中的同名值；PER 使用 `--fastdsac-per.*` 参数。环境参数使用 `--env.*`。
 
-启用 `--env.reward-mode opengigaflow` 后，奖励观测与实际计算共用 `pufferlib/ocean/drive/opengigaflow_reward_config.h` 中的系数。碰撞的实际惩罚为 `-(1.5 + 0.1 × speed)`，出界为 `-1.5`。此模式下，旧的 `env.reward_vehicle_collision` 和 `env.reward_offroad_collision` 字段不控制奖励及观测；到达奖励仍使用 `--env.reward-goal`。
+启用 `--env.reward-mode opengigaflow` 后使用1661维分组观测。自车、周车、车道、边界、交通控制和区域分别编码，详细字段及当前地图限制见 [分组观测说明](docs/grouped_observations.md)。实际碰撞惩罚为 `-(1.5 + 0.1 × speed)`，出界为 `-1.5`；奖励系数与观测共用同一份定义。
 
-| 自车观测下标 | 内容 | 数值 |
-| --- | --- | --- |
-| 0 | lambda 条件 | 0 |
-| 1 | 碰撞基础惩罚系数 | -1.5 |
-| 2 | 出界惩罚系数 | -1.5 |
-| 3 | 到达奖励 | 1，由 `--env.reward-goal` 设置 |
-| 4～11 | 原有目标、车速、车身、碰撞状态和类型特征 | 按原方式计算 |
-| 12 | 碰撞速度惩罚系数 | -0.1 |
-| 13 | 红灯惩罚系数 | -1 |
-| 14 | 停车标志惩罚系数 | -1 |
-| 15 | 车道朝向奖励系数 | 0.025 |
-| 16 | 车道居中奖励系数 | -0.001 |
-| 17 | 舒适度惩罚系数 | -0.05 |
-| 18 | 前进奖励系数 | 0.0025 |
-| 19 | 时间惩罚系数 | -0.000025 |
-| 20 | 倒车惩罚系数 | -0.005 |
-| 21 | 超速惩罚系数 | -0.005 |
-| 22 | 车道速度对齐项系数 | 1 |
-
-周车和道路输入接在自车特征之后，数量和各对象的特征定义保持原样。Drive 编码器自动读取自车 23 维，隐藏层和 LSTM 仍为 256 维。
-
-BC anchor 继续使用用户提供的原始 `best_nll.pt`。推理前会去掉新增的 11 维，恢复旧 BC 使用的 1125 维输入，并设置其训练时的条件值 `[0, -1, -1, 1]`；FastDSAC 的输入保持为完整的 1136 维。`anchor_lambda=0.001` 保留。
-
-观测维度已变化，请新建实验名训练。旧的 1125 维 RL checkpoint 无法直接加载到新输入层。更新代码后，先执行前文的 C 扩展重编译命令，再使用本 README 的标准启动命令。
+本轮关闭旧BC。新观测需要新建实验名，旧输入维度的RL checkpoint无法直接加载；先重新编译C扩展，再使用上面的标准命令启动。
 
 [奖励接入与本地检查说明](docs/fastdsac_waymo3_reward.md)。
 

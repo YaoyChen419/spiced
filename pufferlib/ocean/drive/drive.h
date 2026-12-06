@@ -123,6 +123,7 @@
 
 // Ego features depend on dynamics model
 #include "opengigaflow_reward_config.h"
+#include "grouped_observation_config.h"
 #define EGO_FEATURES 12
 #define EGO_FEATURES_JERK 15
 
@@ -345,6 +346,10 @@ struct Entity {
     int reward_stop_standstill;
     int reward_lane_idx;
     float reward_lane_heading;
+    float reward_lane_distance;
+    float reward_lane_s;
+    float reward_lane_curvature;
+    float observation_stopped_seconds;
 };
 
 void free_entity(Entity *entity) {
@@ -626,8 +631,16 @@ struct Drive {
 
 static int drive_ego_features(const Drive *env) {
     int base = env->dynamics_model == JERK ? EGO_FEATURES_JERK : EGO_FEATURES;
-    return base + (env->opengigaflow_reward_mode ? OG_REWARD_OBS_EXTRA : 0);
+    return env->opengigaflow_reward_mode ? GROUPED_EGO_FEATURES : base;
 }
+
+static int drive_observation_size(const Drive *env) {
+    if (env->opengigaflow_reward_mode) return GROUPED_OBS_SIZE;
+    return drive_ego_features(env) + PARTNER_FEATURES*(MAX_AGENTS-1)
+        + ROAD_FEATURES*MAX_ROAD_SEGMENT_OBSERVATIONS;
+}
+static void compute_grouped_observations(Drive *env);
+static int og_control_affects(Drive *env, Entity *ego, int index);
 
 static void idm_load_extension(FILE *file, Drive *env);
 static void opengigaflow_reset_reward(Drive *env, Entity *agent);
@@ -1918,7 +1931,7 @@ void c_close(Drive *env) {
 void allocate(Drive *env) {
     init(env);
     int ego_dim = drive_ego_features(env);
-    int max_obs = ego_dim + PARTNER_FEATURES * (MAX_AGENTS - 1) + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS;
+    int max_obs = drive_observation_size(env);
     env->observations = (float *)calloc(env->active_agent_count * max_obs, sizeof(float));
 
     // All discrete models use a single int per agent (cast to float storage)
@@ -2343,8 +2356,9 @@ static int compare_partner_distance(const void *left, const void *right) {
 }
 
 void compute_observations(Drive *env) {
+    if (env->opengigaflow_reward_mode) { compute_grouped_observations(env); return; }
     int ego_dim = drive_ego_features(env);
-    int max_obs = ego_dim + PARTNER_FEATURES * (MAX_AGENTS - 1) + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS;
+    int max_obs = drive_observation_size(env);
     memset(env->observations, 0, max_obs * env->active_agent_count * sizeof(float));
     float (*observations)[max_obs] = (float (*)[max_obs])env->observations;
     int actor_count = env->active_agent_count + env->static_agent_count;
@@ -2611,6 +2625,9 @@ void sample_new_goal(Drive *env, int agent_idx) {
 void c_reset(Drive *env) {
     env->timestep = env->init_steps;
     set_start_position(env);
+    if (env->opengigaflow_reward_mode) {
+        for (int i=0;i<env->num_objects;i++) env->entities[i].observation_stopped_seconds=0.0f;
+    }
     if (env->max_scene_actors == FULL_SCENE_REPLAY) {
         for (int i = 0; i < env->expert_static_agent_count; i++)
             move_expert(env, env->actions, env->expert_static_agent_indices[i]);
@@ -2752,6 +2769,7 @@ static void override_action_with_expert(Drive *env, int action_idx, int agent_id
 
 #include "idm.h"
 #include "opengigaflow_reward.h"
+#include "grouped_observations.h"
 
 static void move_agent_with_controller(Drive *env, int action_idx, int agent_idx) {
     Entity *agent = &env->entities[agent_idx];
@@ -2855,6 +2873,13 @@ void c_step(Drive *env) {
         }
     }
 
+    if (env->opengigaflow_reward_mode) {
+        for (int i=0;i<env->num_objects;i++) {
+            Entity *entity=&env->entities[i];
+            entity->observation_stopped_seconds = !entity->removed && hypotf(entity->vx,entity->vy)<0.2f
+                ? entity->observation_stopped_seconds + env->dt : 0.0f;
+        }
+    }
     // Compute rewards
     for (int i = 0; i < env->active_agent_count; i++) {
         int agent_idx = env->active_agent_indices[i];
@@ -3041,7 +3066,7 @@ void c_step(Drive *env) {
 
 void c_collect_expert_data(Drive *env, float *expert_actions_discrete_out, float *expert_obs_out) {
     int ego_dim = drive_ego_features(env);
-    int max_obs = ego_dim + PARTNER_FEATURES * (MAX_AGENTS - 1) + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS;
+    int max_obs = drive_observation_size(env);
 
     int saved_control_mode = env->control_mode;
     int saved_goal_behavior = env->goal_behavior;
@@ -3537,7 +3562,7 @@ void draw_agent_obs(Drive *env, int agent_index, int mode, int obs_only, int las
     }
 
     int ego_dim = drive_ego_features(env);
-    int max_obs = ego_dim + PARTNER_FEATURES * (MAX_AGENTS - 1) + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS;
+    int max_obs = drive_observation_size(env);
     float (*observations)[max_obs] = (float (*)[max_obs])env->observations;
     float *agent_obs = &observations[agent_index][0];
     // self

@@ -9,8 +9,6 @@ from .parser import lane_geometry
 LANE_TYPES = {1: 1, 2: 2, 3: 3}
 ROAD_EDGE_TYPES = {1: 21, 2: 22}
 ROAD_LINE_TYPES = {i: i + 10 for i in range(1, 9)}
-STOP_SIGN_TYPE = 2
-
 
 MAX_MERGED_ARC_M = 3.0
 
@@ -136,27 +134,6 @@ def _lane_connections(lanes, road_by_source, max_gap_m, allow_one_sided=False):
     return dropped + missing_predecessors, anomalies
 
 
-def _traffic_records(canonical, road_by_source, filtered):
-    records, sources = [], []
-    stop_lines = {line.stop_line_id: line for line in canonical.stop_lines}
-    for control in canonical.traffic_controls:
-        line = stop_lines.get(control.stop_line_id)
-        lanes = [road_by_source[lane]["id"] for lane in control.controlled_lanes if lane in road_by_source]
-        if (line is None or line.approach_heading_rad is None or not line.evidence_refs
-                or line.endpoints[0][:2] == line.endpoints[1][:2]):
-            filtered.append(dict(feature_id=_id(control.source_feature_id), kind="stop_sign",
-                                 reason="no_supported_stop_line"))
-        elif not lanes or len(lanes) != len(control.controlled_lanes):
-            filtered.append(dict(feature_id=_id(control.source_feature_id), kind="stop_sign",
-                                 reason="controlled_lane_not_exported"))
-        else:
-            records.append(dict(id=len(records), type=STOP_SIGN_TYPE,
-                                stop_line=(*line.endpoints[0], *line.endpoints[1]),
-                                heading=line.approach_heading_rad, states=[], controlled_lanes=lanes))
-            sources.append(control.traffic_control_id)
-    return records, tuple(sources)
-
-
 def _label(value, width):
     label = value.encode("utf-8")
     if len(label) >= width:
@@ -197,10 +174,24 @@ def build_bin_projection(canonical, artifact_id, max_gap_m, tolerance=0.0, *, al
     for boundary in canonical.boundaries:
         types = ROAD_EDGE_TYPES if boundary.kind == "road_edge" else ROAD_LINE_TYPES
         add_road(boundary.boundary_id, boundary.kind, boundary.polyline, types.get(boundary.source_type))
-    filtered.extend(dict(feature_id=_id(area.feature_id), kind=area.kind, reason="polygon_preserved_in_canonical")
-                    for area in canonical.areas)
+    area_types = {"crosswalk": 31, "speed_bump": 32, "driveway": 33}
+    for area in canonical.areas:
+        points = tuple(area.polygon)
+        if len(points) < 3:
+            filtered.append(dict(feature_id=_id(area.feature_id), kind=area.kind, reason="invalid_polygon"))
+            continue
+        if points[0] != points[-1]:
+            points += (points[0],)
+        signed_area = sum(a[0]*b[1]-b[0]*a[1] for a,b in zip(points,points[1:]))
+        if abs(signed_area) <= 1e-6:
+            filtered.append(dict(feature_id=_id(area.feature_id), kind=area.kind, reason="degenerate_polygon"))
+            continue
+        road = add_road(area.feature_id, area.kind, points, area_types[area.kind])
+        if road is not None:
+            road_indices[-1] = BinRoadIndex(road["id"], area.feature_id,
+                                            PointRange(0, len(area.polygon)-1))
     dropped, anomalies = _lane_connections(canonical.lanes, lane_roads, max_gap_m, allow_one_sided)
-    traffic, traffic_ids = _traffic_records(canonical, lane_roads, filtered)
+    traffic, traffic_ids = [], ()
     sparse = {road["id"]: (road["length"], road["exit_lanes"]) for road in lane_roads.values()}
     graph = dense_graph(sparse, tuple(sparse))
     meta = canonical.metadata

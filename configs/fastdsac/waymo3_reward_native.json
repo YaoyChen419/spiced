@@ -27,7 +27,7 @@
   "log_std_init": -2.235153832486837,
   "policy_noise": 0.001,
   "weight_decay": 0.1,
-  "anchor_lambda": 0.001,
+  "anchor_lambda": 0.0,
   "max_grad_norm": 1,
   "num_eval_envs": 128,
   "measure_burnin": 3,

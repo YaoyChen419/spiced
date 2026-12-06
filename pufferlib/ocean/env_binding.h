@@ -1093,7 +1093,7 @@ static PyObject *vec_collect_expert_data(PyObject *self, PyObject *args) {
         int discrete_action_dim = (env->dynamics_model == DELTA_LOCAL) ? 3 : 1;
 
         int ego_dim = drive_ego_features(env);
-        int max_obs = ego_dim + PARTNER_FEATURES * (MAX_AGENTS - 1) + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS;
+        int max_obs = drive_observation_size(env);
 
         float *env_actions_discrete =
             (float *)malloc(trajectory_length * num_agents * discrete_action_dim * sizeof(float));
@@ -1223,6 +1223,11 @@ PyMODINIT_FUNC PyInit_binding(void) {
     PyModule_AddIntConstant(m, "EGO_FEATURES", EGO_FEATURES); // Default
     PyModule_AddIntConstant(m, "EGO_FEATURES_JERK", EGO_FEATURES_JERK);
     PyModule_AddIntConstant(m, "OG_REWARD_OBS_EXTRA", OG_REWARD_OBS_EXTRA);
+    PyModule_AddIntConstant(m, "GROUPED_EGO_FEATURES", GROUPED_EGO_FEATURES);
+    PyModule_AddIntConstant(m, "GROUPED_PARTNER_FEATURES", GROUPED_PARTNER_FEATURES);
+    PyModule_AddIntConstant(m, "GROUPED_LANE_SLOTS", GROUPED_LANE_SLOTS);
+    PyModule_AddIntConstant(m, "GROUPED_LANE_FEATURES", GROUPED_LANE_FEATURES);
+    PyModule_AddIntConstant(m, "GROUPED_OBS_SIZE", GROUPED_OBS_SIZE);
 
     return m;
 }

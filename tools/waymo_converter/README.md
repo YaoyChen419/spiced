@@ -29,23 +29,20 @@ python3.11 -m venv .venv-convert
 
 ```bash
 .venv-convert/bin/python -m data_utils.waymo_batch convert \
-  /data/womd/training --split train --output /data/waymo-work-v6
+  /data/womd/training --split train --output /data/waymo-work-v7
 # 在已编译 Drive 的训练环境执行发布。
 python -m data_utils.waymo_batch publish \
-  --output /data/waymo-work-v6 --destination /data/waymo3-published
+  --output /data/waymo-work-v7 --destination /data/waymo3-published
 python -m data_utils.waymo_batch check /data/waymo3-published/manifest.json
 ```
 
 训练参数使用 `--env.map-format opengigaflow --env.map-dir /data/waymo3-published/train`。地图数量为该目录下的 BIN 文件数。发布目录还保存 `metadata` 中的完整 JSON 和转换报告，迁移时建议整体保留。
 
-## 当前数据边界及训练影响
+## 交通元素与目标关联
 
-- 停止标志：parser 保留源位置和受控车道，但没有建立停止标志对应的停止线。BIN 导出要求有停止线及依据，故记录 `no_supported_stop_line` 并省略。当前地图中该处罚无法触发；这属于转换流程尚未补齐的运行信息。
-- 人行横道、减速带和 driveway：完整多边形保留在 canonical JSON，BIN 投影主动记录 `polygon_preserved_in_canonical` 并跳过。3.0 BIN 读写器和 SPiCED 适配器已有这些类型的表示能力，因此这是导出范围的缺口。当前策略看不到这些区域，也无法学习区域相关规则；现有奖励没有单独的人行横道礼让或减速带项。
-- 信号灯：保留逐帧灯态时间轴，将 Waymo 原始 0～8 类映射为 unknown、red、yellow、green。箭头灯与圆灯按颜色合并，`FLASHING_STOP=7` 和 `FLASHING_CAUTION=8` 均映射为 unknown，未观测帧同样为 unknown。因此闪烁停止状态无法触发当前红灯处罚，方向和闪烁规则也无法表达。停止线几何不可靠的灯会被省略，原因写入 `signal_omissions`。
-- 当前 SPiCED 观测仍为自车、周车和道路三组，没有逐帧灯态或交通控制对象输入。新增的奖励系数只说明处罚有多重。红灯判定能读取 BIN 状态并扣分，但策略无法直接观察灯色；这是当前迁移与任务学习的限制。迁入转换器不会自动补上这组观测。
+区域多边形已写入BIN，停止标志在源位置、受控车道和边界有依据时导出停止线，目标车道关联在最终BIN精度下离线计算。未确定的停止线和目标关联明确报告。具体字段、观测结构和兼容范围见 [分组观测说明](../../docs/grouped_observations.md)。
 
-已有 351 张 BIN 不会因代码迁入而补回内容。停止标志和区域需补齐转换步骤后重新转换；原始灯态和多边形可从附带 JSON 或原始 TFRecord 获取，只有 BIN 时无法完整恢复。
+信号原始细分类仍保存在源Scenario和JSON；当前训练BIN沿用红／黄／绿映射，闪烁状态仍映射为unknown。只有旧BIN时，未导出的源信息无法完整恢复。
 
 ## 本次本地运行
 
@@ -53,4 +50,4 @@ python -m data_utils.waymo_batch check /data/waymo3-published/manifest.json
 
 ## STRIVE 数据准备
 
-转换与发布现在保留完整源 Scenario，包括因训练条件被筛除的可解析场景。新版转换需使用新的 v6 工作目录。地图数据要求、已有字段、路线推导边界和待完成适配见 [STRIVE 数据说明](../../docs/waymo_strive_data.md)。
+转换与发布现在保留完整源 Scenario，包括因训练条件被筛除的可解析场景。新版转换需使用新的 v7 工作目录。地图数据要求、已有字段、路线推导边界和待完成适配见 [STRIVE 数据说明](../../docs/waymo_strive_data.md)。
