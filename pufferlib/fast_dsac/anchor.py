@@ -22,15 +22,20 @@ def load_anchor(args, env, device):
         raise ValueError("BC anchor requires normalized action bounds [-1, 1]")
     from pufferlib.bc_policy import load_bc_policy
 
+    extra = getattr(env, "reward_observation_extra", 0)
+    ego_features = env.ego_features - extra
+    observation_size = env.single_observation_space.shape[0] - extra
+    projection = (tuple(range(ego_features)) +
+                  tuple(range(env.ego_features, env.single_observation_space.shape[0]))) if extra else None
     content = Path(args.anchor_path).read_bytes()
     # BC layers are initialized on CPU before loading. Preserve the RL RNG stream.
     with torch.random.fork_rng(devices=[]):
         model, _ = load_bc_policy(
-            io.BytesIO(content), obs_dim=env.single_observation_space.shape[0],
+            io.BytesIO(content), obs_dim=observation_size,
             input_size=128, hidden_size=512, output_sizes=[], action_type="continuous",
             max_partner_objects=env.max_partner_objects, partner_features=env.partner_features,
             max_road_objects=env.max_road_objects, road_features=env.road_features,
-            ego_dim=env.ego_features, device=device)
+            ego_dim=ego_features, device=device)
     spec = {"enabled": True, "lambda": args.anchor_lambda,
             "sha256": hashlib.sha256(content).hexdigest(), "direction": "anchor||actor",
             "reduction": "sum_actions/replay_mean", "distribution": "pre_clip_normal",
@@ -41,8 +46,15 @@ def load_anchor(args, env, device):
                       "mean_bounds": [-1, 1],
                       "log_std_bounds": [model.log_std_min, model.log_std_max]},
             "conditioning": "BC lambda=0, collision=-1, offroad=-1, goal=1"}
-    return (model, (env.lambda_obs_idx, env.reward_veh_obs_idx,
-                    env.reward_offroad_obs_idx, env.reward_goal_obs_idx)), spec
+    spec["model"]["layout"]["ego_features"] = ego_features
+    if projection is not None:
+        spec["observation_projection"] = {"rl_ego_features": env.ego_features,
+                                          "bc_ego_features": ego_features,
+                                          "removed_reward_features": extra}
+    conditioning = (env.lambda_obs_idx, env.reward_veh_obs_idx,
+                    env.reward_offroad_obs_idx, env.reward_goal_obs_idx)
+    return ((model, conditioning, projection) if projection is not None else
+            (model, conditioning)), spec
 
 
 def current_raw(history, batch, data, *, unique=False):
@@ -69,8 +81,10 @@ def current_raw(history, batch, data, *, unique=False):
 
 @torch.no_grad()
 def anchor_parameters(anchor, observations, mask):
-    model, conditioning = anchor
+    model, conditioning = anchor[:2]
     valid = observations if mask is None else observations[mask]
+    if len(anchor) == 3:
+        valid = valid[:, anchor[2]]
     valid = valid.float().clone()
     valid[:, list(conditioning)] = valid.new_tensor([0, -1, -1, 1])
     with torch.autocast(device_type=valid.device.type, enabled=False):

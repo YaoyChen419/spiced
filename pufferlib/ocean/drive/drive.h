@@ -122,6 +122,7 @@
 #define PARTNER_FEATURES 7
 
 // Ego features depend on dynamics model
+#include "opengigaflow_reward_config.h"
 #define EGO_FEATURES 12
 #define EGO_FEATURES_JERK 15
 
@@ -622,6 +623,11 @@ struct Drive {
     IDMMap *idm_map;
     IDMAgentState *idm_agent_states;
 };
+
+static int drive_ego_features(const Drive *env) {
+    int base = env->dynamics_model == JERK ? EGO_FEATURES_JERK : EGO_FEATURES;
+    return base + (env->opengigaflow_reward_mode ? OG_REWARD_OBS_EXTRA : 0);
+}
 
 static void idm_load_extension(FILE *file, Drive *env);
 static void opengigaflow_reset_reward(Drive *env, Entity *agent);
@@ -1911,7 +1917,7 @@ void c_close(Drive *env) {
 
 void allocate(Drive *env) {
     init(env);
-    int ego_dim = (env->dynamics_model == JERK) ? EGO_FEATURES_JERK : EGO_FEATURES;
+    int ego_dim = drive_ego_features(env);
     int max_obs = ego_dim + PARTNER_FEATURES * (MAX_AGENTS - 1) + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS;
     env->observations = (float *)calloc(env->active_agent_count * max_obs, sizeof(float));
 
@@ -2337,7 +2343,7 @@ static int compare_partner_distance(const void *left, const void *right) {
 }
 
 void compute_observations(Drive *env) {
-    int ego_dim = (env->dynamics_model == JERK) ? EGO_FEATURES_JERK : EGO_FEATURES;
+    int ego_dim = drive_ego_features(env);
     int max_obs = ego_dim + PARTNER_FEATURES * (MAX_AGENTS - 1) + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS;
     memset(env->observations, 0, max_obs * env->active_agent_count * sizeof(float));
     float (*observations)[max_obs] = (float (*)[max_obs])env->observations;
@@ -2370,6 +2376,18 @@ void compute_observations(Drive *env) {
         obs[REWARD_COLLISION_IDX] = ego_entity->reward_collision_cond;
         obs[REWARD_OFFROAD_COLLISION_IDX] = ego_entity->reward_offroad_cond;
         obs[REWARD_GOAL_IDX] = ego_entity->reward_goal_cond;
+        if (env->opengigaflow_reward_mode) {
+            obs[REWARD_COLLISION_IDX] = -OG_COLLISION_COEF;
+            obs[REWARD_OFFROAD_COLLISION_IDX] = -OG_OFFROAD_COEF;
+            int start = env->dynamics_model == JERK ? EGO_FEATURES_JERK : EGO_FEATURES;
+            const float coefficients[OG_REWARD_OBS_EXTRA] = {
+                -OG_COLLISION_SPEED_COEF, -OG_STOP_LINE_COEF, -OG_STOP_LINE_COEF,
+                OG_LANE_ALIGN_COEF, -OG_LANE_CENTER_COEF, -OG_COMFORT_COEF,
+                OG_VELOCITY_COEF, -OG_TIMESTEP_COEF, -OG_REVERSE_COEF,
+                -OG_OVERSPEED_COEF, OG_VEL_ALIGN_COEF
+            };
+            memcpy(obs + start, coefficients, sizeof(coefficients));
+        }
 
         // Other ego features
         obs[4] = rel_goal_x * 0.005f;
@@ -2858,7 +2876,7 @@ void c_step(Drive *env) {
             float r_collision = env->entities[agent_idx].reward_collision_cond;
             if (env->opengigaflow_reward_mode) {
                 float speed = hypotf(env->entities[agent_idx].vx, env->entities[agent_idx].vy);
-                r_collision = offroad_state ? 0.0f : -(OG_COLLISION_COEF + 0.1f * speed);
+                r_collision = offroad_state ? 0.0f : -(OG_COLLISION_COEF + OG_COLLISION_SPEED_COEF * speed);
                 env->logs[i].opengigaflow_rewards[0] += r_collision;
             }
             env->rewards[i] += r_collision;
@@ -3022,7 +3040,7 @@ void c_step(Drive *env) {
 }
 
 void c_collect_expert_data(Drive *env, float *expert_actions_discrete_out, float *expert_obs_out) {
-    int ego_dim = (env->dynamics_model == JERK) ? EGO_FEATURES_JERK : EGO_FEATURES;
+    int ego_dim = drive_ego_features(env);
     int max_obs = ego_dim + PARTNER_FEATURES * (MAX_AGENTS - 1) + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS;
 
     int saved_control_mode = env->control_mode;
@@ -3518,7 +3536,7 @@ void draw_agent_obs(Drive *env, int agent_index, int mode, int obs_only, int las
         return;
     }
 
-    int ego_dim = (env->dynamics_model == JERK) ? EGO_FEATURES_JERK : EGO_FEATURES;
+    int ego_dim = drive_ego_features(env);
     int max_obs = ego_dim + PARTNER_FEATURES * (MAX_AGENTS - 1) + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS;
     float (*observations)[max_obs] = (float (*)[max_obs])env->observations;
     float *agent_obs = &observations[agent_index][0];

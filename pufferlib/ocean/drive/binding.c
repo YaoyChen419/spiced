@@ -42,7 +42,7 @@ static PyObject *set_transition_buffers(PyObject *self, PyObject *args) {
         PyErr_SetString(PyExc_ValueError, "Final-state capture requires zero observation noise");
         return NULL;
     }
-    int ego_dim = env->dynamics_model == JERK ? EGO_FEATURES_JERK : EGO_FEATURES;
+    int ego_dim = drive_ego_features(env);
     int n_obs = ego_dim + PARTNER_FEATURES * (MAX_AGENTS - 1) + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS;
     PyArrayObject *arrays[3];
     for (int i = 0; i < 3; i++) {

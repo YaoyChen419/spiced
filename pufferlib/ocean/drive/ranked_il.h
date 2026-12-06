@@ -31,7 +31,7 @@ static PyObject *collect_ranked_sdc_il(PyObject *self, PyObject *args) {
         return NULL;
     }
 
-    const int obs_size = EGO_FEATURES + PARTNER_FEATURES * (MAX_AGENTS - 1)
+    const int obs_size = drive_ego_features(env) + PARTNER_FEATURES * (MAX_AGENTS - 1)
         + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS;
     // Per row: observation, bounded action, raw normalized action, physical
     // reconstruction residual, valid flag. Row index is the Waymo frame.

@@ -11,7 +11,7 @@
 ## 保留的设置
 
 - 使用 SPiCED 普通场景加载和 `control_agents` 规则，每场景最多 32 个参与者、最多 32 个策略对象，未使用 ranked 任务选取。
-- `delta_local`、`dt=0.1`、观测 1125 维、共享 Drive-LSTM、Actor／Critic 构造和更新保持原实验设置。
+- `delta_local`、`dt=0.1`、观测 1136 维，自车包含迁移奖励的全部系数。共享 Drive-LSTM 的隐藏层、Actor／Critic 构造和更新沿用原实验。
 - 8 个 worker、8 个环境进程，每进程 1024 个 agent 槽位，vector batch 4。
 - PER alpha 0.35、beta0 0.4，buffer 256，学习 batch 32768，dense history 32。
 - 保留原实验单终点任务：到达半径 2.5m、速度上限 100m/s、到达移除、碰撞和出界不移除、换图频率 910、episode_length 110。
@@ -27,3 +27,11 @@
 使用一个真实 3.0 BIN，适配保留 101 个 actor、227 个道路对象及 SDC 身份。连续运行 920 步，观测和奖励均有限。真实采样进入原有 FastDSAC replay 后完成一次共享网络更新，编码器、LSTM、Actor 和双 Critic 的参数均发生变化。该次检查使用 CPU、关闭编译和 AMP，并临时关闭 BC anchor；正式启动配置保留原设置。AutoDL 上的 351 张地图和长期学习效果仍需正式运行确认。
 
 另经实际训练入口完成 2048 个 agent 步，PER 开启，执行 66 次 Critic 更新及 33 次 Actor 更新，replay/nonfinite_updates=0。此检查同样临时缩小并行数、buffer 和 batch，并关闭 CPU 上的 AMP／编译与 BC anchor。
+
+## 奖励系数观测
+
+`reward_mode=opengigaflow` 时，自车输入为 23 维，总观测为 1136 维。原碰撞、出界条件槽使用实际基础系数 -1.5，另增加碰撞速度项、红灯、停车标志、车道、舒适度、前进、时间、倒车、超速和车道速度对齐系数，完整下标见 README。观测与奖励计算共用同一份系数定义。
+
+旧 BC 文件经输入投影后仍读取 1125 维，并使用其原训练条件。以生成的旧格式 BC 文件检查，投影后的输出与原格式输入调用结果一致；开启 anchor 后完成一次共享网络更新，结果均为有限值。该检查不涉及用户尚未提供的实际 BC 权重。
+
+新观测经完整训练入口完成 2048 个 agent 步，PER 与生成的旧格式 BC anchor 同时开启，执行 66 次 Critic 更新、33 次 Actor 更新，replay/nonfinite_updates=0。

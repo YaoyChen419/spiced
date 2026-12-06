@@ -3,22 +3,6 @@
 
 // Fixed-coefficient formulas adapted from OpenGigaFlow drive.h (MIT), d4e4d9e.
 // SPiCED owns actions, dynamics, goal handling, collision detection and observations.
-#define OG_REWARD_COUNT 12
-#define OG_COLLISION_COEF 1.5f
-#define OG_OFFROAD_COEF 1.5f
-#define OG_STOP_LINE_COEF 1.0f
-#define OG_COMFORT_COEF 0.05f
-#define OG_LANE_ALIGN_COEF 0.025f
-#define OG_LANE_CENTER_COEF 0.001f
-#define OG_VEL_ALIGN_COEF 1.0f
-#define OG_VELOCITY_COEF 0.0025f
-#define OG_TIMESTEP_COEF 0.000025f
-#define OG_REVERSE_COEF 0.005f
-#define OG_OVERSPEED_COEF 0.005f
-#define OG_DEFAULT_SPEED_LIMIT_MPS 15.0f
-#define OG_ACCEL_THRESHOLD_MPS2 3.0f
-#define OG_JERK_THRESHOLD_MPS3 5.0f
-#define OG_PROGRESS_MIN_SPEED_MPS 2.5f
 static void opengigaflow_reset_reward(Drive *env, Entity *agent) {
     agent->reward_previous[0] = agent->vx;
     agent->reward_previous[1] = agent->vy;

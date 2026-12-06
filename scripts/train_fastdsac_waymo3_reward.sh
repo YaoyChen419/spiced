@@ -49,8 +49,6 @@ args=(
   --env.obs-partner-noise-pos 0
   --env.non-vehicle-controller auto
   --env.obs-partner-noise-speed 0
-  --env.reward-offroad-collision -1
-  --env.reward-vehicle-collision -1
   --vec.seed 42
   --vec.backend Multiprocessing
   --vec.num-envs 8
