@@ -155,6 +155,7 @@ def convert(input_path, record, directory, args, *, proto=None):
     with TemporaryDirectory(prefix=".structured-", dir=directory.parent) as work:
         stage = Path(work) / "output"
         stage.mkdir()
+        (stage / "source_scenario.pb").write_bytes(proto.SerializeToString())
         ids, actors, drift = _pack_agents(proto, canonical.metadata.frame.source_origin, projection)
         _preserve_objects(args, canonical, projection)
         boundaries, widths, estimates = apply_widths(canonical, projection["roads"], index)
@@ -176,7 +177,7 @@ def convert(input_path, record, directory, args, *, proto=None):
             vehicle_origin_xyz=canonical.metadata.frame.source_origin, vehicles=actors,
             max_log_timing_drift_s=drift, native_tracks_roundtrip=True))
         report = conversion_report(canonical, projection, index, notes, binary.stat().st_size)
-        report.update(scenario_id=proto.scenario_id, agent_records=len(ids), object_records=len(actual["objects"]),
+        report.update(source_scenario_file="source_scenario.pb", scenario_id=proto.scenario_id, agent_records=len(ids), object_records=len(actual["objects"]),
                       log_frames=projection["log_length"], log_dt_s=projection["log_dt"],
                       source_dt_s=projection["log_dt"], source_dt_offset_s=projection["log_dt"] - NOMINAL_DT_S,
                       uniform_timebase_max_drift_s=drift, sdc_track_id=ids[projection["waymo_identity"]["sdc_agent_index"]],

@@ -29,10 +29,10 @@ python3.11 -m venv .venv-convert
 
 ```bash
 .venv-convert/bin/python -m data_utils.waymo_batch convert \
-  /data/womd/training --split train --output /data/waymo-work-v5
+  /data/womd/training --split train --output /data/waymo-work-v6
 # 在已编译 Drive 的训练环境执行发布。
 python -m data_utils.waymo_batch publish \
-  --output /data/waymo-work-v5 --destination /data/waymo3-published
+  --output /data/waymo-work-v6 --destination /data/waymo3-published
 python -m data_utils.waymo_batch check /data/waymo3-published/manifest.json
 ```
 
@@ -50,3 +50,7 @@ python -m data_utils.waymo_batch check /data/waymo3-published/manifest.json
 ## 本次本地运行
 
 使用本地两个真实原始场景：一条单场景转换和检查通过；另一条经过 TFRecord 批量转换、SPiCED reset、发布、manifest 检查通过。未执行全数据集转换。
+
+## STRIVE 数据准备
+
+转换与发布现在保留完整源 Scenario，包括因训练条件被筛除的可解析场景。新版转换需使用新的 v6 工作目录。地图数据要求、已有字段、路线推导边界和待完成适配见 [STRIVE 数据说明](../../docs/waymo_strive_data.md)。

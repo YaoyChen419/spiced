@@ -221,3 +221,5 @@ BC anchor 继续使用用户提供的原始 `best_nll.pt`。推理前会去掉�
 ## Waymo 原始地图转换
 
 本仓库已带入 `PufferDrive3.0_bm` 的 `debug/waymo@d4e4d9e` 转换器，完整命令、依赖和当前交通元素覆盖范围见 [地图转换器说明](tools/waymo_converter/README.md)。已有 3.0 BIN 可直接用于前文训练，重新转换使用单独的转换环境。
+
+地图转换从 v6 起保留完整源 Scenario，供后续 STRIVE 长尾任务按本项目格式适配；被训练筛选排除的可解析场景也保留归档。数据组织与当前适配进度见 [STRIVE 地图数据要求](docs/waymo_strive_data.md)。

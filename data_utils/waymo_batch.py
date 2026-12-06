@@ -20,7 +20,7 @@ from tools.waymo_converter.validator import validate_bin
 SPLITS = ("train", "validation", "test")
 CONVERSION_SPLITS = ("train", "validation")
 MANIFEST_SCHEMA = "opengigaflow.waymo.native.v1"
-CONVERTER_VERSION = "structured-bin-v5/batch-v5"
+CONVERTER_VERSION = "structured-bin-v6/batch-v6"
 NATIVE_DT_TOLERANCE = .0001
 
 
@@ -148,6 +148,11 @@ def convert_batch(args):
                         status = "duplicate" if original[2] == split else "duplicate_across_splits"
                         row.update(status=status, reason=f"Also present at shard {original[0]} record {original[1]} split {original[2]}")
                     else:
+                        archive = Path("source_scenarios") / split / f"{scenario}.pb"
+                        archive_path = root / archive
+                        archive_path.parent.mkdir(parents=True, exist_ok=True)
+                        archive_path.write_bytes(payload)
+                        row["source_scenario"] = archive.as_posix()
                         info, reason = screen(proto, screening)
                         row.update(info)
                         if not reason and not when_fixed_dt(info["source_dt_s"], args.fixed_dt, args.dt_tolerance):
@@ -208,7 +213,7 @@ def publish(args):
     fixed_dt = inventory["settings"]["fixed_dt"]
     converter = inventory["settings"].get("converter")
     if converter not in (
-        CONVERTER_VERSION, "structured-bin-v4/batch-v4", "structured-bin-v3/batch-v3", "structured-bin-v2/batch-v2",
+        CONVERTER_VERSION, "structured-bin-v5/batch-v5", "structured-bin-v4/batch-v4", "structured-bin-v3/batch-v3", "structured-bin-v2/batch-v2",
     ):
         raise ValueError(f"Unsupported conversion inventory version: {converter}")
     exclusions = [dict(scenario=row["scenario"], reason="fixed_dt", dt_s=row["source_dt_s"])
@@ -218,6 +223,24 @@ def publish(args):
     with TemporaryDirectory(prefix=".waymo-", dir=destination.parent) as scratch:
         stage = Path(scratch) / "output"
         stage.mkdir()
+        manifest["source_scenarios"] = []
+        for record in inventory["records"]:
+            source_relative = record.get("source_scenario")
+            if not source_relative:
+                continue
+            relative = Path(source_relative)
+            source_file = root / relative
+            if (relative.is_absolute() or ".." in relative.parts or len(relative.parts) != 3
+                    or relative.parts[0] != "source_scenarios" or relative.parts[1] != record["split"]
+                    or relative.name != f'{record["scenario"]}.pb'):
+                raise ValueError(f"Invalid source Scenario archive path: {relative}")
+            target = stage / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            copyfile(source_file, target)
+            manifest["source_scenarios"].append(dict(
+                scenario=record["scenario"], split=record["split"], file=relative.as_posix(),
+                source_file=Path(record["source"]).name, source_record=record["record"],
+                training_status=record["status"], reason=record.get("reason")))
         seen = set()
         for row in inventory["records"]:
             if row["status"] != "converted":
@@ -263,6 +286,10 @@ def publish(args):
                 "vehicle_compatibility.json",
                 "conversion_report.json",
             )
+            if (metadata_source / "source_scenario.pb").is_file():
+                metadata_files += ("source_scenario.pb",)
+            elif converter == CONVERTER_VERSION:
+                raise FileNotFoundError(f"Missing source Scenario in {metadata_source}")
             for metadata_name in metadata_files:
                 source_metadata = metadata_source / metadata_name
                 if not source_metadata.is_file():
@@ -303,6 +330,13 @@ def check_dataset(args):
         if doc["schema"] != MANIFEST_SCHEMA:
             raise ValueError("Expected a native WOMD manifest or a BIN directory")
         fixed_dt = doc["dt_s"]
+        for record in doc.get("source_scenarios", []):
+            relative = Path(record["file"])
+            if (relative.is_absolute() or ".." in relative.parts or len(relative.parts) != 3
+                    or relative.parts[0] != "source_scenarios" or relative.parts[1] != record["split"]
+                    or relative.name != f'{record["scenario"]}.pb'
+                    or not (path.parent / relative).is_file()):
+                raise ValueError(f"Missing or invalid source Scenario archive: {relative}")
         groups = []
         for split, group in doc["splits"].items():
             if split not in SPLITS or group["map_dir"] != split:
