@@ -16,7 +16,6 @@ class HistoryChunk:
     # Dense/packed inputs contain encoder-token indices, not learned features.
     packed: PackedSequence | torch.Tensor
     parents: torch.Tensor | None
-    initial_indices: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -27,7 +26,7 @@ class HistorySequencePlan:
 
 
 @torch.no_grad()
-def history_sequence_plan(levels, root_initial_indices=None):
+def history_sequence_plan(levels):
     """Pack maximal nonbranching chains once, outside model/compiled forwards.
 
     Ordinary BPTT histories use one fused LSTM call. A true history fork ends
@@ -71,12 +70,7 @@ def history_sequence_plan(levels, root_initial_indices=None):
         initial = (None if rank == 0 else torch.tensor(
             [completed[chain_parents[chain]] for chain in ordered], dtype=torch.long, device=device))
         packed = PackedSequence(tokens[nodes], torch.tensor(sizes, dtype=torch.long, device="cpu"))
-        initial_indices = None
-        if rank == 0 and root_initial_indices is not None:
-            initial_indices = torch.tensor(
-                [root_initial_indices[chains[chain][0]] for chain in ordered],
-                dtype=torch.long, device=device)
-        chunks.append(HistoryChunk(packed, initial, initial_indices))
+        chunks.append(HistoryChunk(packed, initial))
         node_order.append(nodes)
         start = len(completed)
         completed.update((chain, start + row) for row, chain in enumerate(ordered))
@@ -93,9 +87,6 @@ class ObservationHistory:
     observation_indices: torch.Tensor
     levels: tuple[HistoryLevel, ...]
     sequence_plan: HistorySequencePlan | None = None
-    burn_in_observations: torch.Tensor | None = None
-    burn_in_lengths: torch.Tensor | None = None
-    root_initial_indices: torch.Tensor | None = None
 
     @property
     def num_nodes(self):
@@ -107,9 +98,7 @@ class ObservationHistory:
 
 @torch.no_grad()
 def segment_histories(observations, paths, path_lengths, current_rows, current_times,
-                      successor_rows, successor_times, *, include_actor=True,
-                      path_initial_indices=None, burn_in_observations=None,
-                      burn_in_lengths=None):
+                      successor_rows, successor_times, *, include_actor=True):
     """Direct sequence layouts for PER segments and zero-state reset roots.
 
     The caller guarantees each base segment has a distinct root and no internal
@@ -129,8 +118,6 @@ def segment_histories(observations, paths, path_lengths, current_rows, current_t
         torch.where(path_lengths == available[groups], row_ids, paths.shape[0]),
         reduce="amin", include_self=True)
     root_paths = paths[representatives]
-    root_initial_indices = (None if path_initial_indices is None else
-                            path_initial_indices[representatives])
     current_groups, successor_groups = groups[current_rows], groups[successor_rows]
     lengths = torch.zeros((roots.numel(), 2), dtype=torch.long, device=device)
     lengths[:, 0].scatter_reduce_(0, current_groups, current_times + 1, reduce="amax", include_self=True)
@@ -154,10 +141,8 @@ def segment_histories(observations, paths, path_lengths, current_rows, current_t
         tokens, inverse = torch.unique(root_paths.flatten()[node_ids], sorted=True, return_inverse=True)
         inputs = inverse.reshape_as(layout) if dense else layout._replace(data=inverse)
         order = torch.arange(node_ids.numel(), device=device)
-        initial_indices = None if root_initial_indices is None else root_initial_indices[active]
-        plan = HistorySequencePlan((HistoryChunk(inputs, None, initial_indices),), None)
-        history = ObservationHistory(observations, tokens, (), plan,
-                                     burn_in_observations, burn_in_lengths)
+        plan = HistorySequencePlan((HistoryChunk(inputs, None),), None)
+        history = ObservationHistory(observations, tokens, (), plan)
         lookup = torch.full((root_paths.numel(),), -1, dtype=torch.long, device=device)
         lookup[node_ids] = order
         return history, lookup
@@ -188,8 +173,7 @@ def segment_histories(observations, paths, path_lengths, current_rows, current_t
 
 
 @torch.no_grad()
-def observation_history(observations, paths, query_paths, query_offsets, *, build_sequence_plan=True,
-                        path_initial_indices=None, burn_in_observations=None, burn_in_lengths=None):
+def observation_history(observations, paths, query_paths, query_offsets, *, build_sequence_plan=True):
     """Prune to requested prefixes, encode unique tokens, and merge equal states.
 
     paths contains indices into one raw-observation pool; -1 marks absent tails.
@@ -218,16 +202,8 @@ def observation_history(observations, paths, query_paths, query_offsets, *, buil
         previous[active] = inverse
         count += unique.shape[0]
     # A topology used only to derive role views need not pack an unused union.
-    root_initial_indices = None
-    if path_initial_indices is not None:
-        root_paths, root_groups = torch.unique(paths[:, 0], sorted=True, return_inverse=True)
-        root_prefixes = torch.full((root_paths.numel(),), -1, dtype=torch.long, device=paths.device)
-        root_prefixes.scatter_reduce_(0, root_groups, path_initial_indices, reduce="amax", include_self=True)
-        root_tokens = tokens[levels[0].tokens]
-        root_initial_indices = root_prefixes[torch.searchsorted(root_paths, root_tokens)]
-    plan = history_sequence_plan(levels, root_initial_indices) if build_sequence_plan else None
-    history = ObservationHistory(observations, tokens, tuple(levels), plan,
-                                 burn_in_observations, burn_in_lengths, root_initial_indices)
+    plan = history_sequence_plan(levels) if build_sequence_plan else None
+    history = ObservationHistory(observations, tokens, tuple(levels), plan)
     return history, node_ids[query_paths, query_offsets]
 
 
@@ -260,10 +236,6 @@ def history_view(history, queries):
         previous = torch.full_like(level.tokens, -1)
         previous[selected] = torch.arange(selected.numel(), device=queries.device)
         count += selected.numel()
-    root_initial_indices = (None if history.root_initial_indices is None else
-                            history.root_initial_indices[needed[:offsets[1]].nonzero().flatten()])
     view = ObservationHistory(history.observations, history.observation_indices[used_tokens], tuple(levels),
-                              history_sequence_plan(levels, root_initial_indices),
-                              history.burn_in_observations, history.burn_in_lengths,
-                              root_initial_indices)
+                              history_sequence_plan(levels))
     return view, remap[queries]

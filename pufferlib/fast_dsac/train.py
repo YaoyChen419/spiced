@@ -249,9 +249,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             replay = replay_type(args.num_envs, args.buffer_size, transitions.n_obs,
                                  transitions.n_act, args.gamma, device,
                                  sequence_length=memory_config["sequence_length"],
-                                 timeout_bootstrap=memory_config["timeout_bootstrap"],
-                                 **({**per_kwargs, "burn_in_steps": replay_config["per_burn_in_steps"]}
-                                    if use_per else {}))
+                                 timeout_bootstrap=memory_config["timeout_bootstrap"], **per_kwargs)
             collector = RecurrentCollector(transitions, learner.hidden_size, **memory_config)
         else:
             replay_type = PrioritizedDriveReplay if use_per else DriveReplay
@@ -549,10 +547,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                                      ("replay/dense_learning_slots" if dense_history else "replay/unique_learning_positions"): replay.last_unique_positions,
                                      "replay/valid_learning_positions": replay.last_valid_draws,
                                      "replay/learning_batch_positions": replay.last_sampled,
-                                     "replay/valid_learning_fraction": replay.last_valid_draws / max(1, replay.last_sampled),
-                                     **({"replay/burn_in_steps_per_segment": replay.last_burn_in_steps / max(1, replay.last_burn_in_segments),
-                                         "replay/burn_in_missing_fraction": replay.last_burn_in_missing / max(1, replay.last_burn_in_segments)}
-                                        if recurrent and use_per else {})})
+                                     "replay/valid_learning_fraction": replay.last_valid_draws / max(1, replay.last_sampled)})
                         summaries = {"probability": last_per_sample.probabilities}
                         if last_per_sample.weights is not None:
                             summaries["is_weight"] = last_per_sample.weights

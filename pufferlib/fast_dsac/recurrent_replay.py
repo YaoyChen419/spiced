@@ -163,17 +163,6 @@ class RecurrentReplay(DriveReplay):
         self.last_history_rejected = self.last_valid_draws - data.batch_size[0]
         if data.batch_size[0] == 0:
             return self._empty(data)
-        # Keep only observations after the most recent episode-ending
-        # transition. A done row's own observation belongs to the old episode;
-        # the following row starts the new one.
-        prior = offsets < (lengths[:, None] - 1)
-        ended = self.dones[agents[:, None], history_slots] & prior
-        positions_in_history = offsets.expand_as(history_slots)
-        last_end = torch.where(ended, positions_in_history, -1).amax(dim=1)
-        starts = last_end + 1
-        history_slots = history_slots.gather(
-            1, (starts[:, None] + offsets).clamp_max(self.sequence_length - 1))
-        lengths = lengths - starts
         dones = data["next"]["dones"].bool()
         timeouts = data["next"]["truncations"].bool()
         terminal = dones & ~timeouts
