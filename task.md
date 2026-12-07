@@ -66,6 +66,57 @@ PPO 本身也可能存在截断和隐状态近似，on-policy 身份不保证其
 
 ## 后续观察与范围
 
-两个任务分别实施、分别检查。用户安排训练后，再结合学习表现和已有 `shared_gradients/drive_encoder_*`、`shared_gradients/lstm_*` 指标判断效果；本文件不授权启动训练。
+各任务分别实施、分别检查。用户安排训练后，再结合学习表现和已有 `shared_gradients/drive_encoder_*`、`shared_gradients/lstm_*` 指标判断效果；本文件不授权启动训练。
 
 当前不增加 actor／critic 前置系数，不改变奖励、动作、观测、bootstrap 公式、目标网络更新、优化器、学习率、PER 参数或算法更新频率。PPO 保持原样。若局部实现必须触及这些语义，先指出具体依赖和影响，等待用户指定范围。
+
+## 任务 3：补充动作分布监控
+
+状态：待执行。独立任务，可由用户单独指定执行；不要求先完成任务 1、2。
+
+### 可直接交给模型的需求 prompt
+
+请在 `debug/algorithm` 分支补充 FastDSAC 的动作分布监控。先查看当前采集、策略分布、环境动作映射和日志接口，复用已有张量与统计路径，只增加观测指标。
+
+目的：观察各动作维度的均值、标准差和边界裁剪情况，以及实际策略熵与目标熵的差距，为后续单参数调整提供依据。当前配置为 3 维 `delta_local`，动作依次为 `dx`、`dy`、`dyaw`；不要按 classic 的加速度、转向解释。若实际配置不同，按实际动作维度和动力学命名。
+
+#### 需要记录的指标
+
+使用统一前缀 `action_distribution/`，在名称中区分 `collection`、`learner`、`target`。维度统计使用 `dx`、`dy`、`dyaw` 后缀或等价清晰层级，接入现有 SwanLab／W&B logger 和本地 `metrics.jsonl`，横轴沿用现有 agent steps。
+
+1. 采集策略分布，每个动作维度分别记录：
+   - `mu_mean`、`mu_std`、`mu_p05`、`mu_p95`：限制到均值边界后的策略均值，在采样位置上的分布。这里的 `mu_std` 指不同位置的均值离散程度。
+   - `sigma_mean`、`sigma_p05`、`sigma_p95`：各位置高斯标准差的分布，使用 `exp(clamp(log_std))` 后的真实标准差。不要把配置中的 log 标准差写成 sigma。
+   - `mu_lower_bound_fraction`、`mu_upper_bound_fraction`：均值达到或超过对应边界的位置比例。使用实际边界，口径采用 `<=`／`>=`，不引入任意贴边阈值。
+   - `raw_action_mean`、`raw_action_std`、`raw_action_p05`、`raw_action_p95`：发送前、边界裁剪前的高斯动作样本分布。
+   - `sent_action_mean`、`sent_action_std`：经过 Python 动作边界裁剪后，实际发给环境的归一化动作分布。
+   - `below_lower_bound_fraction`、`above_upper_bound_fraction`、`clip_fraction`：原始动作严格越过下界、上界、任意一侧边界的比例。
+   - `clip_abs_mean`、`clip_abs_max`：原始动作与发送动作之差的绝对值均值、最大值。另记录整体 `any_dimension_clip_fraction`，表示一条动作中至少一维被裁剪的比例。
+2. 熵与温度：
+   - 复用已有 learner `entropy` 和 `ent_coef`，明确它们对应 actor 更新批次的采样熵估计与 alpha。
+   - 记录 learner 实际生效的 `target_entropy`，读取 learner 使用的值；当前实现是 `-n_act`，不能读取尚未生效的配置字段替代。
+   - 记录 `entropy_gap = entropy - target_entropy`，使用同一 learner 批次的熵，不能混入采集批次。
+   - 采集侧另记录 `gaussian_entropy_mean`，按未裁剪对角高斯的解析熵计算，先跨动作维度求和，再跨有效采样位置求平均。明确它描述裁剪前策略分布；不把它称为环境执行动作的熵，也不当作 target 截断分布的熵。
+3. target 截断：
+   - 记录实际生效的 `target_radius_c`。
+   - 在已有 TD target 采样位置上，按维度记录 `target_offset_abs_mean`、`target_offset_abs_max`，即截断后 target action 与对应均值之差的绝对值。
+   - 记录 `target_log_prob_mean`，使用当前算法已经算出的、包含变换修正的 log probability。只统计实际参与目标计算的有效 bootstrap 位置，排除 padding、无效位置和不使用目标值的 terminal；没有位置时跳过并记录数量。
+   - 标明 target 指 critic 计算未来价值时使用的动作，不能把这组指标解释为采集探索强度。target 分布的 log probability 与普通 actor 的 log probability 分开记录。
+4. 记录 `action_dim`、各维归一化动作上下界，以及 log 标准差上下界与对应 sigma 上下界，作为日志配置元数据；不必每次重复上传常量。
+
+#### 统计口径与实现要求
+
+- 采集侧只统计实际由策略产生且对当前 agent 有效的动作。排除随机热身动作、失效槽位、padding；使用采样时有效性，不用之后返回的存活标记反过来筛除发生碰撞的动作。依照稳定 agent ID 对齐原始动作、发送动作和对应分布参数。
+- learner 侧使用现有 learning mask，保留现有熵统计的权重口径；target 侧额外使用真实 bootstrap 有效性。记录各侧样本数量，空集合不能伪装成零值。
+- 均值、标准差和裁剪比例按实际统计样本数汇总；明确标准差采用总体标准差。分位数可以在固定间隔对有限数量的已有样本计算，明确它是采样窗口分位数；不通过无限缓存实现，不把各批次分位数平均成总分位数。
+- 在常规日志节奏汇总标量。若诊断需要独立采样间隔，只增加一个简单配置项，默认关闭，并在任务完成说明给出开启命令。监控不额外调用策略或抽取随机数，不改变采样顺序，不逐步做 GPU 到 CPU 同步。
+- 统计使用 detach／no_grad，复用同一次已有前向和采样结果，不把大张量长期挂在计算图上；兼容现有 compile 路径。说明启用后的额外统计开销。
+- Python 发送动作仍可能被 C 环境的运动约束再次改变。`sent_action` 只表示发送值，不能称为最终位移、速度或转向；本任务不新增 C 环境接口，也不修改运动约束。当前已有 comfort／jerk 奖励保持原样。
+
+#### 保留范围与局部检查
+
+- 保留无 tanh 高斯策略、均值边界、动作维度和物理映射、采集裁剪及 replay 动作存储语义。
+- 保留 `target_entropy = -n_act`、`policy_noise = 0.001`、当前 log 标准差上下界和初始化，以及 alpha 更新规则。任务执行时若参数已被用户另行修改，保留实际值并正确记录。
+- 不调参数，不增加动作平滑、Action Rate／Jerk 惩罚，不修改奖励、环境、PPO、LSTM、PER、loss、bootstrap、更新频率或优化器。不执行参数扫描或训练。
+- 只做直接相关的局部检查：用已知动作和上下界核对裁剪比例、裁剪幅度、mask、样本数量与空集合；核对解析高斯熵、熵差符号、target 变换后的 log probability 来源；检查开启监控前后相同输入和随机状态下的动作及更新结果不受统计影响。检查代码留在本地，不提交、不推送。
+- 完成后说明实际字段名、统计窗口、采样间隔、开启命令、文件变化和局部检查结果。本任务不授权调参或启动训练。
