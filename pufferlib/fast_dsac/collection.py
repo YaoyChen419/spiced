@@ -3,14 +3,16 @@ import numpy as np
 import torch
 from tensordict import TensorDict
 import pufferlib
+from pufferlib.reward_processing import process_reward
 
 
 class DriveTransitions:
     """Own outstanding actions by stable ID across native partial-worker recv."""
 
-    def __init__(self, vecenv, device):
+    def __init__(self, vecenv, device, reward_processing="clip"):
         self.vecenv = vecenv
         self.device = device
+        self.reward_processing = reward_processing
         self.num_agents = vecenv.num_agents
         self.n_obs = vecenv.single_observation_space.shape[0]
         self.n_act = vecenv.single_action_space.shape[0]
@@ -146,7 +148,8 @@ class DriveTransitions:
             "actions": self.previous_actions[returned],
             "next": {
                 "observations": next_observations[selected],
-                "rewards": torch.as_tensor(rewards[order], device=self.device).float().clamp(-1, 1),
+                "rewards": process_reward(
+                    torch.as_tensor(rewards[order], device=self.device).float(), self.reward_processing),
                 "dones": torch.as_tensor((terminated | truncated)[order], device=self.device).long(),
                 "truncations": torch.as_tensor((truncated & ~terminated)[order], device=self.device).long(),
             },

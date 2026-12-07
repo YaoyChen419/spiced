@@ -31,6 +31,7 @@ from torch.distributed.elastic.multiprocessing.errors import record
 import torch.utils.cpp_extension
 
 import pufferlib
+from pufferlib.reward_processing import process_reward
 import pufferlib.sweep
 import pufferlib.vector
 import pufferlib.pytorch
@@ -303,7 +304,7 @@ class PuffeRL:
 
                 logits, value = self.policy.forward_eval(o_device, state)
                 action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
-                r = torch.clamp(r, -1, 1)
+                r = process_reward(r, config["reward_processing"])
 
             profile("eval_copy", epoch)
             with torch.no_grad():
@@ -1337,7 +1338,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     elif args.get("swanlab") and logger is None:
         logger = SwanLabLogger(args)
 
-    train_config = dict(**args["train"], env=env_name, eval=args.get("eval", {}))
+    train_config = dict(**args["train"], env=env_name, eval=args.get("eval", {}),
+                        reward_processing=args.get("base", {}).get("reward_processing", "clip"))
     pufferl = PuffeRL(train_config, vecenv, policy, logger, full_args=args)
 
     all_logs = []
@@ -2025,11 +2027,17 @@ def load_config(env_name, config_dir=None):
             if central is not None:
                 from pufferlib.training_config import parameter_type
                 parsed_default = algorithm_defaults[section][key] if section in algorithm_defaults else puffer_type(p[section][key])
+                choices = ["clip", "opengigaflow", "none"] if key == "reward_processing" else None
+                if choices and parsed_default not in choices:
+                    parser.error(f"{fmt} must be one of: {', '.join(choices)}")
                 parser.add_argument(fmt.replace("_", "-"), default=default,
-                                    type=parameter_type(parsed_default),
+                                    type=parameter_type(parsed_default), choices=choices,
                                     help=config_notes.get((section, key), ""))
             else:
-                parser.add_argument(fmt.replace("_", "-"), default=default, type=puffer_type)
+                choices = ["clip", "opengigaflow", "none"] if key == "reward_processing" else None
+                if choices and default not in choices:
+                    parser.error(f"{fmt} must be one of: {', '.join(choices)}")
+                parser.add_argument(fmt.replace("_", "-"), default=default, type=puffer_type, choices=choices)
 
     parser.add_argument(
         "-h", "--help", default=argparse.SUPPRESS, action="help", help="Show this help message and exit"

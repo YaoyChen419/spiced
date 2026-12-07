@@ -179,7 +179,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
     owns_env = vecenv is None
     vecenv = vecenv or load_env(env_name, config)
     try:
-        transitions = DriveTransitions(vecenv, device)
+        transitions = DriveTransitions(
+            vecenv, device, full_args.get("base", {}).get("reward_processing", "clip"))
         args.num_envs = transitions.num_agents
         resolve_vector_units(args, config, args.num_envs)
         projection = config["fastdsac_platform_projection"]
@@ -215,7 +216,7 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
             "eval_policy_mode": config.get("fastdsac_eval_mode", "stochastic"),
             "lifecycle_interval_unit": projection["period_unit"],
             "beta_progress": "valid received agent steps" if agent_budget is not None else "received agent slots",
-            "reward": "SPiCED clip[-1,1] then native normalization",
+            "reward": f"SPiCED {transitions.reward_processing} before replay; reward_normalization={args.reward_normalization}",
             "replay_storage_bytes": args.num_envs * args.buffer_size * (
                 4 * (2 * transitions.n_obs + transitions.n_act + 1) + 8 + 8 + 1
             ),

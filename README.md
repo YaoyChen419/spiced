@@ -8,6 +8,15 @@ SPiCED self-play implementation.
 
 PPO 与 FastDSAC 的训练参数都从 [`configs/training.ini`](configs/training.ini) 读取。CLI 参数会覆盖配置文件。以下命令在 Linux Bash 中运行；先进入项目目录并激活 `.venv`，再登录 SwanLab（`swanlab login`）。地图目录按服务器实际位置调整。
 
+`reward_processing` 控制环境单步总奖励进入算法前的处理，默认 `clip`：将奖励裁剪到 `[-1, 1]`。`opengigaflow` 使用 `sign(r) * log1p(abs(r))` 对奖励做对数压缩；`none` 保留原始奖励。配置文件可在 `[base]` 中修改 `reward_processing`，命令行可用 `--reward-processing` 覆盖：
+
+FastDSAC 的 `reward_normalization` 保持独立；`none` 只关闭上述单步处理。
+
+```bash
+python -m pufferlib.pufferl train puffer_drive --config configs/training.ini --agent ppo --reward-processing opengigaflow
+python -m pufferlib.pufferl train puffer_drive --config configs/training.ini --agent fastdsac --reward-processing none
+```
+
 单卡使用 `CUDA_VISIBLE_DEVICES=0` 和 `OMP_NUM_THREADS=1`。每次训练都使用新的实验名和输出目录。
 
 ### PPO
