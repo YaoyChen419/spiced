@@ -9,12 +9,17 @@ import pufferlib
 from pufferlib.observation_history import ObservationHistory, HistoryChunk, HistorySequencePlan
 
 
-def history(observations, layouts):
+def history(observations, layouts, *, initial_indices=None, burn_in_observations=None,
+            burn_in_lengths=None):
     count = observations.shape[0]
     restore = None if len(layouts) == 1 else torch.arange(
         sum(x.numel() for x in layouts), device=observations.device)
-    plan = HistorySequencePlan(tuple(HistoryChunk(x, None) for x in layouts), restore)
-    return ObservationHistory(observations, torch.arange(count, device=observations.device), (), plan)
+    if initial_indices is None:
+        initial_indices = (None,) * len(layouts)
+    plan = HistorySequencePlan(tuple(HistoryChunk(x, None, indices)
+                                     for x, indices in zip(layouts, initial_indices)), restore)
+    return ObservationHistory(observations, torch.arange(count, device=observations.device), (), plan,
+                              burn_in_observations, burn_in_lengths)
 
 
 @torch.no_grad()
@@ -22,6 +27,7 @@ def sample_dense(replay, learning_positions, beta):
     from .prioritized_replay import PrioritizedBatch
     sample = replay.segments.sample(learning_positions, beta, defer_weight_check=True)
     length, device = replay.segments.length, replay.device
+    burn_in_observations, burn_in_lengths = replay._burn_in(sample.agents, sample.starts)
     count = sample.segment_ids.numel()
     rows = torch.arange(count, device=device)[:, None]
     times = torch.arange(length, device=device)[None, :].expand(count, -1)
@@ -46,7 +52,9 @@ def sample_dense(replay, learning_positions, beta):
     raw = replay.observations[agents, slots]
     raw = torch.where(context[..., None], raw, torch.zeros_like(raw))
     current_layout = torch.arange(learning_positions, device=device).reshape(count, length)
-    current = history(raw.flatten(0, 1), (current_layout,))
+    initial = torch.arange(count, device=device)
+    current = history(raw.flatten(0, 1), (current_layout,), initial_indices=(initial,),
+                      burn_in_observations=burn_in_observations, burn_in_lengths=burn_in_lengths)
     # The actual successor of each row's last context token can be in the worker
     # frontier rather than the raw ring; never read an unwritten next slot.
     last = (sample.lengths - 1).clamp_min(0)
@@ -57,7 +65,9 @@ def sample_dense(replay, learning_positions, beta):
     successor_layout = torch.arange(base_size, device=device).reshape(count, length + 1)
     reset_layout = torch.arange(base_size, base_size + count, device=device)[:, None]
     successor = history(torch.cat((extended.flatten(0, 1), tail)),
-                        (successor_layout, reset_layout))
+                        (successor_layout, reset_layout),
+                        initial_indices=(initial, torch.full_like(initial, -1)),
+                        burn_in_observations=burn_in_observations, burn_in_lengths=burn_in_lengths)
     done = replay.dones[agents, slots].bool()
     memory_end = replay.clock_at("memory_ends", flat_agents, flat_slots).reshape_as(times)
     reset = memory_end & ~done

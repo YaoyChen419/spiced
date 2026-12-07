@@ -28,7 +28,7 @@ PPO 本身也可能存在截断和隐状态近似，on-policy 身份不保证其
 
 ## 任务 1：统一 FastDSAC 的 episode 记忆边界
 
-状态：待执行。
+状态：实现已落地；运行检查待补。
 
 ### 可直接交给模型的需求 prompt
 
@@ -44,9 +44,18 @@ PPO 本身也可能存在截断和隐状态近似，on-policy 身份不保证其
 
 完成后说明：改了哪些文件，episode 首帧如何被识别，采集和回放如何在相同位置清零，以及做了哪些局部检查。此阶段仍然保留“采集跨片段携带状态、训练片段从零开始”的差异，留给任务 2 处理。
 
+### 实际修改记录（2026-12-07）
+
+- 修改 `pufferlib/fast_dsac/collection.py`：按稳定 agent ID 记录 terminal／timeout 后的新 episode 标记，并在对应首帧进入 LSTM 前清零 `h/c`。timeout 的 `ppo_proxy` successor 仍使用旧 episode 当前观测。
+- 修改 `pufferlib/fast_dsac/prioritized_segments.py`：PER 片段在 episode 结束位置收尾，保留短片段和有效学习位置筛选；dense 与非 dense 共用这些片段边界。
+- 修改 `pufferlib/fast_dsac/recurrent_replay.py`：非 PER 循环回放只从最近一次 episode 结束后的观测构造历史。
+- 检查：三个修改文件通过 `py_compile`。`tests/test_fastdsac_replay_workspace.py` 和 `tests/test_fastdsac_compact_successors.py` 未能运行；当前 Python 没有安装 `torch`，也没有 `pytest`。因此段中／段尾结束、timeout 首帧、异步 ID、dense／非 dense 的运行时检查仍待补。
+- 尚未解决：需在带 PyTorch 的项目环境运行上述局部检查。
+- 提交号：无，修改尚未提交。
+
 ## 任务 2：为 off-policy 学习片段增加独立 burn-in 前缀
 
-状态：待执行。依赖任务 1 完成。
+状态：实现已落地；运行检查待补。依赖任务 1 的代码修改已完成。
 
 ### 可直接交给模型的需求 prompt
 
@@ -63,6 +72,17 @@ PPO 本身也可能存在截断和隐状态近似，on-policy 身份不保证其
 7. 做局部检查：恢复后的输出与相同参数、相同起点的连续展开一致；前缀没有梯度，学习片段有梯度；目标网络使用独立状态；episode、timeout、窗口和 ring 边界正确；学习位置数、PER 聚合和步数统计没有计入前缀。`burn-in = 0` 应保留任务 1 后的语义。
 
 完成后明确说明：8 步前缀只会减轻历史差异，无法保证还原采集时的完整隐状态。采集期间网络持续更新，也会造成状态差异。不要声称短 burn-in 已让训练和采集完全一致；若要进一步从真实记忆起点重算，先报告额外代价，由用户决定后续范围。
+
+### 实际修改记录（2026-12-07）
+
+- 新增 `per_burn_in_steps` 配置，默认 8；0 会传入零状态并保留任务 1 的回放语义。配置写入 `configs/training.ini` 和 `pufferlib/config/ocean/drive.ini`，并记录进 PER 回放配置。
+- 为本次 LSTM 对照训练在 `configs/training.ini` 设置 `shared_grad_log_interval = 10`，每 10 次联合 Actor 更新记录共享 Drive 编码器和 LSTM 梯度指标。
+- `PrioritizedRecurrentReplay` 从现有原始观测环形缓冲区读取同 agent、同 episode、同 memory window 的最多 8 帧。遇到 ring 覆盖时保留实际可用的连续后缀，记录缺失比例，不改变候选集合、采样概率、学习位置数或 PER 权重。
+- `ObservationMemory` 使用各自网络参数在无梯度模式下展开前缀，随后分离 `h/c` 并对原学习片段继续 BPTT。dense、非 dense、timeout proxy、final observation 和 reset successor 路径均携带对应的初始状态索引；在线网络和目标网络各自重算状态，共享 Actor／Critic 仍复用原有在线记忆模块。
+- 增加 `replay/burn_in_steps_per_segment` 与 `replay/burn_in_missing_fraction` 记录。前缀不进入 loss mask、PER TD 聚合和学习步数计数。
+- 检查：所有修改的 Python 文件通过 `py_compile`，`git diff --check` 通过。运行时检查仍未运行；当前 Python 环境没有 `torch` 或 `pytest`。
+- 尚未解决：需在带 PyTorch 的项目环境检查连续展开等价、前缀无梯度、目标网络独立状态，以及 episode／timeout／窗口／ring 边界。
+- 提交号：无，修改尚未提交。
 
 ## 后续观察与范围
 

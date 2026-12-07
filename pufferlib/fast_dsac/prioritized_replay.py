@@ -75,7 +75,45 @@ class _PrioritizedSampling:
         self.last_current_tokens = self.last_successor_tokens = 0
         self.last_current_observations = self.last_successor_observations = 0
         self.last_actor_tokens = self.last_actor_observations = 0
+        self.last_burn_in_missing = self.last_burn_in_steps = self.last_burn_in_segments = 0
         self._offsets = torch.arange(length + 1, device=self.device)[None, :]
+
+    @torch.no_grad()
+    def _burn_in(self, agents, starts):
+        """Read up to K contiguous raw observations in the same episode/window."""
+        count, width = agents.numel(), self.burn_in_steps
+        lengths = torch.zeros(count, dtype=torch.long, device=self.device)
+        prefix = self.observations.new_zeros((count, width, self.n_obs))
+        self.last_burn_in_missing = self.last_burn_in_steps = 0
+        self.last_burn_in_segments = count
+        if width == 0 or count == 0:
+            return prefix, lengths
+        start_slots = starts.remainder(self.buffer_size)
+        windows = self.clock_at("memory_windows", agents, start_slots)
+        positions = self.clock_at("memory_positions", agents, start_slots)
+        offsets = torch.arange(1, width + 1, device=self.device)[None, :]
+        expected = starts[:, None] - offsets
+        slots = expected.remainder(self.buffer_size)
+        within_window = offsets <= positions[:, None]
+        matches = ((self.clock_at("collection_steps", agents[:, None], slots) == expected)
+                   & (self.clock_at("memory_windows", agents[:, None], slots) == windows[:, None])
+                   & (self.clock_at("memory_positions", agents[:, None], slots)
+                      == positions[:, None] - offsets))
+        ended = self.dones[agents[:, None], slots].bool() & matches
+        stop = ~within_window | ~matches | ended
+        has_stop = stop.any(dim=1)
+        first_stop = stop.long().argmax(dim=1)
+        lengths = torch.where(has_stop, first_stop, torch.full_like(first_stop, width))
+        missing = (has_stop & (first_stop < width)
+                   & within_window.gather(1, first_stop[:, None]).squeeze(1)
+                   & ~matches.gather(1, first_stop[:, None]).squeeze(1))
+        rows, columns = (torch.arange(width, device=self.device)[None, :] < lengths[:, None]).nonzero(as_tuple=True)
+        if rows.numel():
+            destinations = lengths[rows] - 1 - columns
+            prefix[rows, destinations] = self.observations[agents[rows], slots[rows, columns]]
+        self.last_burn_in_missing = int(missing.sum().item())
+        self.last_burn_in_steps = int(lengths.sum().item())
+        return prefix, lengths
 
     def _indices(self, size):
         # Immutable ranges may be borrowed by returned batches/compiled graphs.
@@ -145,9 +183,11 @@ class _PrioritizedSampling:
                                          self._indices(learning_inverse.numel()),
                                          reduce="amin", include_self=False)
         if isinstance(self, RecurrentReplay):
+            burn_in_observations, burn_in_lengths = self._burn_in(agents, starts)
             (current, current_indices, successor, successor_indices, actor_history,
              actor_current_indices, actor_successor_indices) = self._histories(
-                unique_data, agents, starts, rows, times, lookup, slots, include_actor=include_actor)
+                unique_data, agents, starts, rows, times, lookup, slots, include_actor=include_actor,
+                burn_in_observations=burn_in_observations, burn_in_lengths=burn_in_lengths)
         else:
             unique_data["observations"] = self.observations[agents[rows], slots[rows, times]]
             current = successor = current_indices = successor_indices = None
@@ -240,7 +280,8 @@ class _PrioritizedSampling:
         paths[tail_rows, length] = tokens[:tail_rows.numel()]
         return observations, paths, tokens[tail_rows.numel():]
 
-    def _histories(self, data, agents, starts, rows, times, lookup, slots, *, include_actor=True):
+    def _histories(self, data, agents, starts, rows, times, lookup, slots, *, include_actor=True,
+                   burn_in_observations=None, burn_in_lengths=None):
         """Build direct BPTT sequences, retaining trees only for genuine target forks.
 
         PER length equals BPTT, and completed recurrent segments start at a BPTT
@@ -276,8 +317,13 @@ class _PrioritizedSampling:
             successor_rows[fork] = agents.numel() + self._indices(fork_indices.numel())
             successor_times = torch.where(terminal | proxy, times, times + 1)
             successor_times[reset] = 0
+            path_initial_indices = torch.cat((
+                torch.arange(agents.numel(), device=self.device),
+                torch.full((fork_times.numel(),), -1, dtype=torch.long, device=self.device)))
             result = segment_histories(observations, paths, torch.cat((base_lengths, fork_lengths)),
-                rows, times, successor_rows, successor_times, include_actor=include_actor)
+                rows, times, successor_rows, successor_times, include_actor=include_actor,
+                path_initial_indices=path_initial_indices,
+                burn_in_observations=burn_in_observations, burn_in_lengths=burn_in_lengths)
             current, _, successor, _, actor, _, _ = result
             self.last_actor_tokens = actor.num_nodes if include_actor else 0
             self.last_actor_observations = actor.observation_indices.numel() if include_actor else 0
@@ -316,8 +362,13 @@ class _PrioritizedSampling:
         successor_times = torch.where(terminal | proxy, times, times + 1)
         successor_times[reset] = 0
         if self.timeout_bootstrap == "ppo_proxy" or not final.any().item():
+            path_initial_indices = torch.cat((
+                torch.arange(agents.numel(), device=self.device),
+                torch.full((fork_times.numel(),), -1, dtype=torch.long, device=self.device)))
             result = segment_histories(observations, paths, torch.cat((base_lengths, fork_lengths)),
-                rows, times, successor_rows, successor_times, include_actor=include_actor)
+                rows, times, successor_rows, successor_times, include_actor=include_actor,
+                path_initial_indices=path_initial_indices,
+                burn_in_observations=burn_in_observations, burn_in_lengths=burn_in_lengths)
             current, _, successor, _, actor, _, _ = result
             self.last_actor_tokens = actor.num_nodes if include_actor else 0
             self.last_actor_observations = actor.observation_indices.numel() if include_actor else 0
@@ -329,9 +380,13 @@ class _PrioritizedSampling:
         # keep their pre-reset memory and differentiable prefix exactly as before.
         # One tree for the unchanged Actor's current+target features; Q roles
         # prune views of this topology without redoing prefix deduplication.
+        path_initial_indices = torch.cat((
+            torch.arange(agents.numel(), device=self.device),
+            torch.where(reset[fork], torch.full_like(fork_rows, -1), fork_rows)))
         actor_history, actor_indices = observation_history(
             observations, paths, torch.cat((rows, successor_rows)), torch.cat((times, successor_times)),
-            build_sequence_plan=False)
+            build_sequence_plan=False, path_initial_indices=path_initial_indices,
+            burn_in_observations=burn_in_observations, burn_in_lengths=burn_in_lengths)
         # Q views pack their own pruned sequences below. The union Actor plan
         # is packed lazily by memory.sequence only on an actual Actor update.
         actor_current_indices, actor_successor_indices = actor_indices.split(rows.numel())
@@ -368,13 +423,16 @@ class PrioritizedDriveReplay(_PrioritizedSampling, DriveReplay):
 
 class PrioritizedRecurrentReplay(_PrioritizedSampling, RecurrentReplay):
     def __init__(self, num_agents, buffer_size, n_obs, n_act, gamma, device, *, alpha, eps,
-                 length=32, sequence_length=32, timeout_bootstrap="ppo_proxy"):
+                 length=32, sequence_length=32, timeout_bootstrap="ppo_proxy", burn_in_steps=8):
         # No extra BPTT prefix outside a PER candidate may be silently required.
         if type(length) is not int or length <= 0 or length != sequence_length or buffer_size < length:
             raise pufferlib.APIUsageError("Recurrent PER currently requires PER length == BPTT and capacity >= length")
+        if type(burn_in_steps) is not int or burn_in_steps < 0:
+            raise pufferlib.APIUsageError("Burn-in length must be a nonnegative integer")
         super().__init__(num_agents, buffer_size, n_obs, n_act, gamma, device,
                          sequence_length=sequence_length, timeout_bootstrap=timeout_bootstrap,
                          compact_successors=timeout_bootstrap == "ppo_proxy")
+        self.burn_in_steps = burn_in_steps
         self._segments(alpha, eps, length, True)
 
     @torch.no_grad()

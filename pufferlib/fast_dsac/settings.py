@@ -186,7 +186,8 @@ def resolve_vector_units(args, config, num_agents):
 
 
 FIELDS = {"prioritized_replay", "per_alpha", "per_beta0", "per_beta_enabled",
-          "per_eps", "per_sequence_length"}
+          "per_eps", "per_sequence_length", "per_burn_in_steps"}
+LEGACY_FIELDS = FIELDS - {"per_burn_in_steps"}
 SEMANTICS = {"sampling": "global_segments_with_replacement_v1",
              "priority": "sum_valid_twin_mean_abs_td_eps_alpha_amax_new_v1",
              "importance": "raw_is_q_actor_alpha_valid_position_mean_v1",
@@ -210,6 +211,9 @@ def replay_spec(settings):
         if set(settings) != {"prioritized_replay"}:
             raise ValueError("Disabled PER accepts only prioritized_replay=false; remove unused fields")
         return {"prioritized_replay": False}
+    settings = dict(settings)
+    if set(settings) == LEGACY_FIELDS:
+        settings["per_burn_in_steps"] = 8
     if set(settings) != FIELDS:
         raise ValueError(f"Enabled PER requires exactly these explicit fields: {sorted(FIELDS)}")
     if type(settings["per_beta_enabled"]) is not bool:
@@ -224,6 +228,8 @@ def replay_spec(settings):
         raise ValueError("per_eps must be a positive normal FP32 value")
     if type(settings["per_sequence_length"]) is not int or settings["per_sequence_length"] <= 0:
         raise ValueError("per_sequence_length must be a positive integer")
+    if type(settings["per_burn_in_steps"]) is not int or settings["per_burn_in_steps"] < 0:
+        raise ValueError("per_burn_in_steps must be a nonnegative integer")
     return {**settings, **SEMANTICS}
 
 
@@ -235,9 +241,15 @@ def checkpoint_replay_spec(checkpoint):
     saved = checkpoint.get("replay_spec")
     if not isinstance(saved, dict):
         raise ValueError("Checkpoint is missing replay semantics")
+    saved = dict(saved)
+    recorded_spec = checkpoint["full_args"].get("fastdsac_replay_spec")
+    if "per_burn_in_steps" not in saved:
+        saved["per_burn_in_steps"] = 0
+    if isinstance(recorded_spec, dict) and "per_burn_in_steps" not in recorded_spec:
+        recorded_spec = {**recorded_spec, "per_burn_in_steps": 0}
     expected = replay_clock(replay_spec({key: value for key, value in saved.items() if key in FIELDS}),
                             checkpoint["full_args"])
-    if saved != expected or checkpoint["full_args"].get("fastdsac_replay_spec") != expected:
+    if saved != expected or recorded_spec != expected:
         raise ValueError("Checkpoint replay metadata is inconsistent")
     if expected["prioritized_replay"]:
         received = checkpoint["counters"].get("received")

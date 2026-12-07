@@ -185,6 +185,7 @@ class RecurrentCollector:
         # Canonicalize unindexed cuda/cpu requests to the allocated bank device.
         self.device = self.h.device
         self.c = torch.zeros_like(self.h)
+        self.episode_starts = np.zeros(self.num_agents, dtype=bool)
         self.ready = False
 
     @torch.no_grad()
@@ -192,6 +193,7 @@ class RecurrentCollector:
         observations = self.transitions.reset(seed)
         self.h.zero_()
         self.c.zero_()
+        self.episode_starts.fill(False)
         self.window_id = self.window_steps = self.window_slots = self.total_steps = 0
         self.last_window_slots = 0
         workers = self.num_agents // self.transitions.agents_per_worker
@@ -210,6 +212,12 @@ class RecurrentCollector:
         if not self.ready:
             raise pufferlib.APIUsageError("Reset recurrent collection before stepping")
         ids = torch.as_tensor(self.transitions.ids, device=self.device, dtype=torch.long)
+        reset_ids = self.transitions.ids[self.episode_starts[self.transitions.ids]]
+        if reset_ids.size:
+            reset_ids = torch.as_tensor(reset_ids, device=self.device, dtype=torch.long)
+            self.h.index_fill_(0, reset_ids, 0)
+            self.c.index_fill_(0, reset_ids, 0)
+            self.episode_starts[reset_ids.cpu().numpy()] = False
         state = (self.h.index_select(0, ids), self.c.index_select(0, ids))
         # All slots advance memory, including dead/invalid learning context.
         actions, next_state = policy(self.transitions.observations, state)
@@ -232,6 +240,9 @@ class RecurrentCollector:
         finished = self.worker_positions[workers] % self.sequence_length == 0
         self.window_slots += int(finished.sum()) * width * self.sequence_length
         data, valid = self.transitions.step(actions)
+        if self.transitions.transition_ids.size:
+            ended = data["next"]["dones"].bool().cpu().numpy()
+            self.episode_starts[self.transitions.transition_ids] = ended
         if self.timeout_bootstrap == "ppo_proxy":
             # Keep actual collector observations; only the TD successor uses A instead of B/C.
             timeout = data["next"]["truncations"].bool()

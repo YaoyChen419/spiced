@@ -140,8 +140,10 @@ class PrioritizedSegments:
         finished = self.lengths == self.length
         if not self.keep_episode_memory:
             finished = finished | (valid & ends)
-        elif memory_end:
-            finished = torch.ones_like(finished)
+        else:
+            finished = finished | ends
+            if memory_end:
+                finished = torch.ones_like(finished)
         self._finish(finished)
         self.next_step += 1
 

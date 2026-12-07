@@ -5,7 +5,7 @@ window/reset topology and loss masks are supplied by the replay/learner adapter.
 """
 import torch
 from torch import nn
-from torch.nn.utils.rnn import PackedSequence
+from torch.nn.utils.rnn import PackedSequence, pack_padded_sequence
 
 from pufferlib.drive_encoder import DriveEncoder
 from pufferlib.observation_history import ObservationHistory, history_sequence_plan
@@ -57,13 +57,17 @@ class ObservationMemory(nn.Module):
             return self.cell(embedded.float(), state)
 
     def sequence(self, observations):
-        """Unroll raw observation histories from zero; never encode padded packed rows."""
+        """Unroll histories from zero or a no-gradient state restored from raw context."""
         if isinstance(observations, ObservationHistory):
+            initial_states = None
+            if observations.burn_in_observations is not None:
+                initial_states = self.burn_in(observations.burn_in_observations,
+                                              observations.burn_in_lengths)
             embedded = self.encoder(observations.observations[observations.observation_indices])
             plan = observations.sequence_plan
             if plan is None:
-                plan = history_sequence_plan(observations.levels)
-            return self.unroll_history(embedded, plan).float()
+                plan = history_sequence_plan(observations.levels, observations.root_initial_indices)
+            return self.unroll_history(embedded, plan, initial_states).float()
         if isinstance(observations, PackedSequence):
             return self.unroll(self.encoder(observations.data), observations).float()
         batch, length = observations.shape[:2]
@@ -81,7 +85,26 @@ class ObservationMemory(nn.Module):
             return output if packed is None else output.data
 
     @torch.compiler.disable
-    def unroll_history(self, embedded, plan):
+    @torch.no_grad()
+    def burn_in(self, observations, lengths):
+        """Restore per-sequence LSTM states without adding gradients to prefixes."""
+        batch, width = observations.shape[:2]
+        h = torch.zeros((1, batch, self.hidden_size), dtype=torch.float32, device=observations.device)
+        c = torch.zeros_like(h)
+        active = (lengths > 0).nonzero().flatten()
+        if active.numel():
+            embedded = self.encoder(observations[active].flatten(0, 1)).reshape(
+                active.numel(), width, -1).float()
+            packed = pack_padded_sequence(embedded, lengths[active].cpu(), batch_first=True,
+                                          enforce_sorted=False)
+            with torch.autocast(device_type=embedded.device.type, enabled=False):
+                _, (final_h, final_c) = self.lstm(packed)
+            h[:, active] = final_h
+            c[:, active] = final_c
+        return h, c
+
+    @torch.compiler.disable
+    def unroll_history(self, embedded, plan, initial_states=None):
         """Fused sequence BPTT; only genuine forks need another packed call.
 
         Carry final h/c across forks without detaching, so a shared prefix
@@ -91,9 +114,20 @@ class ObservationMemory(nn.Module):
             embedded = embedded.float()
             outputs, hidden, cells = [], [], []
             for chunk in plan.chunks:
-                state = None if chunk.parents is None else (
-                    torch.cat(hidden, dim=1).index_select(1, chunk.parents),
-                    torch.cat(cells, dim=1).index_select(1, chunk.parents))
+                if chunk.parents is None:
+                    state = None
+                    if initial_states is not None and chunk.initial_indices is not None:
+                        indices = chunk.initial_indices
+                        state = (initial_states[0].new_zeros((1, indices.numel(), self.hidden_size)),
+                                 initial_states[1].new_zeros((1, indices.numel(), self.hidden_size)))
+                        selected = (indices >= 0).nonzero().flatten()
+                        if selected.numel():
+                            source = indices[selected]
+                            state[0][:, selected] = initial_states[0].index_select(1, source)
+                            state[1][:, selected] = initial_states[1].index_select(1, source)
+                else:
+                    state = (torch.cat(hidden, dim=1).index_select(1, chunk.parents),
+                             torch.cat(cells, dim=1).index_select(1, chunk.parents))
                 if isinstance(chunk.packed, PackedSequence):
                     inputs = chunk.packed._replace(data=embedded[chunk.packed.data])
                     output, (h, c) = self.lstm(inputs, state)
