@@ -326,7 +326,8 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                             if beta_steps else total_agent_slots)
         if agent_budget is not None:
             beta_agent_slots = beta_steps or agent_budget
-        eval_points = config.get("fastdsac_eval_agent_steps") or []
+        eval_enabled = config["eval"].get("enabled", True)
+        eval_points = (config.get("fastdsac_eval_agent_steps") or []) if eval_enabled else []
         if (not isinstance(eval_points, (list, tuple))
                 or any(type(p) is not int or p <= 0 or p > (agent_budget or total_agent_slots) for p in eval_points)
                 or list(eval_points) != sorted(set(eval_points))
@@ -453,12 +454,12 @@ def train(env_name, full_args, vecenv=None, policy=None, logger=None, *, _profil
                     return period > 0 and (done or previous_agent_steps // period < agent_steps // period)
                 return native_interval > 0 and (done or next_step % native_interval == 0)
 
-            evaluate_due = due("eval.eval_interval", args.eval_interval)
-            render_due = due("eval.eval_interval", args.render_interval)
+            evaluate_due = eval_enabled and due("eval.eval_interval", args.eval_interval)
+            render_due = eval_enabled and due("eval.eval_interval", args.render_interval)
             scheduled_eval = [p for p in eval_points if previous_agent_steps < p <= agent_steps]
             evaluate_due = evaluate_due or (_profiler is None and bool(scheduled_eval))
             checkpoint_due = _profiler is None and (due("train.checkpoint_interval", args.save_interval) or done)
-            wosac_due = checkpoint_due and config["eval"]["wosac_realism_eval"]
+            wosac_due = eval_enabled and checkpoint_due and config["eval"]["wosac_realism_eval"]
             evaluation_logs = {}
             if checkpoint_due or evaluate_due or render_due:
                 final_path = save_checkpoint(directory / f"step_{next_step:012d}.pt", learner,
