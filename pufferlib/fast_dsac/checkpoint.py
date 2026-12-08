@@ -168,6 +168,7 @@ def restore_checkpoint(checkpoint, learner, config, env, mode):
     keys -= {"anchor_path", "anchor_lambda"}
     # Missing fields preserve the update behavior of older checkpoints.
     saved = {"joint_shared_update": False, "joint_shared_actor_grad": True,
+             "joint_shared_actor_grad_scale": 1.0,
              "td_only_updates_trunk": True, "alpha_lr_anneal_steps": 0, **saved}
     mismatches = [key for key in sorted(keys) if current[key] != saved[key]]
     if mismatches:

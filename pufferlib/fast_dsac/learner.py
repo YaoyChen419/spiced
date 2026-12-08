@@ -28,6 +28,17 @@ class IdentityWithUpdate(nn.Identity):
         return x
 
 
+class _ScaleGradient(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, features, scale):
+        ctx.scale = scale
+        return features
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad * ctx.scale, None
+
+
 def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=None, *, encoder_config=None, recurrent=False, memory_config=None, shared=False, anchor=None):
     """Construct native networks and updates without creating an environment/replay.
 
@@ -45,7 +56,13 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
     if type(args.td_only_updates_trunk) is not bool or (
             not args.td_only_updates_trunk and not args.joint_shared_update):
         raise ValueError("td_only_updates_trunk=False requires joint_shared_update")
+    actor_grad_scale = args.joint_shared_actor_grad_scale
+    if (type(actor_grad_scale) not in (int, float)
+            or not math.isfinite(actor_grad_scale) or actor_grad_scale < 0):
+        raise ValueError("joint_shared_actor_grad_scale must be finite and nonnegative")
     actor_updates_trunk = args.joint_shared_update and args.joint_shared_actor_grad
+    if actor_grad_scale != 1.0 and not actor_updates_trunk:
+        raise ValueError("A custom joint_shared_actor_grad_scale requires joint shared Actor gradients")
     grad_log_interval = args.shared_grad_log_interval
     if type(grad_log_interval) is not int or grad_log_interval < 0:
         raise ValueError("shared_grad_log_interval must be a nonnegative integer")
@@ -484,7 +501,12 @@ def build_fastdsac(args: BaseArgs, n_obs: int, n_act: int, device, n_critic_obs=
                         features, inverse = shared_features(shared_model.memory, history, inputs, unique=True)
                 else:
                     features, inverse = encoded
-                actor_features = features if actor_updates_trunk else features.detach()
+                if not actor_updates_trunk or actor_grad_scale == 0.0:
+                    actor_features = features.detach()
+                elif actor_grad_scale == 1.0:
+                    actor_features = features
+                else:
+                    actor_features = _ScaleGradient.apply(features, actor_grad_scale)
                 parameters = _actor_parameters(actor, actor_features)
                 new_actions, new_log_prob = sample_actor(actor, parameters, inverse)
                 if anchor_target is not None:
